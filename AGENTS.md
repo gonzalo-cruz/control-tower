@@ -20,7 +20,11 @@ Read `docs/01-project-spec.md` for architecture, `docs/03-decisions.md` for rati
 4. **Idempotent ERP writes only.** Never mutate `erp.*` without an ACID `erp.execution_ledger` (`idempotency_key`, `diff_sha256`, `legal_notice_sha256`) guard and prior `interrupt()` approval.
 5. **Evaluation discipline.** Never tune on `golden` (15 incidents, run once in F5); CI gates run on `dev` (30 incidents) and must be proven-red tested.
 6. **Poteto verification gate.** Constraints live in code, ruff banned APIs, mypy types, architecture boundary tests, and `scripts/verify.sh` (`make verify`) — never in prose alone.
-7. **Never commit secrets or `.env`.** Never auto-approve Kanvas proposals or mark Kanvas tasks `done`.
+7. **E2E-first testing policy (anti-test-bloat).** Prefer **2–6 concise E2E / public-boundary contract tests** per task over dozens of mocked unit tests.
+   - **Unit tests** are reserved strictly for pure deterministic invariants in `src/control_tower/domain/` (MILP flow balance, ADR segregation, stoppage cliffs, IIS/shadow prices, Force Majeure thresholds), SQL AST injection guards, and real regressions.
+   - **Never** write hundreds of lines of mock-heavy unit tests for config, CLI wrappers, HTTP clients, LangGraph glue, or FastAPI routes — test them via real end-to-end flows (`make seed && make pipeline`, Postgres/DuckDB integration, S1–S5 graph runs, FastAPI TestClient SSE/Replay).
+   - Reviewers must **not** request trivial unit-test padding; flag only missing E2E/contract coverage or broken invariants.
+8. **Never commit secrets or `.env`.** Never auto-approve Kanvas proposals or mark Kanvas tasks `done`.
 
 ## Stack
 
