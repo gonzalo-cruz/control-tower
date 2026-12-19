@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -289,6 +290,23 @@ def corpus_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return directory
 
 
+@pytest.fixture
+def clean_rag_conn(db_url: str) -> Iterator[psycopg.Connection[Any]]:
+    """Yield a connection with an empty ``rag.contract_chunks`` baseline.
+
+    Rows committed by other suites or ad-hoc runs in the shared database are
+    removed inside the test transaction, so teardown rollback restores them
+    instead of mutating developer state.
+    """
+    conn = connect(db_url)
+    try:
+        conn.execute("DELETE FROM rag.contract_chunks")
+        yield conn
+    finally:
+        conn.rollback()
+        conn.close()
+
+
 def _manifest(corpus_dir: Path) -> ContractManifest:
     path = corpus_dir / "contracts_manifest.json"
     return ContractManifest.model_validate_json(path.read_text(encoding="utf-8"))
@@ -331,7 +349,7 @@ def test_embeddings_are_deterministic_unit_384d_vectors() -> None:
 
 def test_ingest_verifies_100pct_bboxes_and_is_idempotent(
     corpus_dir: Path,
-    db_url: str,
+    clean_rag_conn: psycopg.Connection[Any],
 ) -> None:
     manifest = _manifest(corpus_dir)
     records = build_chunk_records(corpus_dir)
@@ -346,79 +364,71 @@ def test_ingest_verifies_100pct_bboxes_and_is_idempotent(
     s2_waiver = by_id["CTR-TRANSIBERIA:p3:4.1"]
     assert "4,200 EUR" in s2_waiver.content
 
-    conn = connect(db_url)
+    conn = clean_rag_conn
+    first: IngestReport = ingest_directory(corpus_dir, conn=conn)
+    assert first.pdf_count == 4
+    assert first.chunk_count == 40
+    assert first.removed_stale_chunks == 0
+
+    second = ingest_directory(corpus_dir, conn=conn)
+    assert second.chunk_count == 40
+    assert second.removed_stale_chunks == 0
+
+    rows = conn.execute(
+        "SELECT chunk_id, pdf_id, doc_type, page_number, clause_id, "
+        "content, char_start, char_end, bbox_json, embedding, fts "
+        "FROM rag.contract_chunks ORDER BY chunk_id"
+    ).fetchall()
+    assert len(rows) == 40
+
+    pdf_paths = {entry.pdf_id: corpus_dir / entry.filename for entry in manifest.pdfs}
+    open_docs: dict[str, Any] = {}
+    verified_bboxes = 0
     try:
-        first: IngestReport = ingest_directory(corpus_dir, conn=conn)
-        assert first.pdf_count == 4
-        assert first.chunk_count == 40
-        # Stale rows left by other tests in the shared DB may be pruned here;
-        # idempotency is proven by the second ingest removing nothing.
-        assert first.removed_stale_chunks >= 0
+        for row in rows:
+            (
+                chunk_id,
+                pdf_id,
+                _doc_type,
+                page_number,
+                _clause_id,
+                content,
+                char_start,
+                char_end,
+                bbox_json,
+                embedding,
+                fts,
+            ) = row
+            assert embedding is not None
+            assert fts is not None
+            assert isinstance(bbox_json, list) and len(bbox_json) == 4
+            x0, y0, x1, y1 = (float(value) for value in bbox_json)
+            assert 0.0 <= x0 < x1 <= 1.0
+            assert 0.0 <= y0 < y1 <= 1.0
 
-        second = ingest_directory(corpus_dir, conn=conn)
-        assert second.chunk_count == 40
-        assert second.removed_stale_chunks == 0
+            doc = open_docs.get(pdf_id)
+            if doc is None:
+                doc = pymupdf.open(pdf_paths[pdf_id])  # type: ignore[no-untyped-call]
+                open_docs[pdf_id] = doc
+            page = doc[int(page_number) - 1]
+            page_text = normalize_ws(page.get_text("text"))
+            assert page_text[int(char_start) : int(char_end)] == content
 
-        rows = conn.execute(
-            "SELECT chunk_id, pdf_id, doc_type, page_number, clause_id, "
-            "content, char_start, char_end, bbox_json, embedding, fts "
-            "FROM rag.contract_chunks ORDER BY chunk_id"
-        ).fetchall()
-        assert len(rows) == 40
-
-        pdf_paths = {
-            entry.pdf_id: corpus_dir / entry.filename for entry in manifest.pdfs
-        }
-        open_docs: dict[str, Any] = {}
-        verified_bboxes = 0
-        try:
-            for row in rows:
-                (
-                    chunk_id,
-                    pdf_id,
-                    _doc_type,
-                    page_number,
-                    _clause_id,
-                    content,
-                    char_start,
-                    char_end,
-                    bbox_json,
-                    embedding,
-                    fts,
-                ) = row
-                assert embedding is not None
-                assert fts is not None
-                assert isinstance(bbox_json, list) and len(bbox_json) == 4
-                x0, y0, x1, y1 = (float(value) for value in bbox_json)
-                assert 0.0 <= x0 < x1 <= 1.0
-                assert 0.0 <= y0 < y1 <= 1.0
-
-                doc = open_docs.get(pdf_id)
-                if doc is None:
-                    doc = pymupdf.open(pdf_paths[pdf_id])  # type: ignore[no-untyped-call]
-                    open_docs[pdf_id] = doc
-                page = doc[int(page_number) - 1]
-                page_text = normalize_ws(page.get_text("text"))
-                assert page_text[int(char_start) : int(char_end)] == content
-
-                width = float(page.rect.width)
-                height = float(page.rect.height)
-                clip = pymupdf.Rect(  # type: ignore[no-untyped-call]
-                    max(0.0, x0 * width - _RASTER_PADDING_PT),
-                    max(0.0, y0 * height - _RASTER_PADDING_PT),
-                    min(width, x1 * width + _RASTER_PADDING_PT),
-                    min(height, y1 * height + _RASTER_PADDING_PT),
-                )
-                clipped = normalize_ws(page.get_text("text", clip=clip, sort=True))
-                assert clipped == content, f"bbox clip mismatch for {chunk_id}"
-                verified_bboxes += 1
-        finally:
-            for doc in open_docs.values():
-                doc.close()
-        assert verified_bboxes == 40
+            width = float(page.rect.width)
+            height = float(page.rect.height)
+            clip = pymupdf.Rect(  # type: ignore[no-untyped-call]
+                max(0.0, x0 * width - _RASTER_PADDING_PT),
+                max(0.0, y0 * height - _RASTER_PADDING_PT),
+                min(width, x1 * width + _RASTER_PADDING_PT),
+                min(height, y1 * height + _RASTER_PADDING_PT),
+            )
+            clipped = normalize_ws(page.get_text("text", clip=clip, sort=True))
+            assert clipped == content, f"bbox clip mismatch for {chunk_id}"
+            verified_bboxes += 1
     finally:
-        conn.rollback()
-        conn.close()
+        for doc in open_docs.values():
+            doc.close()
+    assert verified_bboxes == 40
 
 
 def test_hybrid_rrf_paraphrase_recall_at_5_and_trap_queries(
