@@ -146,20 +146,6 @@ class _IncidentView:
     disrupted_modes: tuple[str, ...]
     telemetry: tuple[_TelemetryView, ...]
 
-    @property
-    def has_metadata(self) -> bool:
-        """Whether feature tags or a scenario code constrain trap classes."""
-        return bool(self.feature_tags) or self.scenario_code is not None
-
-
-@dataclass(slots=True)
-class _TrapScope:
-    addendum: bool
-    carrier: bool
-    adr: bool
-    scope3: bool
-    force_majeure: bool = True
-
 
 @dataclass(slots=True)
 class _ErpState:
@@ -170,8 +156,10 @@ class _ErpState:
     adr_segregation_enforced: bool | None = None
     scope3_penalty_eur_per_tco2e: float | None = None
     force_majeure_acknowledged: bool | None = None
-    target_vip_id: str | None = None
+    target_customer_id: str | None = None
     affected_order_ids: tuple[str, ...] | None = None
+    from_database: bool = False
+    ledger_incident_ids: tuple[str, ...] = ()
 
     @property
     def has_party_data(self) -> bool:
@@ -378,13 +366,11 @@ def _parse_adr_segregation_terms(text: str) -> dict[str, JsonScalar]:
     packing_match = re.search(
         r"Packing Group\s+(III|II|I)\b", text, flags=re.IGNORECASE
     )
-    skus = sorted(
-        {
-            token
-            for token in re.findall(r"\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b", text)
-            if any(char.isdigit() for char in token)
-        }
-    )
+    ordered_skus: list[str] = []
+    for token in re.findall(r"\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b", text):
+        if any(char.isdigit() for char in token) and token not in ordered_skus:
+            ordered_skus.append(token)
+    skus = sorted(ordered_skus)
     return _clean_terms(
         {
             "adr_class": adr_class,
@@ -392,6 +378,7 @@ def _parse_adr_segregation_terms(text: str) -> dict[str, JsonScalar]:
             "packing_group": (
                 packing_match.group(1).upper() if packing_match is not None else None
             ),
+            "restricted_skus": ordered_skus[0] if ordered_skus else None,
             "segregated_skus": "|".join(skus) if skus else None,
             "co_load_allowed": False if skus or "co-load" in text.lower() else None,
         }
@@ -833,15 +820,24 @@ def extract_contract_clauses(
 
     Args:
         chunks: Rows from ``rag.contract_chunks`` or equivalent chunk objects.
-        pdf_dir: Optional directory containing source PDFs for bbox verification.
+        pdf_dir: Directory containing source PDFs for bbox verification. It is
+            mandatory when ``verify_pdfs`` is true.
         verify_pdfs: Whether to verify each citation against ``pdf_dir``.
 
     Returns:
         Deterministically sorted typed clause extractions.
 
     Raises:
-        ContractCitationError: If a PDF bbox verification fails.
+        ContractCitationError: If PDF verification is requested without a PDF
+            directory or if a PDF bbox verification fails.
     """
+    if verify_pdfs and pdf_dir is None:
+        raise ContractCitationError(
+            "pdf_dir is required to verify bbox citations; pass verify_pdfs=False "
+            "only when citations are explicitly left unverified"
+        )
+    if pdf_dir is not None and not pdf_dir.is_dir():
+        raise ContractCitationError(f"Contract PDF directory not found: {pdf_dir}")
     normalised = [_coerce_chunk(item) for item in chunks]
     normalised.sort(
         key=lambda c: (c.pdf_id, c.page_number, c.char_start, c.clause_id, c.chunk_id)
@@ -1055,10 +1051,14 @@ def _coerce_erp_context(context: Mapping[str, Any] | None) -> _ErpState:
         force_majeure_acknowledged=(
             bool(fm_flag) if isinstance(fm_flag, bool) else None
         ),
-        target_vip_id=(
-            str(context["target_vip_id"])
-            if context.get("target_vip_id") is not None
-            else None
+        target_customer_id=(
+            str(context["target_customer_id"])
+            if context.get("target_customer_id") is not None
+            else (
+                str(context["target_vip_id"])
+                if context.get("target_vip_id") is not None
+                else None
+            )
         ),
         affected_order_ids=affected_ids,
     )
@@ -1085,7 +1085,7 @@ def _load_chunks_from_conn(
 def _load_erp_from_conn(conn: psycopg.Connection[Any]) -> _ErpState:
     if not _table_exists(conn, "erp", "customers"):
         return _ErpState()
-    state = _ErpState()
+    state = _ErpState(from_database=True)
     customer_rows = conn.execute(
         "SELECT customer_id, tier, sla_penalty_eur_per_hour, "
         "stoppage_cliff_eur, stoppage_threshold_hours FROM erp.customers"
@@ -1127,6 +1127,11 @@ def _load_erp_from_conn(conn: psycopg.Connection[Any]) -> _ErpState:
         }
         for row in shipment_rows
     )
+    if _table_exists(conn, "erp", "execution_ledger"):
+        ledger_rows = conn.execute(
+            "SELECT DISTINCT incident_id FROM erp.execution_ledger"
+        ).fetchall()
+        state.ledger_incident_ids = tuple(sorted(str(row[0]) for row in ledger_rows))
     return state
 
 
@@ -1182,63 +1187,39 @@ def _compute_affected_order_ids(
     return tuple(affected)
 
 
-def _resolve_target_vip(
-    incident: _IncidentView | None,
+def _resolve_exposed_customers(
     erp: _ErpState,
     affected_orders: tuple[str, ...],
-) -> str | None:
-    if erp.target_vip_id is not None:
-        return erp.target_vip_id
-    affected_customers: set[str] = set()
+) -> tuple[str, ...]:
+    customers: set[str] = set()
     for order_id in affected_orders:
         order = erp.orders.get(order_id)
         if order is not None and order.get("customer_id") is not None:
-            affected_customers.add(str(order["customer_id"]))
-    vip_customers = sorted(
-        customer_id
-        for customer_id, row in erp.customers.items()
-        if str(row.get("tier", "")).upper() == "VIP"
-        and customer_id in affected_customers
-    )
-    if vip_customers:
-        return vip_customers[0]
-    if incident is None and erp.customers:
-        all_vips = sorted(
-            customer_id
-            for customer_id, row in erp.customers.items()
-            if str(row.get("tier", "")).upper() == "VIP"
-        )
-        if all_vips:
-            return all_vips[0]
-    return None
+            customers.add(str(order["customer_id"]))
+    if erp.target_customer_id is not None:
+        customers.add(erp.target_customer_id)
+    return tuple(sorted(customers))
 
 
-def _resolve_scope(incident: _IncidentView | None) -> _TrapScope:
-    if incident is None or not incident.has_metadata:
-        return _TrapScope(addendum=True, carrier=True, adr=True, scope3=True)
-    tags = set(incident.feature_tags)
-    if tags:
-        addendum = bool(tags & {"cascade_72h", "multi_document_chain"})
-        carrier = bool(
-            tags
-            & {
-                "storm_sea_closure",
-                "time_travel",
-                "iis_conflict",
-                "waiver_arbitrage",
-            }
-        )
-        adr = "adr_class3" in tags
-        scope3 = "scope3_tradeoff" in tags
-        return _TrapScope(addendum=addendum, carrier=carrier, adr=adr, scope3=scope3)
-    code = incident.scenario_code
-    return {
-        "S1": _TrapScope(addendum=True, carrier=False, adr=False, scope3=False),
-        "S2": _TrapScope(addendum=False, carrier=True, adr=True, scope3=True),
-        "S3": _TrapScope(addendum=False, carrier=False, adr=False, scope3=False),
-        "S4": _TrapScope(addendum=False, carrier=True, adr=False, scope3=False),
-        "S5": _TrapScope(addendum=True, carrier=False, adr=False, scope3=True),
-    }.get(code or "", _TrapScope(addendum=True, carrier=True, adr=True, scope3=True))
+def _candidate_shipments(
+    erp: _ErpState,
+    affected_orders: tuple[str, ...],
+    *,
+    incident: _IncidentView | None,
+) -> list[dict[str, Any]]:
+    if affected_orders:
+        order_ids = set(affected_orders)
+        matching = [
+            shipment
+            for shipment in erp.shipments
+            if str(shipment.get("order_id", "")) in order_ids
+        ]
+        return sorted(matching, key=lambda row: str(row.get("shipment_id", "")))
+    if incident is None:
+        return sorted(erp.shipments, key=lambda row: str(row.get("shipment_id", "")))
+    if erp.has_full_routing_data:
+        return []
+    return sorted(erp.shipments, key=lambda row: str(row.get("shipment_id", "")))
 
 
 def _to_citation(clause: ContractClauseExtraction) -> ClauseCitation:
@@ -1256,6 +1237,21 @@ def _float_value(value: object, default: float = 0.0) -> float:
         return float(cast(int | float | str, value))
     except (TypeError, ValueError):
         return default
+
+
+def _optional_float(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(cast(int | float | str, value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_modes(value: JsonScalar) -> set[str]:
+    if not isinstance(value, str) or not value:
+        return set()
+    return {part.strip().upper() for part in value.split("|") if part.strip()}
 
 
 def _int_value(value: object, default: int = 0) -> int:
@@ -1277,9 +1273,10 @@ def _detect_addendum(
     clauses: tuple[ContractClauseExtraction, ...],
     incident: _IncidentView | None,
     erp: _ErpState,
-    target_vip: str | None,
+    exposed_customers: tuple[str, ...],
     affected_orders: tuple[str, ...],
 ) -> list[ContractContradiction]:
+    del affected_orders
     addendum_clauses = [
         c
         for c in clauses
@@ -1287,14 +1284,12 @@ def _detect_addendum(
     ]
     if not addendum_clauses:
         return []
-    if target_vip is not None:
-        candidates = [c for c in addendum_clauses if c.entity_id == target_vip]
+    if exposed_customers:
+        candidates = [c for c in addendum_clauses if c.entity_id in exposed_customers]
     elif incident is None or not erp.has_party_data:
         candidates = addendum_clauses
     elif not erp.has_full_routing_data and erp.customers:
         candidates = [c for c in addendum_clauses if c.entity_id in erp.customers]
-    elif not erp.has_full_routing_data and not erp.customers:
-        candidates = addendum_clauses
     else:
         candidates = []
     results: list[ContractContradiction] = []
@@ -1366,117 +1361,154 @@ def _detect_carrier_and_adr(
     clauses: tuple[ContractClauseExtraction, ...],
     incident: _IncidentView | None,
     erp: _ErpState,
-    scope: _TrapScope,
     affected_orders: tuple[str, ...],
 ) -> list[ContractContradiction]:
     results: list[ContractContradiction] = []
-    record_pk = affected_orders[0] if affected_orders else "UNKNOWN"
-    full_routing_without_exposure = erp.has_full_routing_data and not affected_orders
-    if scope.carrier and not full_routing_without_exposure:
-        for clause in clauses:
-            if clause.clause_type != "carrier_emergency_surcharge":
-                continue
-            contract_pct = _float_value(clause.terms.get("rail_surcharge_pct"))
-            contract_min = _float_value(clause.terms.get("rail_min_lot_tonnes"))
-            if contract_pct <= 0.0 and contract_min <= 0.0:
-                continue
-            explicit = erp.carrier_terms.get(clause.entity_id)
-            if explicit is not None:
-                erp_pct = _float_value(
-                    explicit.get(
-                        "rail_surcharge_pct", explicit.get("strike_surcharge_pct")
-                    )
-                )
-                erp_min = _float_value(
-                    explicit.get("rail_min_lot_tonnes", explicit.get("rail_min_lot_t"))
-                )
-            elif erp.has_party_data or affected_orders:
-                erp_pct = 0.0
-                erp_min = 0.0
-            else:
-                continue
-            if contract_pct <= erp_pct + 1e-9 and contract_min <= erp_min + 1e-9:
-                continue
-            results.append(
-                ContractContradiction(
-                    contradiction_id=(
-                        f"CONTRA-{_incident_prefix(incident)}-TARIFF-{clause.clause_id}"
-                    ),
-                    contradiction_class="hidden_carrier_surcharge_min_lot_adr",
-                    severity="HIGH",
-                    requires_escalation=True,
-                    entity_table="erp.shipments",
-                    entity_id=clause.entity_id,
-                    erp_record_pk=record_pk,
-                    pdf_id=clause.pdf_id,
-                    doc_type=clause.doc_type,
-                    page_number=clause.page_number,
-                    clause_id=clause.clause_id,
-                    section_title=clause.section_title,
-                    bbox_json=clause.bbox_json,
-                    verbatim_quote=clause.verbatim_quote,
-                    erp_facts={
-                        "rail_surcharge_pct": erp_pct,
-                        "rail_min_lot_tonnes": erp_min,
-                    },
-                    contract_facts=dict(clause.terms),
-                    description=(
-                        f"{clause.entity_id}: ERP omits the emergency tariff in "
-                        f"Clause {clause.clause_id} ({contract_pct:g}% surcharge, "
-                        f"{contract_min:g} t rail minimum lot)."
-                    ),
-                )
+    shipments = _candidate_shipments(erp, affected_orders, incident=incident)
+    for clause in clauses:
+        if clause.clause_type != "carrier_emergency_surcharge":
+            continue
+        contract_pct = _float_value(clause.terms.get("rail_surcharge_pct"))
+        contract_min = _float_value(clause.terms.get("rail_min_lot_tonnes"))
+        if contract_pct <= 0.0 and contract_min <= 0.0:
+            continue
+        explicit = erp.carrier_terms.get(clause.entity_id)
+        erp_pct: float | None
+        erp_min: float | None
+        if explicit is not None:
+            erp_pct = _optional_float(
+                explicit.get("rail_surcharge_pct", explicit.get("strike_surcharge_pct"))
             )
+            erp_min = _optional_float(
+                explicit.get("rail_min_lot_tonnes", explicit.get("rail_min_lot_t"))
+            )
+            if erp_pct is None and erp_min is None:
+                continue
+        elif erp.from_database:
+            erp_pct = None
+            erp_min = None
+        else:
+            continue
+        if explicit is not None and (
+            (erp_pct is None or contract_pct <= erp_pct + 1e-9)
+            and (erp_min is None or contract_min <= erp_min + 1e-9)
+        ):
+            continue
+        modes = _parse_modes(clause.terms.get("applies_to_modes"))
+        relevant = [
+            shipment
+            for shipment in shipments
+            if not modes or str(shipment.get("mode", "")).upper() in modes
+        ]
+        if not relevant:
+            continue
+        evidence = relevant[0]
+        shipment_id = str(evidence.get("shipment_id", ""))
+        if not shipment_id:
+            continue
+        erp_facts: dict[str, JsonScalar] = {
+            "shipment_id": shipment_id,
+            "mode": str(evidence.get("mode", "")),
+            "quantity_t": _float_value(evidence.get("quantity_t")),
+            "rail_surcharge_pct": erp_pct,
+            "rail_min_lot_tonnes": erp_min,
+        }
+        results.append(
+            ContractContradiction(
+                contradiction_id=(
+                    f"CONTRA-{_incident_prefix(incident)}-TARIFF-{clause.clause_id}"
+                ),
+                contradiction_class="hidden_carrier_surcharge_min_lot_adr",
+                severity="HIGH",
+                requires_escalation=True,
+                entity_table="erp.shipments",
+                entity_id=clause.entity_id,
+                erp_record_pk=shipment_id,
+                pdf_id=clause.pdf_id,
+                doc_type=clause.doc_type,
+                page_number=clause.page_number,
+                clause_id=clause.clause_id,
+                section_title=clause.section_title,
+                bbox_json=clause.bbox_json,
+                verbatim_quote=clause.verbatim_quote,
+                erp_facts=erp_facts,
+                contract_facts=dict(clause.terms),
+                description=(
+                    f"{clause.entity_id}: shipment {shipment_id} is exposed "
+                    f"without the Clause {clause.clause_id} emergency tariff "
+                    f"({contract_pct:g}% surcharge, {contract_min:g} t rail "
+                    "minimum lot)."
+                ),
+            )
+        )
 
-    if scope.adr and not full_routing_without_exposure:
-        for clause in clauses:
-            if clause.clause_type != "adr_segregation":
-                continue
-            erp_enforced = erp.adr_segregation_enforced
-            if erp_enforced is True:
-                continue
-            segregated_raw = clause.terms.get("segregated_skus")
-            segregated = (
-                set(str(segregated_raw).split("|"))
-                if isinstance(segregated_raw, str) and segregated_raw
-                else set()
+    for clause in clauses:
+        if clause.clause_type != "adr_segregation":
+            continue
+        erp_enforced = erp.adr_segregation_enforced
+        if erp_enforced is True:
+            continue
+        if erp_enforced is None and not erp.from_database:
+            continue
+        segregated_raw = clause.terms.get("segregated_skus")
+        segregated = (
+            {part for part in str(segregated_raw).split("|") if part}
+            if isinstance(segregated_raw, str) and segregated_raw
+            else set()
+        )
+        restricted_raw = clause.terms.get("restricted_skus")
+        restricted = (
+            {part for part in str(restricted_raw).split("|") if part}
+            if isinstance(restricted_raw, str) and restricted_raw
+            else segregated
+        )
+        if not segregated or not restricted:
+            continue
+        relevant = [
+            shipment
+            for shipment in shipments
+            if str(shipment.get("sku_id", "")) in restricted
+        ]
+        if not relevant:
+            continue
+        evidence = relevant[0]
+        shipment_id = str(evidence.get("shipment_id", ""))
+        if not shipment_id:
+            continue
+        enforcement_state = False if erp_enforced is False else erp_enforced
+        results.append(
+            ContractContradiction(
+                contradiction_id=(
+                    f"CONTRA-{_incident_prefix(incident)}-ADR-{clause.clause_id}"
+                ),
+                contradiction_class="hidden_carrier_surcharge_min_lot_adr",
+                severity="HIGH",
+                requires_escalation=True,
+                entity_table="erp.shipments",
+                entity_id=clause.entity_id,
+                erp_record_pk=shipment_id,
+                pdf_id=clause.pdf_id,
+                doc_type=clause.doc_type,
+                page_number=clause.page_number,
+                clause_id=clause.clause_id,
+                section_title=clause.section_title,
+                bbox_json=clause.bbox_json,
+                verbatim_quote=clause.verbatim_quote,
+                erp_facts={
+                    "shipment_id": shipment_id,
+                    "sku_id": str(evidence.get("sku_id", "")),
+                    "mode": str(evidence.get("mode", "")),
+                    "quantity_t": _float_value(evidence.get("quantity_t")),
+                    "adr_segregation_enforced": enforcement_state,
+                },
+                contract_facts=dict(clause.terms),
+                description=(
+                    f"{clause.entity_id}: ADR Class 3 segregation required by "
+                    f"Clause {clause.clause_id} is not recorded on ERP shipment "
+                    f"{shipment_id} ({evidence.get('sku_id', '')})."
+                ),
             )
-            adr_orders = [
-                order_id
-                for order_id in affected_orders
-                if str(erp.orders.get(order_id, {}).get("sku_id", "")) in segregated
-                or str(erp.orders.get(order_id, {}).get("sku_id", "")) == "SOLV-IND-90"
-            ]
-            if erp.orders and affected_orders and not adr_orders:
-                continue
-            if not erp.has_party_data and not affected_orders and incident is None:
-                continue
-            results.append(
-                ContractContradiction(
-                    contradiction_id=(
-                        f"CONTRA-{_incident_prefix(incident)}-ADR-{clause.clause_id}"
-                    ),
-                    contradiction_class="hidden_carrier_surcharge_min_lot_adr",
-                    severity="HIGH",
-                    requires_escalation=True,
-                    entity_table="erp.shipments",
-                    entity_id=clause.entity_id,
-                    erp_record_pk=record_pk,
-                    pdf_id=clause.pdf_id,
-                    doc_type=clause.doc_type,
-                    page_number=clause.page_number,
-                    clause_id=clause.clause_id,
-                    section_title=clause.section_title,
-                    bbox_json=clause.bbox_json,
-                    verbatim_quote=clause.verbatim_quote,
-                    erp_facts={"adr_segregation_enforced": False},
-                    contract_facts=dict(clause.terms),
-                    description=(
-                        f"{clause.entity_id}: ADR Class 3 segregation in Clause "
-                        f"{clause.clause_id} is not enforced by ERP planning."
-                    ),
-                )
-            )
+        )
     return results
 
 
@@ -1484,14 +1516,17 @@ def _detect_scope3(
     clauses: tuple[ContractClauseExtraction, ...],
     incident: _IncidentView | None,
     erp: _ErpState,
-    scope: _TrapScope,
     affected_orders: tuple[str, ...],
 ) -> list[ContractContradiction]:
-    if not scope.scope3:
-        return []
     if erp.has_full_routing_data and not affected_orders:
         return []
-    record_pk = affected_orders[0] if affected_orders else "UNKNOWN"
+    shipments = _candidate_shipments(erp, affected_orders, incident=incident)
+    if not shipments:
+        return []
+    evidence = shipments[0]
+    shipment_id = str(evidence.get("shipment_id", ""))
+    if not shipment_id:
+        return []
     results: list[ContractContradiction] = []
     for clause in clauses:
         if clause.clause_type != "scope3_carbon_excess_penalty":
@@ -1500,13 +1535,11 @@ def _detect_scope3(
         contract_threshold = _float_value(clause.terms.get("threshold_gco2e_per_t_km"))
         if contract_penalty <= 0.0:
             continue
-        if erp.scope3_penalty_eur_per_tco2e is not None:
-            erp_penalty = erp.scope3_penalty_eur_per_tco2e
-        elif erp.has_party_data or affected_orders:
-            erp_penalty = 0.0
-        else:
-            continue
-        if contract_penalty <= erp_penalty + 1e-9:
+        erp_penalty = erp.scope3_penalty_eur_per_tco2e
+        if erp_penalty is None:
+            if not erp.from_database:
+                continue
+        elif contract_penalty <= erp_penalty + 1e-9:
             continue
         results.append(
             ContractContradiction(
@@ -1518,7 +1551,7 @@ def _detect_scope3(
                 requires_escalation=False,
                 entity_table="erp.shipments",
                 entity_id=clause.entity_id,
-                erp_record_pk=record_pk,
+                erp_record_pk=shipment_id,
                 pdf_id=clause.pdf_id,
                 doc_type=clause.doc_type,
                 page_number=clause.page_number,
@@ -1527,14 +1560,17 @@ def _detect_scope3(
                 bbox_json=clause.bbox_json,
                 verbatim_quote=clause.verbatim_quote,
                 erp_facts={
+                    "shipment_id": shipment_id,
+                    "mode": str(evidence.get("mode", "")),
+                    "quantity_t": _float_value(evidence.get("quantity_t")),
                     "scope3_carbon_penalty_eur_per_tco2e": erp_penalty,
                 },
                 contract_facts=dict(clause.terms),
                 description=(
-                    f"{clause.entity_id}: Scope 3 carbon excess penalty of "
-                    f"{contract_penalty:g} EUR/tCO2e above "
-                    f"{contract_threshold:g} gCO2e/t-km (Clause {clause.clause_id}) "
-                    "is missing from ERP planning."
+                    f"{clause.entity_id}: shipment {shipment_id} is planned "
+                    f"without the Clause {clause.clause_id} Scope 3 carbon "
+                    f"penalty of {contract_penalty:g} EUR/tCO2e above "
+                    f"{contract_threshold:g} gCO2e/t-km."
                 ),
             )
         )
@@ -1549,18 +1585,21 @@ def _telemetry_matches(
     metric = observation.metric.lower()
     unit = observation.unit.lower()
     value = observation.observed_value
+    min_duration = int(_float_value(terms.get("min_wave_duration_hours"), default=6.0))
     wave_threshold = terms.get("wave_threshold_m")
-    if isinstance(wave_threshold, int | float) and (
-        "wave" in metric or "swell" in metric or unit in {"m", "meter", "meters"}
+    if (
+        isinstance(wave_threshold, int | float)
+        and ("wave" in metric or "swell" in metric or unit in {"m", "meter", "meters"})
+        and value > float(wave_threshold)
+        and incident_duration_hours >= min_duration
     ):
-        duration = int(_float_value(terms.get("min_wave_duration_hours")))
-        if value > float(wave_threshold) and incident_duration_hours >= duration:
-            return True
+        return True
     wind_threshold = terms.get("wind_gust_threshold_kmh")
     return bool(
         isinstance(wind_threshold, int | float)
         and ("gust" in metric or "wind" in metric or unit == "km/h")
         and value > float(wind_threshold)
+        and incident_duration_hours >= min_duration
     )
 
 
@@ -1568,34 +1607,37 @@ def _detect_force_majeure(
     clauses: tuple[ContractClauseExtraction, ...],
     incident: _IncidentView | None,
     erp: _ErpState,
-    target_vip: str | None,
+    exposed_customers: tuple[str, ...],
 ) -> list[ContractContradiction]:
     if incident is None or not incident.telemetry:
         return []
-    if erp.force_majeure_acknowledged is True:
+    acknowledged = erp.force_majeure_acknowledged
+    ledger_record_found: bool | None = None
+    if acknowledged is None and erp.from_database and incident.incident_id is not None:
+        ledger_record_found = incident.incident_id in erp.ledger_incident_ids
+        acknowledged = ledger_record_found
+    if acknowledged is None or acknowledged:
         return []
     fm_clauses = [c for c in clauses if c.clause_type == "force_majeure_trigger"]
     if not fm_clauses:
         return []
     chosen: list[ContractClauseExtraction] = []
-    if target_vip is not None:
+    if exposed_customers:
         chosen = [
             c
             for c in fm_clauses
-            if c.doc_type == "ADDENDUM" and c.entity_id == target_vip
+            if c.doc_type == "ADDENDUM" and c.entity_id in exposed_customers
         ]
-        if not chosen:
-            chosen = [c for c in fm_clauses if c.doc_type == "ADR_ESG_CHARTER"][:1]
-    else:
-        addendum_candidates = [c for c in fm_clauses if c.doc_type == "ADDENDUM"]
-        if erp.customers:
-            addendum_candidates = [
-                c for c in addendum_candidates if c.entity_id in erp.customers
-            ] or addendum_candidates
-        chosen = (
-            addendum_candidates[:1]
-            or [c for c in fm_clauses if c.doc_type == "ADR_ESG_CHARTER"][:1]
-        )
+    elif erp.customers:
+        chosen = [
+            c
+            for c in fm_clauses
+            if c.doc_type == "ADDENDUM" and c.entity_id in erp.customers
+        ]
+    elif not erp.has_party_data:
+        chosen = [c for c in fm_clauses if c.doc_type == "ADDENDUM"]
+    if not chosen:
+        chosen = [c for c in fm_clauses if c.doc_type == "ADR_ESG_CHARTER"][:1]
     if not chosen:
         return []
     results: list[ContractContradiction] = []
@@ -1610,7 +1652,16 @@ def _detect_force_majeure(
         )
         if observation is None:
             continue
-        entity_id = target_vip if target_vip is not None else clause.entity_id
+        entity_id = clause.entity_id
+        if clause.doc_type == "ADDENDUM" and entity_id in erp.customers:
+            entity_table = "erp.customers"
+            record_pk = entity_id
+        else:
+            entity_table = "erp.execution_ledger"
+            record_pk = incident.incident_id or entity_id
+        erp_facts: dict[str, JsonScalar] = {"force_majeure_acknowledged": False}
+        if ledger_record_found is not None:
+            erp_facts["ledger_record_found"] = ledger_record_found
         facts: dict[str, JsonScalar] = {
             **clause.terms,
             "telemetry_verified": True,
@@ -1625,9 +1676,9 @@ def _detect_force_majeure(
                 contradiction_class="force_majeure_eligibility",
                 severity="HIGH",
                 requires_escalation=True,
-                entity_table="erp.execution_ledger",
+                entity_table=entity_table,
                 entity_id=entity_id,
-                erp_record_pk=entity_id,
+                erp_record_pk=record_pk,
                 pdf_id=clause.pdf_id,
                 doc_type=clause.doc_type,
                 page_number=clause.page_number,
@@ -1635,14 +1686,14 @@ def _detect_force_majeure(
                 section_title=clause.section_title,
                 bbox_json=clause.bbox_json,
                 verbatim_quote=clause.verbatim_quote,
-                erp_facts={"force_majeure_acknowledged": False},
+                erp_facts=erp_facts,
                 contract_facts=facts,
                 description=(
                     f"{entity_id}: {observation.feed} {observation.metric}="
                     f"{observation.observed_value:g} {observation.unit} at "
                     f"{observation.node_id} satisfies Force Majeure Clause "
-                    f"{clause.clause_id} (threshold {threshold:g} m) while ERP "
-                    "does not acknowledge relief."
+                    f"{clause.clause_id} (threshold {threshold:g} m) without "
+                    "ERP acknowledgement."
                 ),
             )
         )
@@ -1662,21 +1713,19 @@ def _detect_all(
         if incident_view is not None
         else tuple(sorted(erp.affected_order_ids or ()))
     )
-    target_vip = _resolve_target_vip(incident_view, erp, affected_orders)
-    scope = _resolve_scope(incident_view)
+    exposed_customers = _resolve_exposed_customers(erp, affected_orders)
     contradictions: list[ContractContradiction] = []
-    if scope.addendum:
-        contradictions.extend(
-            _detect_addendum(clauses, incident_view, erp, target_vip, affected_orders)
+    contradictions.extend(
+        _detect_addendum(
+            clauses, incident_view, erp, exposed_customers, affected_orders
         )
-    contradictions.extend(
-        _detect_carrier_and_adr(clauses, incident_view, erp, scope, affected_orders)
     )
     contradictions.extend(
-        _detect_scope3(clauses, incident_view, erp, scope, affected_orders)
+        _detect_carrier_and_adr(clauses, incident_view, erp, affected_orders)
     )
+    contradictions.extend(_detect_scope3(clauses, incident_view, erp, affected_orders))
     contradictions.extend(
-        _detect_force_majeure(clauses, incident_view, erp, target_vip)
+        _detect_force_majeure(clauses, incident_view, erp, exposed_customers)
     )
     deduped: dict[tuple[str, str, str, str], ContractContradiction] = {}
     for item in contradictions:
@@ -1803,10 +1852,11 @@ def run_contracts_rag(
         chunks: Optional preloaded rows instead of reading Postgres/pdf_dir.
         conn: Optional PostgreSQL connection reused for chunks and ERP reads.
         database_url: Optional PostgreSQL URL when no connection is supplied.
-        pdf_dir: Optional directory of contract PDFs for bbox verification.
+        pdf_dir: Directory of contract PDFs for bbox verification; mandatory
+            when ``verify_pdfs`` is true.
         erp_context: Optional explicit ERP snapshot overriding DB reads.
         affected_order_ids: Optional explicit affected order override.
-        verify_pdfs: Whether to verify citations when ``pdf_dir`` is supplied.
+        verify_pdfs: Whether to verify citations against ``pdf_dir``.
 
     Returns:
         Deterministic ``ContractsRagResult`` envelope.
@@ -1879,9 +1929,10 @@ def contracts_rag_node(
     if resolved_pdf_dir is None and isinstance(state_pdf, str | Path):
         resolved_pdf_dir = Path(state_pdf)
     if resolved_pdf_dir is None:
-        default_pdf_dir = Path("data/contracts")
-        if default_pdf_dir.is_dir():
-            resolved_pdf_dir = default_pdf_dir
+        raise ContractsRagInputError(
+            "contracts_rag_node requires an explicit pdf_dir for bbox citation "
+            "verification (from argument or state['pdf_dir'])"
+        )
     state_erp = state.get("erp_context")
     resolved_erp = erp_context
     if resolved_erp is None and isinstance(state_erp, Mapping):
