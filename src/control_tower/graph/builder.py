@@ -96,6 +96,11 @@ from control_tower.graph.state import (
     ControlTowerState,
     increment_node_count,
 )
+from control_tower.graph.tracing import (
+    TracedGraph,
+    configure_mlflow_tracing,
+    run_traced_node,
+)
 from control_tower.graph.verifier_guardrail import (
     CitationCheck,
     UnlockMoveCheck,
@@ -580,6 +585,7 @@ def build_control_tower_graph(
         Compiled ``StateGraph`` ready for ``invoke``/``ainvoke`` and checkpoint forks.
     """
     deps = dependencies if dependencies is not None else GraphDependencies()
+    configure_mlflow_tracing(deps.settings)
 
     def _intake(state: ControlTowerState) -> dict[str, Any]:
         _notify(deps, "intake", state)
@@ -954,18 +960,35 @@ def build_control_tower_graph(
         )
         return updates
 
+    def _traced_node(
+        name: str,
+        fn: Callable[[ControlTowerState], dict[str, Any]],
+    ) -> Any:
+        def _wrapped(state: ControlTowerState) -> dict[str, Any]:
+            return run_traced_node(name, state, lambda: fn(state))
+
+        return _wrapped
+
     workflow: StateGraph[Any, Any, Any, Any] = StateGraph(ControlTowerState)
-    workflow.add_node("intake", _intake)
-    workflow.add_node("impact_sql_agent", _impact_sql)
-    workflow.add_node("contracts_rag_agent", _contracts_rag)
-    workflow.add_node("evidence_join", _evidence_join)
-    workflow.add_node("constraint_parser", _constraint_parser)
-    workflow.add_node("optimizer", _optimizer)
-    workflow.add_node("waiver_arbitrage", _waiver_arbitrage)
-    workflow.add_node("verifier_guardrail", _verifier_guardrail)
-    workflow.add_node("dry_run_diff", _dry_run_diff)
-    workflow.add_node("hitl_approval", _hitl_approval)
-    workflow.add_node("erp_executor", _erp_executor)
+    workflow.add_node("intake", _traced_node("intake", _intake))
+    workflow.add_node("impact_sql_agent", _traced_node("impact_sql_agent", _impact_sql))
+    workflow.add_node(
+        "contracts_rag_agent", _traced_node("contracts_rag_agent", _contracts_rag)
+    )
+    workflow.add_node("evidence_join", _traced_node("evidence_join", _evidence_join))
+    workflow.add_node(
+        "constraint_parser", _traced_node("constraint_parser", _constraint_parser)
+    )
+    workflow.add_node("optimizer", _traced_node("optimizer", _optimizer))
+    workflow.add_node(
+        "waiver_arbitrage", _traced_node("waiver_arbitrage", _waiver_arbitrage)
+    )
+    workflow.add_node(
+        "verifier_guardrail", _traced_node("verifier_guardrail", _verifier_guardrail)
+    )
+    workflow.add_node("dry_run_diff", _traced_node("dry_run_diff", _dry_run_diff))
+    workflow.add_node("hitl_approval", _traced_node("hitl_approval", _hitl_approval))
+    workflow.add_node("erp_executor", _traced_node("erp_executor", _erp_executor))
 
     workflow.add_edge(START, "intake")
     workflow.add_edge("intake", "impact_sql_agent")
@@ -984,7 +1007,8 @@ def build_control_tower_graph(
     )
     workflow.add_edge("erp_executor", END)
 
-    return workflow.compile(checkpointer=checkpointer)
+    compiled = workflow.compile(checkpointer=checkpointer)
+    return cast(CompiledStateGraph[Any, Any, Any, Any], TracedGraph(compiled))
 
 
 @contextmanager
