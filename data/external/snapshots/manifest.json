@@ -1,0 +1,14 @@
+{
+  "snapshots": {
+    "ree_redata_grid.json": {
+      "bytes": 35177,
+      "feed": "ree_redata_grid",
+      "fetched_at": "2026-12-19T10:19:13.051139Z",
+      "filename": "ree_redata_grid.json",
+      "sha256": "dcc0a5687318a6bc1f216e50b590433db051a8356d5049c59645fde0ea12e69e",
+      "source_date": "2026-12-17",
+      "source_url": "https://apidatos.ree.es/es/datos/generacion/no-renovables-detalle-emisiones-CO2 + https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-real"
+    }
+  },
+  "version": 1
+}
