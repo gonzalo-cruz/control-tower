@@ -1,0 +1,88 @@
+[project]
+name = "control-tower"
+version = "0.1.0"
+description = "Iberian Supply Chain Disruption Control Tower (v2.0)"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.scripts]
+eval = "control_tower.evals.runner:main"
+chaos = "control_tower.evals.chaos:main"
+
+[build-system]
+requires = ["uv_build>=0.11.14,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+line-length = 88
+indent-width = 4
+extend-exclude = [".agents", ".claude", "web", "data"]
+
+[tool.ruff.lint]
+# Constraints live in checks, not in AGENTS.md prose: every rule an agent has
+# broken twice belongs here (or in a test), never as a new warning paragraph.
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "N",
+    "D",
+    "UP",
+    "B",
+    "C4",
+    "SIM",
+    "S",
+    "T20",
+    "PTH",
+    "DTZ",
+    "TID",
+    "RUF",
+]
+ignore = [
+    "E501",
+    "S311",   # random is not used for crypto
+    "RUF001", # ambiguity not worth the noise in prose strings
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Ban whole classes of mistake instead of reviewing for them.
+"requests".msg = "Use httpx (already a dependency); requests is not installed."
+"urllib.request".msg = "Use httpx for HTTP calls instead of urllib.request."
+"pickle".msg = "Avoid raw pickle for artifacts; use joblib, safetensors, or MLflow."
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "D", "S603", "S607"]
+"scripts/**" = ["T201"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "e2e: end-to-end / contract tests that drive the real app or boundary",
+]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+strict = true
+warn_unused_configs = true
+ignore_missing_imports = true
+exclude = ["^\\.venv/", "^\\.agents/", "^\\.claude/", "^web/", "^data/"]
