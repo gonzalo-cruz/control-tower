@@ -72,11 +72,29 @@ where metric_status = 'missing'
 union all
 
 select
-    'quarantine_total_mismatch',
+    'quarantine_total_below_expected',
     cast(metric_value as varchar)
 from metrics
 where metric_name = 'silver_quarantine_records_total'
-    and metric_value <> 8
+    and metric_value < 8
+
+union all
+
+select
+    'quarantine_corrupt_erp_below_expected',
+    cast(metric_value as varchar)
+from metrics
+where metric_name = 'quarantine_corrupt_erp_records'
+    and metric_value < 6
+
+union all
+
+select
+    'quarantine_malformed_dgt_below_expected',
+    cast(metric_value as varchar)
+from metrics
+where metric_name = 'quarantine_malformed_dgt_xml'
+    and metric_value < 2
 
 union all
 

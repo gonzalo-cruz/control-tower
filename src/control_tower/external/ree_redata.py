@@ -725,9 +725,10 @@ class ReeRedataClient:
         )
 
 
-def _grid_carbon_rows(
+def build_grid_carbon_rows(
     snapshot: RedataFeedSnapshot, *, ingested_at: datetime
 ) -> list[dict[str, object]]:
+    """Build Bronze row dicts for REData grid carbon and spot prices."""
     rows: list[dict[str, object]] = []
     for record in snapshot.records:
         rows.append(
@@ -777,7 +778,7 @@ def ingest_grid_carbon_feed(
     bronze_dir = settings.delta_bronze_dir
     bronze_dir.mkdir(parents=True, exist_ok=True)
     table_path = bronze_dir / GRID_CARBON_TABLE
-    rows = _grid_carbon_rows(snapshot, ingested_at=ingested_at)
+    rows = build_grid_carbon_rows(snapshot, ingested_at=ingested_at)
     table = pa.Table.from_pylist(rows, schema=GRID_CARBON_SCHEMA)
     write_deltalake(
         str(table_path),

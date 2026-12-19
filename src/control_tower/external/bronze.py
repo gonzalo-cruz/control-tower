@@ -154,9 +154,10 @@ def _common_provenance(
     }
 
 
-def _fuel_rows(
+def build_fuel_price_rows(
     snapshot: FeedSnapshot[ProvinceFuelPrice], *, ingested_at: datetime
 ) -> list[dict[str, object]]:
+    """Build Bronze row dicts for provincial MITECO fuel prices."""
     provenance = _common_provenance(snapshot, source="MITECO", ingested_at=ingested_at)
     rows: list[dict[str, object]] = []
     for record in snapshot.records:
@@ -177,9 +178,10 @@ def _fuel_rows(
     return rows
 
 
-def _weather_rows(
+def build_weather_rows(
     snapshot: FeedSnapshot[WeatherObservation], *, ingested_at: datetime
 ) -> list[dict[str, object]]:
+    """Build Bronze row dicts for Open-Meteo weather and marine observations."""
     provenance = _common_provenance(
         snapshot, source="Open-Meteo", ingested_at=ingested_at
     )
@@ -211,9 +213,10 @@ def _weather_rows(
     return rows
 
 
-def _osrm_rows(
+def build_osrm_rows(
     snapshot: FeedSnapshot[OsrmRoute], *, ingested_at: datetime
 ) -> list[dict[str, object]]:
+    """Build Bronze row dicts for OSRM route distances and GeoJSON geometry."""
     provenance = _common_provenance(snapshot, source="OSRM", ingested_at=ingested_at)
     rows: list[dict[str, object]] = []
     for route in snapshot.records:
@@ -334,7 +337,7 @@ def ingest_external_feeds(
 
     try:
         fuel_snapshot = fuel_client.fetch(requested_mode)
-        fuel_rows = _fuel_rows(fuel_snapshot, ingested_at=ingested_at)
+        fuel_rows = build_fuel_price_rows(fuel_snapshot, ingested_at=ingested_at)
         _write_table(fuel_path, fuel_rows, FUEL_SCHEMA)
         feeds["miteco_fuel_prices"] = _status(
             feed="miteco_fuel_prices",
@@ -354,7 +357,7 @@ def ingest_external_feeds(
 
     try:
         weather_snapshot = weather_client.fetch(requested_mode)
-        weather_rows = _weather_rows(weather_snapshot, ingested_at=ingested_at)
+        weather_rows = build_weather_rows(weather_snapshot, ingested_at=ingested_at)
         _write_table(weather_path, weather_rows, WEATHER_SCHEMA)
         feeds["open_meteo_weather"] = _status(
             feed="open_meteo_weather",
@@ -374,7 +377,7 @@ def ingest_external_feeds(
 
     try:
         osrm_snapshot = osrm_client.fetch(requested_mode)
-        osrm_rows = _osrm_rows(osrm_snapshot, ingested_at=ingested_at)
+        osrm_rows = build_osrm_rows(osrm_snapshot, ingested_at=ingested_at)
         _write_table(osrm_path, osrm_rows, OSRM_SCHEMA)
         feeds["osrm_routes"] = _status(
             feed="osrm_routes",

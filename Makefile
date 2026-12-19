@@ -1,9 +1,12 @@
-.PHONY: help verify doctor test lint format format-check type-check check clean
+.PHONY: help verify doctor seed pipeline health test lint format format-check type-check check clean
 
 help:
 	@echo "Available commands:"
 	@echo "  make verify       - Run the canonical verification gate (ruff, format, mypy, tests)"
 	@echo "  make doctor       - Smoke-check toolchain, Postgres+pgvector, MLflow 3, Delta"
+	@echo "  make seed         - Seed deterministic synthetic ERP baseline into PostgreSQL erp.*"
+	@echo "  make pipeline     - Fetch 5 cached feeds, build Delta v0..v2, run dbt and health"
+	@echo "  make health       - Print Delta v0..v2 diff, feed freshness and quarantine impact"
 	@echo "  make test         - Run pytest"
 	@echo "  make lint         - Run ruff check"
 	@echo "  make format       - Format with ruff"
@@ -17,6 +20,15 @@ verify:
 
 doctor:
 	uv run python -m control_tower.doctor
+
+seed:
+	uv run python -m control_tower.db.seed
+
+pipeline:
+	uv run python -m control_tower.lakehouse.ingest
+
+health:
+	uv run python -m control_tower.lakehouse.health
 
 test:
 	uv run pytest -v

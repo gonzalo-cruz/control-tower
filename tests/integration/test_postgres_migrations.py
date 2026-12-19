@@ -194,7 +194,7 @@ def test_erp_round_trip_and_ledger_idempotency(db_url: str) -> None:
             conn.execute(
                 "INSERT INTO erp.inventory (node_id, sku_id, quantity_t) "
                 "VALUES (%s, %s, %s)",
-                ("HUB-VAL", "PP-HOMO-25", 120.0),
+                ("HUB-RT-VAL", "PP-HOMO-25", 120.0),
             )
             conn.execute(
                 "INSERT INTO erp.execution_ledger (idempotency_key, "

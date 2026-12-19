@@ -250,6 +250,26 @@ def diff_table_versions(
     """
     before_table = read_table_version(table_path, version=from_version)
     after_table = read_table_version(table_path, version=to_version)
+    return diff_tables(
+        table_path.name,
+        before_table,
+        after_table,
+        from_version=from_version,
+        to_version=to_version,
+        key_columns=key_columns,
+    )
+
+
+def diff_tables(
+    table_name: str,
+    before_table: pa.Table,
+    after_table: pa.Table,
+    *,
+    from_version: int,
+    to_version: int,
+    key_columns: Sequence[str] = (),
+) -> DeltaTableDiff:
+    """Compute a deterministic row-level diff between two in-memory snapshots."""
     before_rows = [_json_safe(row) for row in before_table.to_pylist()]
     after_rows = [_json_safe(row) for row in after_table.to_pylist()]
 
@@ -278,7 +298,7 @@ def diff_table_versions(
                 changed_keys.append(token)
 
     return DeltaTableDiff(
-        table_name=table_path.name,
+        table_name=table_name,
         from_version=from_version,
         to_version=to_version,
         rows_before=before_table.num_rows,

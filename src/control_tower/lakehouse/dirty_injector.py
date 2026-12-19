@@ -516,6 +516,12 @@ def _dgt_row(
     raw_xml: str,
     snapshot_sha256: str,
     base_time: datetime,
+    source: str = _DGT_SOURCE,
+    source_url: str = _DGT_SOURCE_URL,
+    requested_mode: str = "snapshot",
+    fetch_mode: str = "snapshot",
+    degraded: bool = False,
+    ingested_at: datetime | None = None,
 ) -> Row:
     """Build one raw DGT DATEX II Bronze row with feed-level provenance."""
     return {
@@ -523,14 +529,14 @@ def _dgt_row(
         "situation_id": situation_id,
         "record_id": record_pk,
         "raw_xml": raw_xml,
-        "source": _DGT_SOURCE,
-        "source_url": _DGT_SOURCE_URL,
-        "requested_mode": "snapshot",
-        "fetch_mode": "snapshot",
-        "degraded": False,
+        "source": source,
+        "source_url": source_url,
+        "requested_mode": requested_mode,
+        "fetch_mode": fetch_mode,
+        "degraded": degraded,
         "snapshot_sha256": snapshot_sha256,
         "fetched_at": base_time,
-        "ingested_at": base_time,
+        "ingested_at": ingested_at or base_time,
     }
 
 
@@ -895,8 +901,19 @@ def inject_bronze_dirt(
     erp_rows: Mapping[str, list[Row]],
     external_rows: Mapping[str, list[Row]],
     schema_faults: SchemaFaultLabel,
+    *,
+    dgt_snapshot_sha256: str | None = None,
 ) -> tuple[dict[str, list[Row]], dict[str, list[Row]], BronzeDirtyReport]:
-    """Return deep-copied dirty ERP/external rows plus a dirty-injection report."""
+    """Return deep-copied dirty ERP/external rows plus a dirty-injection report.
+
+    Args:
+        erp_rows: Clean ERP Bronze rows before injection.
+        external_rows: Clean external-feed Bronze rows (v1 snapshot).
+        schema_faults: Canonical S3 schema-fault label to apply in ``v2``.
+        dgt_snapshot_sha256: Optional feed-level DGT snapshot digest to preserve
+            for all DGT rows; when omitted the fixture digest is recomputed as
+            before for deterministic test fixtures.
+    """
     dirty_erp = {table: [dict(row) for row in rows] for table, rows in erp_rows.items()}
     dirty_external = {
         table: [dict(row) for row in rows] for table, rows in external_rows.items()
@@ -947,12 +964,21 @@ def inject_bronze_dirt(
                 rejection_rule=xml_spec.rejection_rule,
             )
         )
-    feed_raw_xmls = [str(row["raw_xml"]) for row in dgt_rows] + [
-        raw_xml for _, _, raw_xml in malformed_payloads
-    ]
-    feed_snapshot_sha = _sha256_text(_canonical_json(feed_raw_xmls))
+    if dgt_snapshot_sha256 is None:
+        feed_raw_xmls = [str(row["raw_xml"]) for row in dgt_rows] + [
+            raw_xml for _, _, raw_xml in malformed_payloads
+        ]
+        feed_snapshot_sha = _sha256_text(_canonical_json(feed_raw_xmls))
+    else:
+        feed_snapshot_sha = dgt_snapshot_sha256
     for row in dgt_rows:
         row["snapshot_sha256"] = feed_snapshot_sha
+    provenance_row = dgt_rows[0]
+    source = str(provenance_row.get("source") or _DGT_SOURCE)
+    source_url = str(provenance_row.get("source_url") or _DGT_SOURCE_URL)
+    requested_mode = str(provenance_row.get("requested_mode") or "snapshot")
+    fetch_mode = str(provenance_row.get("fetch_mode") or "snapshot")
+    degraded = bool(provenance_row.get("degraded") is True)
     for record_pk, _, raw_xml in malformed_payloads:
         dgt_rows.append(
             _dgt_row(
@@ -961,6 +987,11 @@ def inject_bronze_dirt(
                 raw_xml=raw_xml,
                 snapshot_sha256=feed_snapshot_sha,
                 base_time=base_time,
+                source=source,
+                source_url=source_url,
+                requested_mode=requested_mode,
+                fetch_mode=fetch_mode,
+                degraded=degraded,
             )
         )
 
@@ -999,6 +1030,8 @@ def build_bronze_history(
     bronze_dir: Path,
     *,
     dataset: SyntheticDataset | None = None,
+    external_rows: Mapping[str, Sequence[Row]] | None = None,
+    dgt_snapshot_sha256: str | None = None,
     overwrite: bool = False,
 ) -> BronzeHistoryResult:
     """Build Bronze raw tables and commit explicit v0, v1 and v2 Delta versions.
@@ -1007,6 +1040,16 @@ def build_bronze_history(
     place only after every table reaches ``v2``. A failed or interrupted build
     therefore never leaves mixed table versions, and an existing lakehouse can
     be replaced intentionally with ``overwrite=True`` (CLI ``--force``).
+
+    Args:
+        bronze_dir: Target Bronze Delta directory.
+        dataset: Optional generated dataset; defaults to ``generate_dataset()``.
+        external_rows: Optional v1 external-feed rows keyed by Bronze table
+            name (from the real cached snapshot connectors). When omitted the
+            deterministic in-repo fixture rows are used.
+        dgt_snapshot_sha256: Optional feed-level DGT snapshot digest to keep on
+            every DGT row (v1 and v2) instead of recomputing a fixture digest.
+        overwrite: Atomically replace an existing Bronze lakehouse.
     """
     target = Path(bronze_dir)
     if target.exists() and any(target.iterdir()) and not overwrite:
@@ -1020,12 +1063,25 @@ def build_bronze_history(
     base_time = resolved.erp_baseline.base_time
 
     clean_erp = _clean_erp_rows(resolved)
-    external_v1 = build_external_fixture_rows(base_time)
+    if external_rows is None:
+        external_v1 = build_external_fixture_rows(base_time)
+    else:
+        missing_tables = sorted(set(EXTERNAL_TABLES) - set(external_rows))
+        if missing_tables:
+            msg = "Missing external Bronze tables: " + ", ".join(missing_tables)
+            raise ValueError(msg)
+        external_v1 = {
+            table_name: [dict(row) for row in external_rows[table_name]]
+            for table_name in EXTERNAL_TABLES
+        }
     external_v0: dict[str, list[Row]] = {
         table_name: [] for table_name in EXTERNAL_TABLES
     }
     dirty_erp, dirty_external, report = inject_bronze_dirt(
-        clean_erp, external_v1, schema_faults
+        clean_erp,
+        external_v1,
+        schema_faults,
+        dgt_snapshot_sha256=dgt_snapshot_sha256,
     )
 
     snapshots: dict[int, dict[str, pa.Table]] = {
