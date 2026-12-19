@@ -1,0 +1,32 @@
+{
+  "snapshots": {
+    "miteco_fuel_prices.json": {
+      "bytes": 3205940,
+      "feed": "miteco_fuel_prices",
+      "fetched_at": "2026-12-19T10:20:16.220655Z",
+      "filename": "miteco_fuel_prices.json",
+      "sha256": "fdef00f985fbb6e4e56fb212b193f20a8ab208dff7382e91b880afbb65c31f78",
+      "source_date": "2026-12-15",
+      "source_url": "https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/PreciosCarburantes/EstacionesTerrestresHist/15-12-2026"
+    },
+    "open_meteo_weather.json": {
+      "bytes": 39492,
+      "feed": "open_meteo_weather",
+      "fetched_at": "2026-12-19T10:08:59.870528Z",
+      "filename": "open_meteo_weather.json",
+      "sha256": "0ee125d0536bb1b7db033c3bdb872c0a22498c82022ddec1b7aea2051a79793c",
+      "source_date": null,
+      "source_url": "https://api.open-meteo.com/v1/forecast + https://marine-api.open-meteo.com/v1/marine"
+    },
+    "osrm_routes.json": {
+      "bytes": 24171,
+      "feed": "osrm_routes",
+      "fetched_at": "2026-12-19T10:09:03.579569Z",
+      "filename": "osrm_routes.json",
+      "sha256": "49eb52f89db4e2e7564a711e035847d3c32fd14d9637cf11e3992f01af655ff0",
+      "source_date": null,
+      "source_url": "https://router.project-osrm.org/route/v1/driving"
+    }
+  },
+  "version": 1
+}

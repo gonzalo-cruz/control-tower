@@ -25,6 +25,7 @@ htmlcov/
 data/raw/
 data/delta/
 data/outputs/
+data/external/snapshots/.manifest.lock
 mlruns/
 *.parquet
 *.pyc
