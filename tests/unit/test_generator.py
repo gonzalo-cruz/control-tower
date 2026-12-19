@@ -19,6 +19,10 @@ from control_tower.synthetic.generator import (
     IncidentSpec,
     SplitName,
     SyntheticDataset,
+    _constraint_set_feasible,
+    _generate_baseline,
+    _numeric_term,
+    _reference_gross_savings,
     generate_dataset,
     write_generated_dataset,
 )
@@ -349,7 +353,7 @@ def test_ground_truth_labels_are_internally_consistent(
         for check in labels.force_majeure_checks:
             doc = documents[check.pdf_id]
             assert any(
-                clause.clause_id == check.clause_id and clause.page_number == 7
+                clause.clause_id == check.clause_id and clause.page_number == 5
                 for clause in doc.clauses
             )
             observation_payload = json.dumps(
@@ -362,16 +366,27 @@ def test_ground_truth_labels_are_internally_consistent(
             assert check.telemetry_sha256 == _sha256(observation_payload)
             assert check.eligible == (check.observed_wave_m > check.threshold_wave_m)
             assert check.notice_window_hours == 12
+            assert check.min_duration_hours == 6
+            assert check.wind_gust_threshold_kmh == 90.0
             assert check.observed_wave_m == check.observation.observed_value
 
         for move in labels.unlock_moves:
             doc = documents[move.pdf_id]
             assert doc.doc_type == move.doc_type
-            assert any(
-                clause.clause_id == move.clause_id
-                and clause.page_number == move.page_number
+            matching_clauses = [
+                clause
                 for clause in doc.clauses
-            )
+                if clause.clause_id == move.clause_id
+                and clause.page_number == move.page_number
+            ]
+            assert len(matching_clauses) == 1
+            clause = matching_clauses[0]
+            if move.move_type == "APPLY_WAIVER":
+                assert move.fee_eur == _numeric_term(clause, "waiver_fee_eur")
+            elif move.move_type == "SPOT_CHARTER":
+                assert move.fee_eur == _numeric_term(clause, "spot_charter_fee_eur")
+            else:
+                assert move.fee_eur == 0.0
             assert move.expected_positive_roi == (
                 round(move.reference_gross_savings_eur - move.fee_eur, 2) > 0
             )
@@ -518,16 +533,14 @@ def test_scenario_s2_transiberia_waiver_and_scope3(
     )
 
     tariff = next(
-        item
-        for item in labels.contradictions
-        if item.pdf_id == "CTR-TRANSIBERIA-2026-TARIFF.pdf"
+        item for item in labels.contradictions if item.pdf_id == "CTR-TRANSIBERIA.pdf"
     )
     assert tariff.clause_id == "3.4"
     assert tariff.page_number == 2
     assert tariff.contract_facts["rail_surcharge_pct"] == 28.0
     assert tariff.contract_facts["rail_min_lot_tonnes"] == 60.0
     assert any(
-        item.clause_id == "2.1"
+        item.clause_id == "3.1"
         and item.contradiction_class == "hidden_carrier_surcharge_min_lot_adr"
         for item in labels.contradictions
     )
@@ -547,7 +560,7 @@ def test_scenario_s2_transiberia_waiver_and_scope3(
 
     move = labels.unlock_moves[0]
     assert move.move_type == "APPLY_WAIVER"
-    assert move.pdf_id == "CTR-TRANSIBERIA-2026-TARIFF.pdf"
+    assert move.pdf_id == "CTR-TRANSIBERIA.pdf"
     assert move.clause_id == "4.1"
     assert move.fee_eur == 4200.0
     assert move.reference_gross_savings_eur == 118_400.0
@@ -607,7 +620,11 @@ def test_scenario_s4_iis_and_spot_charter_unlock(
     assert any(
         item == "OP-BAN-NODE-TERM-PUE" for item in time_travel.iis_constraint_ids
     )
-    assert "OP-BAN-MODE-RAIL" in time_travel.iis_constraint_ids
+    # Minimal IIS: the rail ban is not required once Huelva + Puertollano are out.
+    assert frozenset(time_travel.iis_constraint_ids) == frozenset(
+        {f"DISRUPTION-{incident.incident_id}", "OP-BAN-NODE-TERM-PUE"}
+    )
+    assert "OP-BAN-MODE-RAIL" not in time_travel.iis_constraint_ids
     assert time_travel.shortfall_tonnes_by_sku_bucket
     assert all(
         next(iter(sku_map)).startswith("T+")
@@ -615,7 +632,7 @@ def test_scenario_s4_iis_and_spot_charter_unlock(
     )
     move = labels.unlock_moves[0]
     assert move.move_type == "SPOT_CHARTER"
-    assert move.pdf_id == "CTR-TRANSIBERIA-2026-TARIFF.pdf"
+    assert move.pdf_id == "CTR-TRANSIBERIA.pdf"
     assert move.clause_id == "9.2"
     assert move.fee_eur == 6800.0
     assert move.expected_positive_roi
@@ -705,3 +722,161 @@ def test_splits_do_not_leak_golden_incidents(tmp_path: Path) -> None:
     assert other.ground_truth.model_dump(mode="json") != (
         full.ground_truth.model_dump(mode="json")
     )
+
+
+def test_unlock_fees_match_clause_terms_and_reference_savings(
+    dataset: SyntheticDataset,
+) -> None:
+    labels_by_id = {item.incident_id: item for item in dataset.ground_truth.incidents}
+    documents = {doc.pdf_id: doc for doc in dataset.ground_truth.contract_documents}
+    baseline, index = _generate_baseline(DEFAULT_SEED, NETWORK)
+    assert baseline.orders
+
+    # Explicit regression for the even-index IberCargo fee bug (findings 1).
+    for incident_id in ("INC-F5-02", "INC-F5-06"):
+        move = labels_by_id[incident_id].unlock_moves[0]
+        assert move.fee_eur == 3600.0
+        assert move.pdf_id == "CTR-IBERICARGO.pdf"
+
+    for labels in dataset.ground_truth.incidents:
+        for move in labels.unlock_moves:
+            doc = documents[move.pdf_id]
+            clause = next(
+                clause
+                for clause in doc.clauses
+                if clause.clause_id == move.clause_id
+                and clause.page_number == move.page_number
+            )
+            if move.move_type == "APPLY_WAIVER":
+                assert move.fee_eur == _numeric_term(clause, "waiver_fee_eur")
+            elif move.move_type == "SPOT_CHARTER":
+                assert move.fee_eur == _numeric_term(clause, "spot_charter_fee_eur")
+            else:
+                assert move.fee_eur == 0.0
+            if labels.incident_id not in ("INC-F1-01", "INC-F2-01"):
+                assert move.reference_gross_savings_eur == _reference_gross_savings(
+                    index, labels.affected_order_ids
+                )
+
+
+def test_hub_inventory_coverage_matches_ground_truth_labels(
+    dataset: SyntheticDataset,
+) -> None:
+    baseline = dataset.erp_baseline
+    order_by_id = {row.order_id: row for row in baseline.orders}
+    leg_two_by_order = {
+        row.order_id: row
+        for row in baseline.shipments
+        if row.shipment_id.endswith("-L2")
+    }
+    daily_by_hub_sku: dict[tuple[str, str], float] = {}
+    for order_id, order in order_by_id.items():
+        hub_id = leg_two_by_order[order_id].origin_node_id
+        key = (hub_id, order.sku_id)
+        daily_by_hub_sku[key] = daily_by_hub_sku.get(key, 0.0) + order.quantity_t / 3.0
+    inventory = {
+        (row.node_id, row.sku_id): row.quantity_t
+        for row in baseline.inventory
+        if row.node_id.startswith("HUB-")
+    }
+    actual_coverage: dict[tuple[str, str], float] = {}
+    for key, quantity in inventory.items():
+        coverage = quantity / daily_by_hub_sku[key] * 24.0
+        actual_coverage[key] = coverage
+        assert (
+            abs(
+                coverage
+                - dataset.ground_truth.baseline_reference.hub_buffer_hours[key[0]][
+                    key[1]
+                ]
+            )
+            < 0.02
+        )
+
+    for labels in dataset.ground_truth.incidents:
+        touched: dict[str, set[str]] = {}
+        for order_id in labels.affected_order_ids:
+            order = order_by_id[order_id]
+            for shipment in baseline.shipments:
+                if (
+                    shipment.order_id == order_id
+                    and shipment.destination_node_id.startswith("HUB-")
+                ):
+                    touched.setdefault(shipment.destination_node_id, set()).add(
+                        order.sku_id
+                    )
+        for hub_id, skus in touched.items():
+            expected = min(actual_coverage[(hub_id, sku_id)] for sku_id in skus)
+            assert abs(labels.hub_depletion_hours[hub_id] - expected) < 0.11
+
+
+def test_iis_labels_are_derived_minimal_and_consistent(
+    dataset: SyntheticDataset,
+) -> None:
+    _, index = _generate_baseline(DEFAULT_SEED, NETWORK)
+    family_incidents = [
+        (incident, labels)
+        for incident, labels in zip(
+            dataset.incidents, dataset.ground_truth.incidents, strict=True
+        )
+        if incident.family == IncidentFamily.IIS_WAIVER_ARBITRAGE
+    ]
+    assert len(family_incidents) == 9
+
+    def feasible(incident: IncidentSpec, active_ids: frozenset[str]) -> bool:
+        disruption_id = f"DISRUPTION-{incident.incident_id}"
+        end_bucket = min(
+            BUCKET_COUNT,
+            incident.start_bucket + incident.duration_hours // 6,
+        )
+        return _constraint_set_feasible(
+            index,
+            disruption_id=disruption_id,
+            start_bucket=incident.start_bucket,
+            end_bucket=end_bucket,
+            disrupted_nodes=incident.disrupted_node_ids,
+            disrupted_edges=incident.disrupted_edge_ids,
+            disrupted_modes=incident.disrupted_modes,
+            operator_constraints=incident.operator_constraints,
+            active_ids=active_ids,
+        )
+
+    infeasible_count = 0
+    for incident, labels in family_incidents:
+        assert labels.time_travel is not None
+        disruption_id = f"DISRUPTION-{incident.incident_id}"
+        all_ids = frozenset(
+            {
+                disruption_id,
+                *(item.constraint_id for item in incident.operator_constraints),
+            }
+        )
+        full_feasible = feasible(incident, all_ids)
+        assert labels.expected_infeasible is (not full_feasible)
+        assert labels.time_travel.expected_initial_status == (
+            "INFEASIBLE" if labels.expected_infeasible else "FEASIBLE"
+        )
+        if labels.expected_infeasible:
+            infeasible_count += 1
+            iis = frozenset(labels.time_travel.iis_constraint_ids)
+            assert iis
+            assert iis <= all_ids
+            assert not feasible(incident, iis)
+            for constraint_id in sorted(iis):
+                assert feasible(incident, iis - {constraint_id}), (
+                    f"{incident.incident_id} IIS is not minimal: {constraint_id}"
+                )
+            assert labels.time_travel.shortfall_tonnes_by_sku_bucket
+        else:
+            assert labels.time_travel.iis_constraint_ids == ()
+            assert labels.time_travel.shortfall_tonnes_by_sku_bucket == {}
+    assert infeasible_count == 7
+    # S4 remains the documented INFEASIBLE scenario with a non-trivial IIS.
+    s4_labels = next(
+        labels
+        for incident, labels in family_incidents
+        if incident.scenario_code == "S4"
+    )
+    assert s4_labels.expected_infeasible is True
+    assert s4_labels.time_travel is not None
+    assert len(s4_labels.time_travel.iis_constraint_ids) >= 2

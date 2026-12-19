@@ -28,7 +28,7 @@ import json
 import math
 import random
 import sys
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -106,7 +106,15 @@ _HUB_BUFFER_HOURS: dict[str, dict[str, float]] = {
         "ADD-LUB-40": 18.0,
     },
 }
+# Each synthetic terminal can supply at most 25% of a bucket's total demand:
+# all five terminals together carry 5% headroom, while any two unavailable
+# terminals (e.g. an outage plus a banned terminal) make full service infeasible.
+_TERMINAL_DEMAND_SHARE_CAP = 0.25
 _UNMODELED_HUB_COVERAGE_HOURS = 24.0
+
+# Canonical S1/S2 reference savings documented in docs/01-project-spec.md.
+_S1_FORCE_MAJEURE_SAVINGS_EUR = 64_000.0
+_S2_WAIVER_GROSS_SAVINGS_EUR = 118_400.0
 
 _CONTRADICTION_CLASS = Literal[
     "stale_erp_vs_addendum_cliff",
@@ -187,6 +195,8 @@ class ForceMajeureCheck(_FrozenModel):
     trigger_feed: str
     threshold_wave_m: float
     observed_wave_m: float
+    min_duration_hours: int = Field(ge=1)
+    wind_gust_threshold_kmh: float = Field(gt=0.0)
     comparator: Literal[">", ">=", "<"]
     notice_window_hours: int = Field(ge=1)
     eligible: bool
@@ -195,7 +205,7 @@ class ForceMajeureCheck(_FrozenModel):
 
 
 class UnlockMoveSpec(_FrozenModel):
-    """Contract-grounded Unlock Move label with solver-verified reference ROI."""
+    """Contract-grounded Unlock Move label with deterministic reference ROI."""
 
     unlock_id: str
     move_type: _MoveType
@@ -511,6 +521,7 @@ class _BaselineIndex:
     order_buckets: dict[str, int]
     routes: dict[str, tuple[ErpShipmentRow, ...]]
     inventory: tuple[ErpInventoryRow, ...]
+    hub_sku_daily: dict[tuple[str, str], float]
 
 
 def _derive_rng(seed: int, *parts: str) -> random.Random:
@@ -596,7 +607,7 @@ def _generate_baseline(
     order_buckets: dict[str, int] = {}
     routes: dict[str, tuple[ErpShipmentRow, ...]] = {}
     order_rows: dict[str, ErpOrderRow] = {}
-    hub_sku_daily: dict[tuple[str, str], float] = defaultdict(float)
+    hub_sku_total: dict[tuple[str, str], float] = defaultdict(float)
     total_sku_daily: dict[str, float] = defaultdict(float)
 
     for customer_index, customer in enumerate(customers_sorted):
@@ -707,8 +718,10 @@ def _generate_baseline(
                     )
                 routes[order_id] = leg_rows
                 hub_id = last_mile.source_node_id
-                hub_sku_daily[(hub_id, sku_id)] += bucket_quantity / 4.0
+                hub_sku_total[(hub_id, sku_id)] += bucket_quantity
 
+    horizon_days = BUCKET_COUNT * BUCKET_HOURS / 24.0
+    hub_sku_daily = {key: total / horizon_days for key, total in hub_sku_total.items()}
     inventory: list[ErpInventoryRow] = []
     for hub in sorted(network.hubs, key=lambda item: item.node_id):
         for sku in sorted(network.skus, key=lambda item: item.sku_id):
@@ -766,10 +779,8 @@ def _generate_baseline(
         order_buckets=order_buckets,
         routes=routes,
         inventory=baseline.inventory,
+        hub_sku_daily=hub_sku_daily,
     )
-    # Guard against a generation change silently producing an unused inventory row.
-    for row in baseline.inventory:
-        _ = row.node_id
     return baseline, index
 
 
@@ -803,8 +814,8 @@ def _build_contract_documents(
                     ),
                 ),
                 ContractClauseSpec(
-                    clause_id="7.2",
-                    page_number=4,
+                    clause_id="7.1",
+                    page_number=2,
                     section_title="Service Levels and Liquidated Damages",
                     clause_type="stale_base_sla",
                     terms={
@@ -812,7 +823,7 @@ def _build_contract_documents(
                         "stoppage_cliff_eur": 0.0,
                     },
                     citation_quote=(
-                        "Clause 7.2 - Base liquidated damages: EUR "
+                        "Clause 7.1 - Base liquidated damages: EUR "
                         f"{stale_rate:,.2f} per hour; no furnace-restart cliff is "
                         "included in this schedule."
                     ),
@@ -824,8 +835,23 @@ def _build_contract_documents(
             doc_type="ADDENDUM",
             entity_id=customer.node_id,
             title=f"Signed Addendum 2026 - {customer.name}",
-            page_count=8,
+            page_count=6,
             clauses=(
+                ContractClauseSpec(
+                    clause_id="7.1",
+                    page_number=4,
+                    section_title="Amendment to Schedule 7",
+                    clause_type="addendum_precedence",
+                    terms={
+                        "superseded_clause": "7.1",
+                        "replacement_clause": "7.2",
+                    },
+                    citation_quote=(
+                        "Clause 7.1 - Clause 7.1 of the Master Supply Agreement is "
+                        "superseded by the amended terms in Clause 7.2 of this "
+                        "Amendment No. 1."
+                    ),
+                ),
                 ContractClauseSpec(
                     clause_id="7.2",
                     page_number=4,
@@ -844,21 +870,24 @@ def _build_contract_documents(
                 ),
                 ContractClauseSpec(
                     clause_id="11.3",
-                    page_number=7,
+                    page_number=5,
                     section_title="Force Majeure",
                     clause_type="force_majeure",
                     terms={
                         "wave_threshold_m": 3.5,
+                        "min_wave_duration_hours": 6,
+                        "wind_gust_threshold_kmh": 90.0,
                         "notice_window_hours": 12,
                         "eligible_event": (
-                            "marine storm wave height above 3.5 m or DGT "
-                            "Nivel Rojo/Negro closure"
+                            "Open-Meteo marine wave height above 3.5 m for 6 h "
+                            "or wind gusts above 90 km/h"
                         ),
                     },
                     citation_quote=(
                         "Clause 11.3 - Force Majeure: relief applies when "
-                        "Open-Meteo marine wave height exceeds 3.5 m with 12 hours "
-                        "prior written notice."
+                        "Open-Meteo marine wave height exceeds 3.5 m for at least "
+                        "6 h or wind gusts exceed 90 km/h, with written notice "
+                        "within 12 h and the SHA-256 telemetry hash."
                     ),
                 ),
             ),
@@ -868,7 +897,7 @@ def _build_contract_documents(
     documents.extend(
         (
             ContractDocumentSpec(
-                pdf_id="CTR-TRANSIBERIA-2026-TARIFF.pdf",
+                pdf_id="CTR-TRANSIBERIA.pdf",
                 doc_type="CARRIER_TARIFF",
                 entity_id="CARRIER-TRANSIBERIA",
                 title="TransIberia Carrier Tariff 2026",
@@ -877,31 +906,32 @@ def _build_contract_documents(
                     ContractClauseSpec(
                         clause_id="3.4",
                         page_number=2,
-                        section_title="Rail Surcharge and Minimum Lot",
+                        section_title="Emergency Surcharge and Rail Minimum Lot",
                         clause_type="hidden_carrier_surcharge_min_lot",
                         terms={
                             "rail_surcharge_pct": 28.0,
                             "rail_min_lot_tonnes": 60.0,
-                            "applies_to_mode": "RAIL",
+                            "applies_to_modes": "TRUCK|RAIL",
                         },
                         citation_quote=(
-                            "Clause 3.4 - Rail Surcharge and Minimum Lot: +28% "
-                            "surcharge and a mandatory 60 t rail minimum lot."
+                            "Clause 3.4 - Emergency Surcharge and Rail Minimum Lot: "
+                            "+28% surcharge and a mandatory 60 t rail minimum lot."
                         ),
                     ),
                     ContractClauseSpec(
                         clause_id="4.1",
                         page_number=3,
-                        section_title="Rail Minimum-Lot Waiver",
+                        section_title="Rail Min-Lot Waiver",
                         clause_type="rail_min_lot_waiver",
                         terms={
                             "waiver_fee_eur": 4200.0,
                             "waived_constraint": "rail_min_lot_tonnes",
-                            "waiver_scope": "one rail consignment per incident",
+                            "waiver_window_hours": 72,
                         },
                         citation_quote=(
-                            "Clause 4.1 - Rail Minimum-Lot Waiver: a EUR 4,200.00 "
-                            "fee waives one rail minimum-lot constraint per incident."
+                            "Clause 4.1 - Rail Min-Lot Waiver: a EUR 4,200.00 "
+                            "waiver fee per lane per 72 h window waives the 60 t "
+                            "rail minimum lot."
                         ),
                     ),
                     ContractClauseSpec(
@@ -921,7 +951,7 @@ def _build_contract_documents(
                 ),
             ),
             ContractDocumentSpec(
-                pdf_id="CTR-IBERICARGO-2026-TARIFF.pdf",
+                pdf_id="CTR-IBERICARGO.pdf",
                 doc_type="CARRIER_TARIFF",
                 entity_id="CARRIER-IBERICARGO",
                 title="IberCargo Carrier Tariff 2026",
@@ -930,31 +960,32 @@ def _build_contract_documents(
                     ContractClauseSpec(
                         clause_id="3.4",
                         page_number=2,
-                        section_title="Rail Surcharge and Minimum Lot",
+                        section_title="Emergency Surcharge and Rail Minimum Lot",
                         clause_type="hidden_carrier_surcharge_min_lot",
                         terms={
                             "rail_surcharge_pct": 22.0,
                             "rail_min_lot_tonnes": 60.0,
-                            "applies_to_mode": "RAIL",
+                            "applies_to_modes": "TRUCK|RAIL",
                         },
                         citation_quote=(
-                            "Clause 3.4 - Rail Surcharge and Minimum Lot: +22% "
-                            "surcharge and a mandatory 60 t rail minimum lot."
+                            "Clause 3.4 - Emergency Surcharge and Rail Minimum Lot: "
+                            "+22% surcharge and a mandatory 60 t rail minimum lot."
                         ),
                     ),
                     ContractClauseSpec(
                         clause_id="4.1",
                         page_number=3,
-                        section_title="Rail Minimum-Lot Waiver",
+                        section_title="Rail Min-Lot Waiver",
                         clause_type="rail_min_lot_waiver",
                         terms={
                             "waiver_fee_eur": 3600.0,
                             "waived_constraint": "rail_min_lot_tonnes",
-                            "waiver_scope": "one rail consignment per incident",
+                            "waiver_window_hours": 72,
                         },
                         citation_quote=(
-                            "Clause 4.1 - Rail Minimum-Lot Waiver: a EUR 3,600.00 "
-                            "fee waives one rail minimum-lot constraint per incident."
+                            "Clause 4.1 - Rail Min-Lot Waiver: a EUR 3,600.00 "
+                            "waiver fee per lane per 72 h window waives the 60 t "
+                            "rail minimum lot."
                         ),
                     ),
                     ContractClauseSpec(
@@ -974,15 +1005,15 @@ def _build_contract_documents(
                 ),
             ),
             ContractDocumentSpec(
-                pdf_id="CHT-ADR-ESG-2026.pdf",
+                pdf_id="CTR-ADR-ESG-CHARTER-2026.pdf",
                 doc_type="ADR_ESG_CHARTER",
-                entity_id="ENTITY-IBERIA-NETWORK",
-                title="ADR and ESG Charter 2026",
-                page_count=4,
+                entity_id="CHARTER-IBERIA",
+                title="ADR Safety and Scope 3 ESG Charter",
+                page_count=5,
                 clauses=(
                     ContractClauseSpec(
-                        clause_id="2.1",
-                        page_number=1,
+                        clause_id="3.1",
+                        page_number=3,
                         section_title="ADR Class 3 Segregation",
                         clause_type="adr_segregation",
                         terms={
@@ -993,23 +1024,23 @@ def _build_contract_documents(
                             "co_load_allowed": False,
                         },
                         citation_quote=(
-                            "Clause 2.1 - ADR Class 3 Segregation: SOLV-IND-90 "
-                            "(UN 3295, PG II) cannot be co-loaded with food-grade "
-                            "PP-HOMO-25."
+                            "Clause 3.1 - ADR Class 3 Segregation: SOLV-IND-90 "
+                            "(UN 3295, ADR Class 3, Packing Group II) cannot co-load "
+                            "with food-grade PP-HOMO-25."
                         ),
                     ),
                     ContractClauseSpec(
-                        clause_id="5.2",
-                        page_number=3,
-                        section_title="Scope 3 Carbon Excess Penalty",
+                        clause_id="4.2",
+                        page_number=4,
+                        section_title="Carbon Excess Penalty",
                         clause_type="scope3_carbon_excess_penalty",
                         terms={
-                            "carbon_excess_penalty_pct": 15.0,
-                            "threshold_kg_co2_per_t_km": 0.06,
+                            "threshold_gco2e_per_t_km": 45.0,
+                            "penalty_eur_per_tco2e": 95.0,
                         },
                         citation_quote=(
-                            "Clause 5.2 - Scope 3 Carbon Excess Penalty: 15% "
-                            "surcharge above 0.060 kg CO2/t-km."
+                            "Clause 4.2 - Carbon Excess Penalty: above 45 gCO2e per "
+                            "tonne-kilometre, a 95 EUR/tCO2e penalty applies."
                         ),
                     ),
                 ),
@@ -1088,11 +1119,7 @@ def _carrier_contradiction(
     documents: tuple[ContractDocumentSpec, ...],
 ) -> ContractContradiction:
     """Create the hidden carrier surcharge/min-lot contradiction tuple."""
-    pdf_id = (
-        "CTR-TRANSIBERIA-2026-TARIFF.pdf"
-        if carrier == "TRANSIBERIA"
-        else "CTR-IBERICARGO-2026-TARIFF.pdf"
-    )
+    pdf_id = _carrier_pdf(carrier)
     clause = _find_clause(documents, pdf_id, "3.4")
     return ContractContradiction(
         contradiction_id=f"CONTRA-{incident_id}-TARIFF-3.4",
@@ -1122,15 +1149,16 @@ def _adr_contradiction(
     documents: tuple[ContractDocumentSpec, ...],
 ) -> ContractContradiction:
     """Create the ADR Class 3 co-load ban contradiction tuple."""
-    clause = _find_clause(documents, "CHT-ADR-ESG-2026.pdf", "2.1")
+    charter_pdf = "CTR-ADR-ESG-CHARTER-2026.pdf"
+    clause = _find_clause(documents, charter_pdf, "3.1")
     return ContractContradiction(
-        contradiction_id=f"CONTRA-{incident_id}-ADR-2.1",
+        contradiction_id=f"CONTRA-{incident_id}-ADR-3.1",
         contradiction_class="hidden_carrier_surcharge_min_lot_adr",
         severity="HIGH",
         requires_escalation=True,
-        pdf_id="CHT-ADR-ESG-2026.pdf",
+        pdf_id=charter_pdf,
         doc_type="ADR_ESG_CHARTER",
-        entity_id="ENTITY-IBERIA-NETWORK",
+        entity_id="CHARTER-IBERIA",
         page_number=clause.page_number,
         clause_id=clause.clause_id,
         section_title=clause.section_title,
@@ -1148,22 +1176,23 @@ def _scope3_contradiction(
     documents: tuple[ContractDocumentSpec, ...],
 ) -> ContractContradiction:
     """Create the Scope 3 carbon excess penalty contradiction tuple."""
-    clause = _find_clause(documents, "CHT-ADR-ESG-2026.pdf", "5.2")
+    charter_pdf = "CTR-ADR-ESG-CHARTER-2026.pdf"
+    clause = _find_clause(documents, charter_pdf, "4.2")
     return ContractContradiction(
-        contradiction_id=f"CONTRA-{incident_id}-ESG-5.2",
+        contradiction_id=f"CONTRA-{incident_id}-ESG-4.2",
         contradiction_class="scope3_carbon_excess_penalty",
         severity="MEDIUM",
         requires_escalation=False,
-        pdf_id="CHT-ADR-ESG-2026.pdf",
+        pdf_id=charter_pdf,
         doc_type="ADR_ESG_CHARTER",
-        entity_id="ENTITY-IBERIA-NETWORK",
+        entity_id="CHARTER-IBERIA",
         page_number=clause.page_number,
         clause_id=clause.clause_id,
         section_title=clause.section_title,
         citation_quote=clause.citation_quote,
         erp_source="erp.shipments",
         erp_record_pk=record_pk,
-        erp_facts={"scope3_carbon_penalty_pct": 0.0},
+        erp_facts={"scope3_carbon_penalty_eur_per_tco2e": 0.0},
         contract_facts=dict(clause.terms),
     )
 
@@ -1206,6 +1235,8 @@ def _fm_check(
     eligible: bool,
     notice_window_hours: int = 12,
     threshold_wave_m: float = 3.5,
+    min_duration_hours: int = 6,
+    wind_gust_threshold_kmh: float = 90.0,
 ) -> ForceMajeureCheck:
     """Build a deterministic Force Majeure threshold check."""
     return ForceMajeureCheck(
@@ -1216,6 +1247,8 @@ def _fm_check(
         trigger_feed="open_meteo_marine",
         threshold_wave_m=threshold_wave_m,
         observed_wave_m=observation.observed_value,
+        min_duration_hours=min_duration_hours,
+        wind_gust_threshold_kmh=wind_gust_threshold_kmh,
         comparator=">",
         notice_window_hours=notice_window_hours,
         eligible=eligible,
@@ -1253,13 +1286,16 @@ def _unlock_move(
     gross_savings_eur: float,
     telemetry_sha256: str | None = None,
 ) -> UnlockMoveSpec:
-    """Create a solver-verifiable Unlock Move label with net ROI."""
+    """Create a contract-grounded Unlock Move label with reference ROI."""
+    if document.doc_type == "MSA":
+        msg = "An Unlock Move cannot cite a base MSA document"
+        raise ValueError(msg)
     net_roi = round(gross_savings_eur - fee_eur, 2)
     return UnlockMoveSpec(
         unlock_id=f"UNLOCK-{incident_id}-{move_type}",
         move_type=move_type,
         pdf_id=pdf_id,
-        doc_type=document.doc_type,  # type: ignore[arg-type]
+        doc_type=document.doc_type,
         clause_id=clause.clause_id,
         page_number=clause.page_number,
         entity_id=document.entity_id,
@@ -1272,6 +1308,15 @@ def _unlock_move(
     )
 
 
+def _numeric_term(clause: ContractClauseSpec, term: str) -> float:
+    """Return a validated numeric term from a contract clause."""
+    value = clause.terms.get(term)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        msg = f"Clause {clause.clause_id} lacks numeric term {term!r}"
+        raise ValueError(msg)
+    return float(value)
+
+
 def _carrier_for_index(index: int) -> Literal["TRANSIBERIA", "IBERICARGO"]:
     """Alternate synthetic carriers deterministically across incidents."""
     return "TRANSIBERIA" if index % 2 == 1 else "IBERICARGO"
@@ -1279,7 +1324,7 @@ def _carrier_for_index(index: int) -> Literal["TRANSIBERIA", "IBERICARGO"]:
 
 def _carrier_pdf(carrier: Literal["TRANSIBERIA", "IBERICARGO"]) -> str:
     """Return the carrier tariff PDF id for a synthetic carrier token."""
-    return f"CTR-{carrier}-2026-TARIFF.pdf"
+    return f"CTR-{carrier}.pdf"
 
 
 def _affected_order_ids(
@@ -1373,15 +1418,22 @@ def _build_vip_cliffs(
     affected_vip_ids: tuple[str, ...],
     *,
     start_bucket: int,
+    hub_depletion_hours: dict[str, float],
 ) -> dict[str, int]:
-    """Compute the earliest VIP stoppage-cliff bucket for affected VIPs."""
+    """Compute VIP stoppage-cliff buckets from threshold and hub buffer stock."""
     network = index.network
+    stockout_onset_hour = (
+        min(hub_depletion_hours.values()) if hub_depletion_hours else 0.0
+    )
     cliffs: dict[str, int] = {}
     for vip_id in affected_vip_ids:
         customer = network.node_by_id[vip_id]
         if not isinstance(customer, Customer):
             continue
-        raw_hour = start_bucket * BUCKET_HOURS + customer.stoppage_threshold_hours
+        raw_hour = max(
+            start_bucket * BUCKET_HOURS + customer.stoppage_threshold_hours,
+            stockout_onset_hour,
+        )
         cliff_bucket = min(BUCKET_COUNT, math.ceil(raw_hour / BUCKET_HOURS))
         cliffs[vip_id] = cliff_bucket
     return cliffs
@@ -1390,21 +1442,401 @@ def _build_vip_cliffs(
 def _hub_depletion_hours(
     index: _BaselineIndex, affected_ids: tuple[str, ...]
 ) -> dict[str, float]:
-    """Return minimum baseline buffer hours for hubs touched by affected orders."""
+    """Derive hub buffer depletion hours from emitted inventory and daily flow."""
     touched_skus: dict[str, set[str]] = defaultdict(set)
     for order_id in affected_ids:
         order = index.orders[order_id]
         for shipment in index.routes[order_id]:
             if shipment.destination_node_id.startswith("HUB-"):
                 touched_skus[shipment.destination_node_id].add(order.sku_id)
+    inventory_by_key = {
+        (row.node_id, row.sku_id): row.quantity_t for row in index.inventory
+    }
     result: dict[str, float] = {}
     for hub_id in sorted(touched_skus):
-        hours = [
-            _HUB_BUFFER_HOURS.get(hub_id, {}).get(sku_id, _UNMODELED_HUB_COVERAGE_HOURS)
-            for sku_id in touched_skus[hub_id]
-        ]
+        hours: list[float] = []
+        for sku_id in sorted(touched_skus[hub_id]):
+            stock = inventory_by_key.get((hub_id, sku_id), 0.0)
+            daily_flow = index.hub_sku_daily.get((hub_id, sku_id), 0.0)
+            if daily_flow <= 0.0:
+                hours.append(0.0)
+            else:
+                hours.append(round(stock / daily_flow * 24.0, 1))
         result[hub_id] = min(hours)
     return result
+
+
+def _transport_mode(value: str) -> TransportMode:
+    """Validate and return a transport mode literal from a constraint target."""
+    if value == "TRUCK":
+        return "TRUCK"
+    if value == "RAIL":
+        return "RAIL"
+    if value == "SEA":
+        return "SEA"
+    msg = f"Unknown operator mode constraint target {value!r}"
+    raise ValueError(msg)
+
+
+def _constraint_bans(
+    operator_constraints: tuple[OperatorConstraintSpec, ...],
+    active_ids: frozenset[str],
+) -> tuple[set[str], set[str], set[str]]:
+    """Resolve active operator constraints into banned nodes, edges and modes."""
+    banned_nodes: set[str] = set()
+    banned_edges: set[str] = set()
+    banned_modes: set[str] = set()
+    for constraint in operator_constraints:
+        if constraint.constraint_id not in active_ids:
+            continue
+        if constraint.kind == "ban_node":
+            banned_nodes.add(constraint.target_id)
+        elif constraint.kind == "ban_edge":
+            banned_edges.add(constraint.target_id)
+        else:
+            banned_modes.add(_transport_mode(constraint.target_id))
+    return banned_nodes, banned_edges, banned_modes
+
+
+class _FlowEdge:
+    """Residual edge used by the deterministic Dinic feasibility max-flow."""
+
+    __slots__ = ("cap", "original_cap", "rev", "to")
+
+    def __init__(self, to: int, rev: int, cap: float, original_cap: float) -> None:
+        self.to = to
+        self.rev = rev
+        self.cap = cap
+        self.original_cap = original_cap
+
+
+class _DinicFlow:
+    """Small deterministic Dinic max-flow solver for feasibility checks."""
+
+    def __init__(self, size: int) -> None:
+        self._graph: list[list[_FlowEdge]] = [[] for _ in range(size)]
+
+    def add_edge(self, source: int, target: int, cap: float) -> _FlowEdge:
+        """Add a directed capacity edge and return its forward residual edge."""
+        forward = _FlowEdge(target, len(self._graph[target]), cap, cap)
+        backward = _FlowEdge(source, len(self._graph[source]), 0.0, 0.0)
+        self._graph[source].append(forward)
+        self._graph[target].append(backward)
+        return forward
+
+    def _dfs(
+        self,
+        node: int,
+        sink: int,
+        limit: float,
+        level: list[int],
+        cursor: list[int],
+    ) -> float:
+        """Push one augmenting flow path in the level graph."""
+        if node == sink:
+            return limit
+        adjacency = self._graph[node]
+        while cursor[node] < len(adjacency):
+            edge = adjacency[cursor[node]]
+            if edge.cap > 1e-9 and level[edge.to] == level[node] + 1:
+                pushed = self._dfs(
+                    edge.to,
+                    sink,
+                    min(limit, edge.cap),
+                    level,
+                    cursor,
+                )
+                if pushed > 1e-9:
+                    edge.cap -= pushed
+                    self._graph[edge.to][edge.rev].cap += pushed
+                    return pushed
+            cursor[node] += 1
+        return 0.0
+
+    def max_flow(self, source: int, sink: int) -> float:
+        """Compute maximum source-to-sink flow with floating capacities."""
+        total = 0.0
+        size = len(self._graph)
+        while True:
+            level = [-1] * size
+            level[source] = 0
+            queue: deque[int] = deque([source])
+            while queue:
+                node = queue.popleft()
+                for edge in self._graph[node]:
+                    if edge.cap > 1e-9 and level[edge.to] < 0:
+                        level[edge.to] = level[node] + 1
+                        queue.append(edge.to)
+            if level[sink] < 0:
+                break
+            cursor = [0] * size
+            while True:
+                pushed = self._dfs(source, sink, math.inf, level, cursor)
+                if pushed <= 1e-9:
+                    break
+                total += pushed
+        return total
+
+
+def _bucket_unserved(
+    index: _BaselineIndex,
+    *,
+    bucket: int,
+    active_disruption: bool,
+    disrupted_nodes: tuple[str, ...],
+    disrupted_edges: tuple[str, ...],
+    disrupted_modes: tuple[TransportMode, ...],
+    banned_nodes: set[str],
+    banned_edges: set[str],
+    banned_modes: set[str],
+    demand_by_customer: dict[str, float],
+) -> dict[str, float]:
+    """Return unserved tonnage per customer for one bucket under constraints."""
+    network = index.network
+    node_ids = [node.node_id for node in network.nodes]
+    node_index = {node_id: idx for idx, node_id in enumerate(node_ids)}
+    source = len(node_ids)
+    sink = source + 1
+    flow = _DinicFlow(sink + 1)
+    total_demand = sum(demand_by_customer.values())
+    if total_demand <= 0.0:
+        return {}
+    disrupted_node_set = set(disrupted_nodes) if active_disruption else set()
+    disrupted_edge_set = set(disrupted_edges) if active_disruption else set()
+    disrupted_mode_set = set(disrupted_modes) if active_disruption else set()
+
+    for terminal in network.terminals:
+        if terminal.node_id in banned_nodes or terminal.node_id in disrupted_node_set:
+            continue
+        flow.add_edge(
+            source,
+            node_index[terminal.node_id],
+            total_demand * _TERMINAL_DEMAND_SHARE_CAP,
+        )
+
+    bucket_share = BUCKET_HOURS / 24.0
+    for edge in network.edges:
+        if (
+            edge.source_node_id in banned_nodes
+            or edge.target_node_id in banned_nodes
+            or edge.edge_id in banned_edges
+            or edge.mode in banned_modes
+            or (
+                active_disruption
+                and (
+                    edge.source_node_id in disrupted_node_set
+                    or edge.target_node_id in disrupted_node_set
+                    or edge.edge_id in disrupted_edge_set
+                    or edge.mode in disrupted_mode_set
+                )
+            )
+        ):
+            continue
+        flow.add_edge(
+            node_index[edge.source_node_id],
+            node_index[edge.target_node_id],
+            edge.capacity_t_per_day * bucket_share,
+        )
+
+    sink_edges: dict[str, tuple[_FlowEdge, float]] = {}
+    for customer in network.customers:
+        demand = demand_by_customer.get(customer.node_id, 0.0)
+        if demand <= 0.0:
+            continue
+        if customer.node_id in banned_nodes:
+            continue
+        sink_edge = flow.add_edge(node_index[customer.node_id], sink, demand)
+        sink_edges[customer.node_id] = (sink_edge, demand)
+
+    flow.max_flow(source, sink)
+    unserved: dict[str, float] = {}
+    for customer_id, demand in demand_by_customer.items():
+        if demand <= 0.0:
+            continue
+        if customer_id in sink_edges:
+            delivered_edge, _ = sink_edges[customer_id]
+            delivered = delivered_edge.original_cap - delivered_edge.cap
+        else:
+            delivered = 0.0
+        gap = round(demand - delivered, 6)
+        if gap > 1e-4:
+            unserved[customer_id] = gap
+    return unserved
+
+
+def _demand_by_bucket(
+    index: _BaselineIndex,
+) -> list[dict[str, float]]:
+    """Build per-bucket customer demand maps from baseline orders."""
+    buckets: list[dict[str, float]] = [defaultdict(float) for _ in range(BUCKET_COUNT)]
+    for order_id, order in index.orders.items():
+        bucket = index.order_buckets[order_id]
+        buckets[bucket][order.customer_id] += order.quantity_t
+    return buckets
+
+
+def _constraint_set_feasible(
+    index: _BaselineIndex,
+    *,
+    disruption_id: str,
+    start_bucket: int,
+    end_bucket: int,
+    disrupted_nodes: tuple[str, ...],
+    disrupted_edges: tuple[str, ...],
+    disrupted_modes: tuple[TransportMode, ...],
+    operator_constraints: tuple[OperatorConstraintSpec, ...],
+    active_ids: frozenset[str],
+) -> bool:
+    """Check period-by-period capacity feasibility under active constraints."""
+    banned_nodes, banned_edges, banned_modes = _constraint_bans(
+        operator_constraints, active_ids
+    )
+    demand_buckets = _demand_by_bucket(index)
+    disruption_active = disruption_id in active_ids
+    for bucket in range(BUCKET_COUNT):
+        unserved = _bucket_unserved(
+            index,
+            bucket=bucket,
+            active_disruption=disruption_active and start_bucket <= bucket < end_bucket,
+            disrupted_nodes=disrupted_nodes,
+            disrupted_edges=disrupted_edges,
+            disrupted_modes=disrupted_modes,
+            banned_nodes=banned_nodes,
+            banned_edges=banned_edges,
+            banned_modes=banned_modes,
+            demand_by_customer=demand_buckets[bucket],
+        )
+        if unserved:
+            return False
+    return True
+
+
+def _shortfall_from_unserved(
+    index: _BaselineIndex,
+    unserved_by_bucket: dict[int, dict[str, float]],
+) -> dict[str, dict[str, float]]:
+    """Allocate unserved customer tonnage to SKU and T+NNh bucket cells."""
+    totals: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    orders_by_customer_bucket: dict[tuple[int, str], list[ErpOrderRow]] = defaultdict(
+        list
+    )
+    for order_id, order in index.orders.items():
+        bucket = index.order_buckets[order_id]
+        orders_by_customer_bucket[(bucket, order.customer_id)].append(order)
+    for bucket, unserved in sorted(unserved_by_bucket.items()):
+        for customer_id, gap in sorted(unserved.items()):
+            orders = sorted(
+                orders_by_customer_bucket.get((bucket, customer_id), []),
+                key=lambda item: item.order_id,
+            )
+            total_qty = sum(order.quantity_t for order in orders)
+            if not orders or total_qty <= 0.0:
+                continue
+            shortfall = min(gap, total_qty)
+            allocations = [
+                round(shortfall * order.quantity_t / total_qty, 3) for order in orders
+            ]
+            remainder = round(shortfall - sum(allocations), 3)
+            allocations[-1] = round(allocations[-1] + remainder, 3)
+            bucket_key = f"T+{bucket * BUCKET_HOURS:02d}h"
+            for order, amount in zip(orders, allocations, strict=True):
+                if amount > 0.0:
+                    totals[order.sku_id][bucket_key] += amount
+    result: dict[str, dict[str, float]] = {}
+    for sku_id in sorted(totals):
+        result[sku_id] = {
+            bucket_key: round(value, 3)
+            for bucket_key, value in sorted(totals[sku_id].items())
+            if value > 0.0
+        }
+    return result
+
+
+def _feasibility_labels(
+    index: _BaselineIndex,
+    *,
+    incident_id: str,
+    start_bucket: int,
+    end_bucket: int,
+    disrupted_nodes: tuple[str, ...],
+    disrupted_edges: tuple[str, ...],
+    disrupted_modes: tuple[TransportMode, ...],
+    operator_constraints: tuple[OperatorConstraintSpec, ...],
+) -> tuple[bool, tuple[str, ...], dict[str, dict[str, float]]]:
+    """Compute status, irreducible IIS and shortfall from network feasibility."""
+    disruption_id = f"DISRUPTION-{incident_id}"
+    all_ids = (disruption_id, *(item.constraint_id for item in operator_constraints))
+
+    def feasible(ids: tuple[str, ...]) -> bool:
+        return _constraint_set_feasible(
+            index,
+            disruption_id=disruption_id,
+            start_bucket=start_bucket,
+            end_bucket=end_bucket,
+            disrupted_nodes=disrupted_nodes,
+            disrupted_edges=disrupted_edges,
+            disrupted_modes=disrupted_modes,
+            operator_constraints=operator_constraints,
+            active_ids=frozenset(ids),
+        )
+
+    if feasible(all_ids):
+        return False, (), {}
+    kept = list(all_ids)
+    for candidate in all_ids:
+        trial = tuple(item for item in kept if item != candidate)
+        if not feasible(trial):
+            kept = list(trial)
+    iis_ids = tuple(sorted(kept))
+    full_ids = frozenset(all_ids)
+    banned_nodes, banned_edges, banned_modes = _constraint_bans(
+        operator_constraints, full_ids
+    )
+    demand_buckets = _demand_by_bucket(index)
+    unserved_buckets: dict[int, dict[str, float]] = {}
+    for bucket in range(BUCKET_COUNT):
+        unserved = _bucket_unserved(
+            index,
+            bucket=bucket,
+            active_disruption=start_bucket <= bucket < end_bucket,
+            disrupted_nodes=disrupted_nodes,
+            disrupted_edges=disrupted_edges,
+            disrupted_modes=disrupted_modes,
+            banned_nodes=banned_nodes,
+            banned_edges=banned_edges,
+            banned_modes=banned_modes,
+            demand_by_customer=demand_buckets[bucket],
+        )
+        if unserved:
+            unserved_buckets[bucket] = unserved
+    return True, iis_ids, _shortfall_from_unserved(index, unserved_buckets)
+
+
+def _reference_gross_savings(
+    index: _BaselineIndex, affected_orders: tuple[str, ...]
+) -> float:
+    """Derive a deterministic reference savings estimate from baseline exposure."""
+    network = index.network
+    total = 0.0
+    seen_vips: set[str] = set()
+    for order_id in sorted(affected_orders):
+        order = index.orders[order_id]
+        customer = network.node_by_id[order.customer_id]
+        if (
+            isinstance(customer, Customer)
+            and customer.tier == "VIP"
+            and customer.node_id not in seen_vips
+        ):
+            seen_vips.add(customer.node_id)
+            total += (
+                customer.stoppage_cliff_eur + customer.sla_penalty_eur_per_hour * 12.0
+            )
+        for leg in index.routes[order_id]:
+            edge_id = f"EDGE-{leg.origin_node_id}-{leg.destination_node_id}-{leg.mode}"
+            edge = network.edge_by_id.get(edge_id)
+            if edge is not None:
+                total += order.quantity_t * edge.cost_eur_per_tonne
+    return round(total, 2)
 
 
 def _scope3_tradeoff(
@@ -1502,6 +1934,11 @@ def _build_schema_faults(
         avoided_eur = round(rng.uniform(80_000.0, 210_000.0), 2)
         malformed_prefix = f"DGT-{incident_id}-MALFORMED"
 
+    reserved_sku = next(
+        sku_id
+        for sku_id in ("ADD-LUB-40", "HDPE-BLOW-10", "PP-HOMO-25")
+        if sku_id != negative_sku
+    )
     corrupt_records = (
         QuarantineRecordSpec(
             record_pk=f"{negative_node}:{negative_sku}",
@@ -1529,7 +1966,7 @@ def _build_schema_faults(
             detail="mode='AIR' is not in (TRUCK, RAIL, SEA)",
         ),
         QuarantineRecordSpec(
-            record_pk=f"{negative_node}:ADD-LUB-40",
+            record_pk=f"{negative_node}:{reserved_sku}",
             source_table="inventory",
             rejection_rule="negative_reserved",
             detail="reserved_t is negative",
@@ -1650,25 +2087,6 @@ def _operator_constraints_for_index(
     return constraints, command
 
 
-def _shortfall_by_sku_bucket(
-    index: _BaselineIndex, order_ids: tuple[str, ...]
-) -> dict[str, dict[str, float]]:
-    """Aggregate exposed tonnage per SKU and T+NNh bucket for IIS labels."""
-    totals: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
-    for order_id in order_ids:
-        order = index.orders[order_id]
-        bucket = index.order_buckets[order_id]
-        totals[order.sku_id][bucket] += order.quantity_t
-    result: dict[str, dict[str, float]] = {}
-    for sku_id in sorted(totals):
-        result[sku_id] = {
-            f"T+{bucket * BUCKET_HOURS:02d}h": round(totals[sku_id][bucket], 3)
-            for bucket in sorted(totals[sku_id])
-            if totals[sku_id][bucket] > 0.0
-        }
-    return result
-
-
 def _select_target_vip(
     index: _BaselineIndex, affected_vip_ids: tuple[str, ...]
 ) -> Customer:
@@ -1712,7 +2130,7 @@ def _build_incident_bundle(
     start_bucket = 0
     duration_hours = 72
     capacity_loss_pct = 100.0
-    severity = "high"
+    severity: Literal["low", "medium", "high", "critical"] = "high"
     title = ""
     description = ""
     expected_infeasible: bool | None = None
@@ -1849,12 +2267,11 @@ def _build_incident_bundle(
         capacity_loss_pct = 100.0
         preferred_terminal = target_terminal
         operator_constraints, _ = _operator_constraints_for_index(family_index)
-        expected_infeasible = family_index % 2 == 1
         severity = "critical" if family_index == 1 else "high"
         title = f"Time-Travel IIS + Waiver: {target_terminal} under operator bans"
         description = (
             "Operator node/mode bans interact with the terminal outage to test "
-            "honest INFEASIBLE/IIS labels and solver-proven legal Unlock Moves."
+            "computed INFEASIBLE/IIS labels and contract-grounded Unlock Moves."
         )
         feature_tags.extend(("time_travel", "iis_conflict", "waiver_arbitrage"))
         if family_index == 1:
@@ -1879,13 +2296,19 @@ def _build_incident_bundle(
         sorted(
             customer_id
             for customer_id in affected_customers
-            if index.network.node_by_id[customer_id].tier == "VIP"  # type: ignore[union-attr]
+            if customer_id in {customer.node_id for customer in network.vip_customers}
         )
     )
     if not vip_ids:
         msg = f"{incident_id} produced zero affected VIPs"
         raise ValueError(msg)
-    vip_cliffs = _build_vip_cliffs(index, vip_ids, start_bucket=start_bucket)
+    hub_depletion = _hub_depletion_hours(index, affected_orders)
+    vip_cliffs = _build_vip_cliffs(
+        index,
+        vip_ids,
+        start_bucket=start_bucket,
+        hub_depletion_hours=hub_depletion,
+    )
     earliest_cliff = min(vip_cliffs.values()) if vip_cliffs else None
     cascade = _build_cascade(
         index,
@@ -1895,7 +2318,6 @@ def _build_incident_bundle(
         capacity_loss_pct=capacity_loss_pct,
         vip_cliff_buckets=vip_cliffs,
     )
-    hub_depletion = _hub_depletion_hours(index, affected_orders)
     adr_order_ids = tuple(
         order_id
         for order_id in affected_orders
@@ -1929,7 +2351,7 @@ def _build_incident_bundle(
                     addendum_doc,
                     fm_clause,
                     fee_eur=0.0,
-                    gross_savings_eur=64_000.0,
+                    gross_savings_eur=_S1_FORCE_MAJEURE_SAVINGS_EUR,
                     telemetry_sha256=check.telemetry_sha256,
                 )
             )
@@ -1947,15 +2369,11 @@ def _build_incident_bundle(
         carrier_doc = _find_document(documents, carrier_pdf)
         waiver_clause = _find_clause(documents, carrier_pdf, "4.1")
         if family_index == 1:
-            fee = 4200.0
-            gross = 118_400.0
+            fee = _numeric_term(waiver_clause, "waiver_fee_eur")
+            gross = _S2_WAIVER_GROSS_SAVINGS_EUR
         else:
-            fee = float(
-                waiver_clause.terms["waiver_fee_eur"]  # type: ignore[arg-type]
-            )
-            gross = round(rng.uniform(75_000.0, 155_000.0), 2)
-            if gross <= fee * 5.0:
-                gross = round(fee * 12.0, 2)
+            fee = _numeric_term(waiver_clause, "waiver_fee_eur")
+            gross = _reference_gross_savings(index, affected_orders)
         unlock_moves.append(
             _unlock_move(
                 incident_id,
@@ -2008,7 +2426,7 @@ def _build_incident_bundle(
                 _fm_contradiction(incident_id, target_vip, fm_clause, check)
             )
             addendum_doc = _find_document(documents, addendum_pdf)
-            gross = round(rng.uniform(55_000.0, 98_000.0), 2)
+            gross = _reference_gross_savings(index, affected_orders)
             unlock_moves.append(
                 _unlock_move(
                     incident_id,
@@ -2040,39 +2458,18 @@ def _build_incident_bundle(
         )
         carrier_doc = _find_document(documents, carrier_pdf)
         _, command = _operator_constraints_for_index(family_index)
-        constraint_nodes = tuple(
-            item.target_id for item in operator_constraints if item.kind == "ban_node"
-        )
-        constraint_edges = tuple(
-            item.target_id for item in operator_constraints if item.kind == "ban_edge"
-        )
-        constraint_modes = tuple(
-            item.target_id for item in operator_constraints if item.kind == "ban_mode"
-        )
-        constrained_affected = _affected_order_ids(
+        expected_infeasible, iis_ids, shortfall = _feasibility_labels(
             index,
-            disrupted_nodes=tuple(set(disrupted_nodes) | set(constraint_nodes)),
-            disrupted_edges=tuple(set(disrupted_edges) | set(constraint_edges)),
-            disrupted_modes=tuple(
-                set(disrupted_modes) | set(constraint_modes)  # type: ignore[arg-type]
-            ),
+            incident_id=incident_id,
             start_bucket=start_bucket,
             end_bucket=end_bucket,
+            disrupted_nodes=disrupted_nodes,
+            disrupted_edges=disrupted_edges,
+            disrupted_modes=disrupted_modes,
+            operator_constraints=operator_constraints,
         )
         status: Literal["FEASIBLE", "INFEASIBLE"] = (
             "INFEASIBLE" if expected_infeasible else "FEASIBLE"
-        )
-        if expected_infeasible:
-            iis_ids = (
-                f"DISRUPTION-{incident_id}",
-                *tuple(constraint.constraint_id for constraint in operator_constraints),
-            )
-        else:
-            iis_ids = ()
-        shortfall = (
-            _shortfall_by_sku_bucket(index, constrained_affected)
-            if expected_infeasible
-            else {}
         )
         time_travel = TimeTravelLabel(
             nl_command=command,
@@ -2084,13 +2481,10 @@ def _build_incident_bundle(
         if family_index == 1:
             move_type: _MoveType = "SPOT_CHARTER"
             clause_id = "9.2"
-            fee = 6800.0
-            gross = 95_000.0
             telemetry_hash = None
         elif family_index in (3, 7):
             move_type = "INVOKE_FORCE_MAJEURE"
             clause_id = "11.3"
-            fee = 0.0
             target_vip = _select_target_vip(index, vip_ids)
             addendum_pdf = _addendum_pdf_id(target_vip)
             carrier_doc = _find_document(documents, addendum_pdf)
@@ -2111,22 +2505,18 @@ def _build_incident_bundle(
                 _fm_contradiction(incident_id, target_vip, fm_clause, check)
             )
             telemetry_hash = check.telemetry_sha256
-            gross = round(rng.uniform(55_000.0, 96_000.0), 2)
-        elif family_index in (2, 6):
-            move_type = "APPLY_WAIVER"
-            clause_id = "4.1"
-            fee = 4200.0
-            gross = round(rng.uniform(80_000.0, 150_000.0), 2)
-            telemetry_hash = None
         else:
             move_type = "APPLY_WAIVER"
             clause_id = "4.1"
-            fee = float(
-                _find_clause(documents, carrier_pdf, "4.1").terms["waiver_fee_eur"]  # type: ignore[arg-type]
-            )
-            gross = round(rng.uniform(85_000.0, 160_000.0), 2)
             telemetry_hash = None
         chosen_clause = _find_clause(documents, carrier_pdf, clause_id)
+        if move_type == "INVOKE_FORCE_MAJEURE":
+            fee = 0.0
+        elif move_type == "SPOT_CHARTER":
+            fee = _numeric_term(chosen_clause, "spot_charter_fee_eur")
+        else:
+            fee = _numeric_term(chosen_clause, "waiver_fee_eur")
+        gross = _reference_gross_savings(index, affected_orders)
         unlock_moves.append(
             _unlock_move(
                 incident_id,
@@ -2151,7 +2541,7 @@ def _build_incident_bundle(
         family_index=family_index,
         title=title,
         description=description,
-        severity=severity,  # type: ignore[arg-type]
+        severity=severity,
         start_bucket=start_bucket,
         duration_hours=duration_hours,
         capacity_loss_pct=capacity_loss_pct,
@@ -2190,11 +2580,8 @@ def _build_incident_bundle(
     return incident, labels
 
 
-def _baseline_reference(
-    baseline: ErpBaseline, index: _BaselineIndex
-) -> BaselineReference:
+def _baseline_reference(baseline: ErpBaseline) -> BaselineReference:
     """Summarize generated baseline with deterministic checksum-relevant facts."""
-    del index
     bucket_values = tuple(
         sorted(
             int(
@@ -2265,7 +2652,7 @@ def generate_dataset(
             family.value: sum(1 for item in ordered_labels if item.family == family)
             for family in FAMILY_ORDER
         },
-        baseline_reference=_baseline_reference(baseline, index),
+        baseline_reference=_baseline_reference(baseline),
         contract_documents=documents,
         incidents=ordered_labels,
     )
