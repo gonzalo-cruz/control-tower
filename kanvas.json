@@ -1,0 +1,904 @@
+{
+  "kanvas": 1,
+  "title": "control-tower",
+  "groups": [
+    {
+      "id": "F0",
+      "name": "F0 · Fundaciones"
+    },
+    {
+      "id": "F1",
+      "name": "F1 · Lakehouse Medallion"
+    },
+    {
+      "id": "F2",
+      "name": "F2 · Core Multi-Agente"
+    },
+    {
+      "id": "F3",
+      "name": "F3 · AgentOps y Chaos"
+    },
+    {
+      "id": "F4",
+      "name": "F4 · Control Tower UI"
+    },
+    {
+      "id": "F5",
+      "name": "F5 · Golden y Hardening"
+    },
+    {
+      "id": "F6",
+      "name": "F6 · Deploy y Demo 90s"
+    },
+    {
+      "id": "GT",
+      "name": "Gates"
+    },
+    {
+      "id": "UI",
+      "name": "Design"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "F0-01",
+      "title": "Scaffold Python uv, Poteto scripts/verify.sh y domain purity test",
+      "state": "todo",
+      "group": "F0",
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier1. Crear pyproject.toml (Python 3.12, uv, ruff estricto + banned APIs, mypy, pytest, entry points eval/chaos), Makefile (make verify), scripts/verify.sh (estandar Poteto, D19), tests/unit/test_architecture_boundaries.py (prueba AST/imports de que src/control_tower/domain/ no importa LLM, LangGraph, DB ni HTTP), .env.example (solo nombres) y .cursorignore. Acceptance: uv sync y make verify pasan en limpio.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F0-02",
+      "title": "Docker Compose (Postgres+pgvector, MLflow 3, stubs API/Web)",
+      "state": "todo",
+      "group": "F0",
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 3 h. worker:tier1. Crear docker-compose.yml (pgvector/pgvector:pg16, mlflow v3, api, web con healthchecks) y Dockerfile.api base. Acceptance: docker compose up -d postgres mlflow alcanza estado healthy en <30 s.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F0-03",
+      "title": "Migraciones SQL (erp.*, execution_ledger, rag bbox+pgvector) y db/postgres.py",
+      "state": "proposed",
+      "group": "F0",
+      "deps": ["F0-01", "F0-02"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier1. Crear migraciones 001_erp_schema.sql (incl. erp.customers y erp.execution_ledger con diff_sha256 y legal_notice_sha256), 002_rag_pgvector.sql (doc_type, bbox_json PyMuPDF normalizado, tsvector GIN + embedding HNSW), 003_audit.sql y modulo psycopg3 db/postgres.py. Acceptance: migraciones idempotentes aplicadas sobre Postgres real y tests de round-trip verdes.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F0-04",
+      "title": "Configuracion Pydantic Settings (replay/live, Jev, 5 feeds) y CI base",
+      "state": "proposed",
+      "group": "F0",
+      "deps": ["F0-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 3 h. worker:tier1. Implementar src/control_tower/config.py (APP_MODE replay|live, EXTERNAL_FEEDS_MODE live|snapshot, adaptador OpenAI-compatible DeepSeek/GPT/Claude, DECISION_ENGINE jev|llm|deterministic + TYPESAFE_API_KEY, rutas Delta/MLflow) y .github/workflows/ci.yml ejecutando make verify. Acceptance: tests unitarios de config validan modos, fallback sin API keys y rechazo de defaults inseguros.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F0-05",
+      "title": "Smoke-check make doctor (toolchain, Postgres, MLflow, Delta)",
+      "state": "proposed",
+      "group": "F0",
+      "deps": ["F0-03", "F0-04"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 2 h. worker:tier1. Implementar comando make doctor que comprueba Postgres+pgvector, tablas erp/rag, servidor MLflow 3 y acceso de escritura Delta local. Acceptance: make doctor sale 0 con diagnostico claro y falla con exit != 0 si un servicio esta caido.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "GT-01",
+      "title": "Gate 0 — Infraestructura, Poteto make verify y entorno local verificados",
+      "state": "proposed",
+      "group": "GT",
+      "deps": ["F0-05"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Gate humano (F0, 2 h). Verificar docker compose up -d postgres mlflow sano, migraciones aplicadas, make verify (incl. domain purity test) y make doctor verdes antes de abrir F1.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F1-01",
+      "title": "Topologia red iberica 2 niveles (acantilados VIP, ADR Clase 3, 4 SKUs)",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["GT-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Definir src/control_tower/synthetic/network.py: 5 terminales (Cartagena, Tarragona, Huelva, Puertollano, Bilbao), 3 hubs (Madrid, Valencia, Zaragoza), 18 clientes B2B (5 VIP con acantilados no lineales de parada de horno 55k-95k EUR a 24-36 h, 8 STANDARD, 5 SPOT), 4 SKUs (incl. SOLV-IND-90 ADR Clase 3 incompatible con PP-HOMO-25) y aristas multimodales TRUCK/RAIL/SEA 100% sinteticas (D11, D16). Acceptance: grafo conexo validado por tests con rutas alternativas no triviales para todos los VIP.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F1-02",
+      "title": "Generador determinista seeded: ERP multi-periodo + 45 incidentes + GT",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 6 h. worker:tier1. Implementar synthetic/generator.py con semilla fija (seed=202701) produciendo estado ERP inicial multi-periodo + 45 incidentes equilibrados en 5 familias (30 dev, 15 golden, cero fuga: cascadas 72 h, ADR/Scope 3, trampas multi-documento/Fuerza Mayor, schema drift/cuarentena, IIS/Waivers) y ground_truth.json exacto (D8). Acceptance: doble ejecucion misma semilla produce checksum SHA-256 byte-identical.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F1-03",
+      "title": "Fabrica PDF multi-documento (ReportLab) + manifiesto bbox PyMuPDF",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 6 h. worker:tier1. Implementar synthetic/pdf_factory.py (ReportLab: cadenas MSA + ADDENDUM + CARRIER_TARIFF + ADR_ESG_CHARTER con acantilados de parada, reglas ADR, waivers de lote minimo ferroviario y clausulas de Fuerza Mayor con umbrales numericos) y dirty_injector.py (incl. S1 IberPlast 1200 vs 3400 EUR/h + 85k EUR pag 4 clausula 7.2 y Fuerza Mayor clausula 11.3; S2 TransIberia +28%, lote 60 t y waiver clausula 4.1 por 4200 EUR). Acceptance: PyMuPDF extrae texto exacto y verifica bbox normalizado para cada clausula del manifiesto.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F1-04",
+      "title": "Inyector suciedad Bronze y Delta Time-Travel v0->v1->v2 (deltalake)",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-02"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Inyectar nulos, duplicados, stock negativo (-450 t en TERM-PUE) y schema drift JSON (delay_mins -> eta_slip_minutes) en volcados raw y escribir commits versionados explicitos v0 (base), v1 (feeds externos) y v2 (drift+corruptos) via deltalake (lakehouse/delta_io.py) con lector VERSION AS OF. Acceptance: _delta_log genera versiones 000000..000002.json diffables por test.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F1-05",
+      "title": "Proyecto dbt-duckdb Medallion (Silver + Quarantine + Gold 5 feeds)",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-04", "F1-07", "F1-08", "F1-09"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 8 h. worker:tier1. Crear dbt_project/ sobre DuckDB leyendo Bronze Delta (ERP + telemetria + 5 feeds reales MITECO/Open-Meteo/OSRM/DGT/REData) y materializando Silver tipado, silver.quarantine_records (filas corruptas + XML DGT malformados), silver.{fuel_prices,weather_conditions,dgt_incidents,grid_carbon}, gold.network_edges enriquecido con km/diesel/clima/trafico/gCO2 reales, gold.dependency_graph (con hours_to_buffer_depletion), gold.order_exposure y gold.lakehouse_health_metrics (D2, D14, D16). Acceptance: dbt build y dbt test 100% verdes.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F1-06",
+      "title": "Orquestador lakehouse/ingest.py, health.py (Delta diff + impacto cuarentena) y seed",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-03", "F1-05"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier1. Conectar make seed && make pipeline (seeding Postgres erp.* + ingesta 5 feeds con fallback + commits Delta v0->v1->v2/dbt + lector lakehouse/health.py exponiendo diff de _delta_log v0..v2, frescura de feeds y calculo de Impacto Contrafactual de Cuarentena). Acceptance: make seed && make pipeline completa en <15 s en modo snapshot.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "GT-02",
+      "title": "Gate 1 — Delta Time-Travel v0..v2, 5 feeds cacheados, cuarentena y determinismo",
+      "state": "proposed",
+      "group": "GT",
+      "deps": ["F1-06"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Gate humano (F1, 3 h). Auditar _delta_log v0..v2 diffable, dbt test 100% verde, snapshots SHA-256 de MITECO/Open-Meteo/OSRM/DGT/REData, captura 100% de cuarentena con impacto contrafactual y cero fuga entre splits dev (30) y golden (15).",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F2-01",
+      "title": "Pipeline RAG forense PDF (PyMuPDF bbox + PNG renderer + hybrid RRF)",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["GT-02"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 6 h. worker:tier1. Implementar rag/{ingest_pdfs,embeddings,retriever,render_page}.py indexando PDFs en rag.contract_chunks con (pdf_id, doc_type, page_number, clause_id, char_start, char_end, bbox_json normalizado [x0,y0,x1,y1]), renderizador PNG cacheado 150 DPI para resaltado en UI y busqueda hibrida BM25 tsvector + pgvector cosine RRF (D3, D18). Acceptance: Recall@5 >= 95% y 100% de bboxes verificados sobre texto exacto en tests offline.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F2-02",
+      "title": "Dominio puro: MILP Multi-Periodo 72 h (cliffs, ADR Clase 3, Scope 3, Pareto 3D)",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["GT-02"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 6 h. worker:tier2. Implementar paquete puro src/control_tower/domain/{models,solver}.py (0 imports LLM/LangGraph/DB/HTTP, D19): MILP expandido en tiempo T+0..T+72 h (buckets 6 h) con balance temporal de inventario, acantilados no lineales de parada de fabrica VIP, segregacion ADR Clase 3, lotes minimos RAIL, Scope 3 tCO2e (MITECO + REData) y frontera de Pareto 3D (MIN_COST, MIN_DELAY, PROTECT_VIP, MIN_CARBON) en <150 ms (D5, D16). Acceptance: >=20 tests unitarios + domain purity test verdes cubriendo S1-S5.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        },
+        {
+          "at": "2026-12-19T08:35:36Z",
+          "by": "gemini",
+          "text": "Descompuesta para mantener PRs atomicos de 2-6 h en kanvas-dispatch (v2.0)"
+        }
+      ]
+    },
+    {
+      "id": "F2-03",
+      "title": "Agente Impacto SQL sobre DuckDB Gold (AST whitelist + cascada 72 h + retry <=3)",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["GT-02"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Implementar graph/nodes/impact_sql.py con conexion DuckDB read-only a Gold, validador AST que bloquea todo lo que no sea un SELECT sobre gold.*, calculo de exposicion temporal T+0..T+72 h y retry loop <=3 intentos alimentando el error DuckDB al LLM. Acceptance: test con error SQL inyectado en intento 1 se recupera en <=3 intentos y bloquea DDL/DML.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F2-04",
+      "title": "Agente Contratos RAG multi-doc con bbox y detector 4 clases de contradicciones",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["F2-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 6 h. worker:tier1. Implementar graph/nodes/contracts_rag.py extrayendo tarifas, acantilados, reglas ADR y clausulas de Fuerza Mayor con citas verificables + bbox_json y detectando 4 clases de ContractContradiction (Addendum cliff vs ERP, recargo/lote/ADR oculto, elegibilidad Fuerza Mayor vs telemetria, penalizacion carbono Scope 3). Acceptance: detecta S1 y S2 con pagina/clausula/bbox verbatim y 0 falsos positivos en contratos alineados.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F2-05",
+      "title": "DecisionEngine (TypeSafe Jev + fallbacks), constraint_parser y verifier_guardrail",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["F2-02", "F2-09"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 7 h. worker:tier1. Implementar graph/decision_engine.py (protocolo DecisionEngine con JevDecisionEngine via typesafe-sdk Choice/Noul/Score + LLMDecisionEngine + DeterministicDecisionEngine para CI/Replay, D15), constraint_parser.py (Time-Travel NL + acciones APPLY_WAIVER / INVOKE_FORCE_MAJEURE -> OperatorConstraint con confianza calibrada) y verifier_guardrail (fisica/bbox/ROI determinista + verificacion semantica/riesgo calibrado). Acceptance: 'no uses el almacen de Valencia' y 'aplica waiver 4.1' mapean correctamente en Jev, LLM y Replay con fallback automatico sin TYPESAFE_API_KEY.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F2-06",
+      "title": "Dry-Run Diff Git + Paquete Legal Fuerza Mayor/Waiver + ejecutor ACID idempotente",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["GT-02", "F2-02"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier1. Implementar graph/nodes/dry_run_diff.py generando en paralelo (1) diff SQL unificado estilo Git sobre erp.shipments/allocations/inventory (diff_sha256) y (2) Paquete Legal autogenerado (aviso de Fuerza Mayor / waiver con citas literales + SHA-256 del payload crudo DGT/Open-Meteo, legal_notice_sha256), y graph/nodes/erp_executor.py (transaccion ACID protegida por erp.execution_ledger.idempotency_key, D17). Acceptance: diff y aviso exactos sin efectos secundarios y doble invocacion produce exactamente 1 mutacion.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F2-07",
+      "title": "Grafo LangGraph cerrado paralelo + PostgresSaver + multi-branch Time-Travel fork",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["F2-03", "F2-04", "F2-05", "F2-06", "F2-10"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 7 h. worker:tier2. Ensamblar state.py, llm.py, intake.py, hitl_approval.py (interrupt()), builder.py (fan-out paralelo SQL+RAG -> evidence_join -> constraint_parser -> optimizer -> waiver_arbitrage -> verifier_guardrail -> dry_run_diff -> hitl_approval -> erp_executor) y time_travel.py (fork multi-rama v1 -> fork-1 -> fork-2 via aupdate_state sobre checkpoint de evidence_join, D6). Acceptance: tests con FakeLLM y PostgresSaver demuestran S1-S5 E2E, forks de restriccion y Unlock Move, y 0 ejecuciones SQL/RAG tras fork.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "GT-03",
+      "title": "Gate 2 — Corte vertical E2E S1-S5, arbitraje Unlock Moves, 0-recompute e idempotencia",
+      "state": "proposed",
+      "group": "GT",
+      "deps": ["F2-07"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Gate humano (F2, 3 h). Validar corte vertical completo sobre Postgres real para S1-S5, pureza de domain/, ROI probado por solver en Unlock Moves, 0 recomputo SQL/RAG en fork-1/fork-2 e idempotencia ACID antes de pasar a AgentOps.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F3-01",
+      "title": "Instrumentacion MLflow 3 Tracing (latencia, tokens, EUR, branch_id, unlock_roi)",
+      "state": "proposed",
+      "group": "F3",
+      "deps": ["GT-03"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Integrar MLflow 3 Tracing (mlflow.langchain.autolog() + spans jerarquicos por incidente/nodo con latencia, tokens, coste EUR, branch_id y unlock_roi_eur, D7). Acceptance: ejecuciones locales aparecen navegables en MLflow UI con coste EUR y trazado completo de ramas.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F3-02",
+      "title": "Eval harness uv run eval (30 dev, 10 metricas + ablacion Jev vs DeepSeek)",
+      "state": "proposed",
+      "group": "F3",
+      "deps": ["F3-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 9 h. worker:tier1. Implementar evals/runner.py y evals/metrics.py calculando las 10 metricas de docs/08-evaluation-design.md (incl. bbox_citation_validity y waiver_arbitrage_precision_and_roi) + ablacion System 1 (Jev) vs System 2 (DeepSeek) en latencia p50/p95, coste EUR, F1 contradicciones y calibracion (Brier/ECE), exportando JSON/Markdown + log en MLflow 3 (D15). Acceptance: uv run eval --split dev completa 30 incidentes en <4 min y <2 EUR con tabla Jev vs DeepSeek en MLflow.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:29Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F3-03",
+      "title": "Chaos Harness uv run chaos (CH-01..CH-06 + reporte JSON para Workbench UI)",
+      "state": "proposed",
+      "group": "F3",
+      "deps": ["F3-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 7 h. worker:tier1. Implementar evals/chaos.py cubriendo CH-01 (HTTP 500/timeout en 5 feeds reales -> backoff + fallback snapshot SHA-256), CH-02 (contradiccion critica Addendum + cliff + bbox), CH-03 (schema drift + stock -450 t + XML DGT -> cuarentena + impacto contrafactual), CH-04 (retry SQL), CH-05 (doble commit idempotente) y CH-06 (IIS INFEASIBLE + rescate waiver). Acceptance: uv run chaos pasa 6/6 y guarda JSON consumible por la API.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F3-04",
+      "title": "Eval gate CI y test proven-red (3 regresiones) en scripts/verify.sh y GitHub Actions",
+      "state": "proposed",
+      "group": "F3",
+      "deps": ["F3-02", "F3-03"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier1. Implementar evals/gate.py (umbrales de docs/08) y tests/evals/test_gate_proven_red.py demostrando salida roja (exit 1) al inyectar bypass de contradiccion, relajacion de ADR/capacidad o waiver con ROI no verificado; cablear en scripts/verify.sh y .github/workflows/ci.yml. Acceptance: gate pasa en sano y falla en las 3 regresiones proven-red.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "GT-04",
+      "title": "Gate 3 — 10 metricas dev en umbral, ablacion Jev/DeepSeek, 6/6 Chaos y proven-red",
+      "state": "proposed",
+      "group": "GT",
+      "deps": ["F3-04"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Gate humano (F3, 3 h). Revisar tabla dev (10 metricas), ablacion Jev vs DeepSeek en MLflow 3, 6/6 Chaos y proven-red antes de abrir F4.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F4-01",
+      "title": "API FastAPI SSE tipado, PDF PNG/bbox, Delta diff v0..v2, ablacion y X-Admin-Key",
+      "state": "proposed",
+      "group": "F4",
+      "deps": ["GT-04"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 7 h. worker:tier1. Implementar src/control_tower/api/ (incidents, hitl, network, lakehouse incl. Delta diff v0..v2 e impacto contrafactual de cuarentena, GET /contracts/{pdf_id}/page/{n} PNG+bbox, ablation, chaos, SSE astream_events normalizado, healthcheck y X-Admin-Key para Modo Live). Acceptance: tests de integracion verifican SSE, PDF PNG/bbox, Delta diff, interrupt, time-travel/unlock, resume y bloqueo 401/403 sin clave en Live.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F4-02",
+      "title": "Motor Modo Replay SSE con MILP multi-periodo, Waivers y Diff en vivo (<300 ms)",
+      "state": "proposed",
+      "group": "F4",
+      "deps": ["F4-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 6 h. worker:tier1. Implementar api/replay.py reproduciendo trazas reales grabadas (data/replays/*.jsonl) por SSE con 0 llamadas LLM y ejecutando constraint_parser + MILP multi-periodo OR-Tools + sensitivity/waiver + dry_run_diff en vivo al recibir Time-Travel o Unlock Move (D9). Acceptance: S1 + Time-Travel Valencia + Unlock Fuerza Mayor recalculan frontera Pareto, trayectorias 72 h y diff en <300 ms sin LLM_API_KEY.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F4-03",
+      "title": "Scaffold Next.js 15 + sistema Technical-Brutalist Obsidian y Command Rail (5 feeds)",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["GT-04"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Crear web/ siguiendo frontend-design-taste (Technical-Brutalist Obsidian #07090D/#0D1117, rejilla estructural visible 1px #1E2633, IBM Plex Sans + JetBrains Mono tabular-nums, tokens scale-jump HUD, barra superior 44 px con pulso de los 5 feeds ibericos MITECO/Open-Meteo/OSRM/DGT/REData, switch Operations Theatre / Forensics Workbench, cliente SSE tipado, cero estetica SaaS generica, D18). Acceptance: npm run lint y npm run build limpios.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F4-04",
+      "title": "Mapa base 2.5D WebGL Iberia (MapLibre GL + Deck.gl: Trips, Arcs, Columns, DGT)",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F4-02", "F4-03"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier2. Implementar web/src/components/map/IberianTheatre25D.tsx con MapLibre GL JS + Deck.gl MapboxOverlay (tiles vectoriales Carto Dark Matter GL, 0 API keys, pitch 46 deg, D18): TripsLayer con convoyes animados sobre polilineas OSRM reales, ArcLayer 3D de cabotaje fracturandose en temporal Open-Meteo, ColumnLayer 3D de inventario en los 8 nodos y pines DGT DATEX II + selector Inyectar Disrupcion S1-S5. Acceptance: renderiza 60 fps sin tokens externos y reacciona al stream SSE.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        },
+        {
+          "at": "2026-12-19T08:35:37Z",
+          "by": "gemini",
+          "text": "Descompuesta para mantener PRs atomicos de 2-6 h en kanvas-dispatch (v2.0)"
+        }
+      ]
+    },
+    {
+      "id": "F4-05",
+      "title": "Rail de Ejecucion + Arbol de Ramas React Flow estilo Git (v1/fork-1/fork-2)",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F4-02", "F4-03"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 7 h. worker:tier2. Implementar web/src/components/graph/BranchGraphRail.tsx: rail compacto siempre visible en el Teatro expandible a arbol completo React Flow mostrando fan-out paralelo SQL+RAG, bucle waiver_arbitrage, badges latencia/tokens y ramificacion Git (v1 -> fork-1 -> fork-2) con distintivos congelados '0 ms · CACHED CHECKPOINT' en SQL/RAG (D18). Acceptance: sincronizacion 1:1 con SSE y cambio fluido entre ramas.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F4-06",
+      "title": "Frontera Pareto 3D interactiva SVG, Unlock Moves y barra Time-Travel NL",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F4-02", "F4-03", "F4-04"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 3 h. worker:tier2. Implementar web/src/components/inspector/ParetoPanel.tsx (cero tarjetas clonicas, D18): grafico SVG interactivo de 3 ejes (Coste EUR x Retraso h x Scope 3 tCO2e) cuyo hover/click transforma las rutas activas en el mapa 2.5D en vivo, banners de 1 clic para UnlockMoves ordenados con ROI probado (desplazando la curva) y barra de comando Time-Travel NL con chips rapidos. Acceptance: seleccionar punto o activar Unlock Move actualiza mapa y estado sin errores.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        },
+        {
+          "at": "2026-12-19T08:35:37Z",
+          "by": "gemini",
+          "text": "Descompuesta para mantener PRs atomicos de 2-6 h en kanvas-dispatch (v2.0)"
+        }
+      ]
+    },
+    {
+      "id": "F4-07",
+      "title": "Workbench Forense Lakehouse (Delta v0..v2, Cuarentena, Jev vs DeepSeek, Chaos 6/6)",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F4-01", "F4-03"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Implementar web/src/components/workbench/ForensicsWorkbench.tsx: flujo Medallion Bronze->Silver->Gold, inspector interactivo de Delta _delta_log Time-Travel (v0 vs v1 vs v2), tabla silver.quarantine_records + tarjeta de Impacto Contrafactual de Cuarentena, monitor de los 5 feeds ibericos, graficas de ablacion System 1 (Jev) vs System 2 (DeepSeek) desde MLflow y matriz 6/6 Chaos alimentados 100% por API real (D18). Acceptance: cero datos hardcodeados en JSX.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "GT-05",
+      "title": "Gate 4 — Recorrido navegador S1 2.5D + Scrubber 72 h + PDF BBox + Fork + Unlock",
+      "state": "proposed",
+      "group": "GT",
+      "deps": ["F4-04", "F4-05", "F4-06", "F4-07", "F4-08", "F4-09", "F4-10"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Gate humano (F4, 3 h). Recorrido completo en navegador sobre docker compose up: inyectar S1 en mapa 2.5D, mover scrubber 72 h, abrir PDF bbox vs ERP SQL, ejecutar Time-Travel Valencia (<300 ms con estelas fantasma), activar Unlock Fuerza Mayor fork-2, aprobar commit SQL+Legal y auditar Workbench Delta/Jev/Chaos.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F5-01",
+      "title": "Grabacion definitiva trazas Replay S1-S5 (incl. bbox y Unlock Moves) y paridad UI",
+      "state": "proposed",
+      "group": "F5",
+      "deps": ["GT-05"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Ejecutar S1-S5 contra LLM real, versionar data/replays/s1..s5.jsonl con citas bbox y Unlock Moves verificados y comprobar paridad completa en Teatro 2.5D y Workbench Replay. Acceptance: los 5 escenarios corren E2E en Replay sin fallos.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F5-02",
+      "title": "Corrida unica split golden (15 incidentes) + ablacion final y cierre docs/08",
+      "state": "proposed",
+      "group": "F5",
+      "deps": ["GT-05"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Ejecutar uv run eval --split golden una sola vez mas la ablacion final Jev vs DeepSeek, registrar en MLflow 3 y congelar tabla definitiva dev vs golden + analisis de errores en docs/08-evaluation-design.md. Acceptance: resultados golden congelados y reproducibles.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:30Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F5-03",
+      "title": "Auditoria de seguridad (SQL AST, CORS, admin key, secretos) y smoke E2E Playwright",
+      "state": "proposed",
+      "group": "F5",
+      "deps": ["F5-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier1. Ejecutar auditoria de seguridad (tests SQL injection contra AST whitelist, CORS estricto, rate-limiting, escaneo de secretos) y smoke tests E2E sobre Operations Theatre (incl. fallback CI) y Forensics Workbench. Acceptance: 0 hallazgos criticos y suite E2E verde.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:31Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F5-04",
+      "title": "Pulido visual, motion y auditoria frontend-design-taste (1280/1440 px, 60 fps)",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F5-01"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier2. Pasar checklist completo de frontend-design-taste: jerarquia tipografica y scale jumps, rejilla 1px, rendimiento WebGL 60 fps, prefers-reduced-motion, legibilidad del Pareto SVG / PDF bbox / Git diff y cero solapamientos en 1280/1440 px. Acceptance: capturas verificadas de Teatro 2.5D y Workbench limpias.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:31Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "GT-06",
+      "title": "Gate 5 — Golden congelado, seguridad sin criticos y calidad visual aprobada",
+      "state": "proposed",
+      "group": "GT",
+      "deps": ["F5-02", "F5-03", "F5-04"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Gate humano (F5, 2 h). Aprobar tabla final dev vs golden, cerrar auditoria de seguridad y calidad visual antes del deploy publico.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:31Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F6-01",
+      "title": "Despliegue publico Vercel + Render/Fly (Replay default + 2.5D + Live OR-Tools)",
+      "state": "proposed",
+      "group": "F6",
+      "deps": ["GT-06"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Desplegar web/ en Vercel y backend FastAPI + Postgres en Render/Fly con APP_MODE=replay por defecto y Modo Live tras X-Admin-Key (D9). Acceptance: URL publica responde <1.5 s y ejecuta S1 2.5D + Time-Travel Valencia + Unlock Fuerza Mayor en vivo sin API keys.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:31Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F6-02",
+      "title": "README hero (GIFs 2.5D/PDF-bbox/Pareto, golden, Jev ablation, Chaos) y kanvas export",
+      "state": "proposed",
+      "group": "F6",
+      "deps": ["GT-06"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 5 h. worker:tier1. Redactar README.md (tesis, diagrama arquitectura cerrada, GIFs/capturas reales del teatro 2.5D, PDF bbox y Pareto SVG, tabla golden + ablacion Jev vs DeepSeek + 6/6 Chaos, quickstart docker compose up, Gotchas) y archivar snapshot HTML con kanvas export en docs/. Acceptance: README verificable desde cero.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:31Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F6-03",
+      "title": "Grabacion video demo 90 s (1080p/60fps) y outreach Databricks/Palantir/Repsol",
+      "state": "proposed",
+      "group": "F6",
+      "deps": ["F6-01", "F6-02"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Budget 3 h. worker:tier1. Grabar demo <=90 s siguiendo docs/09-demo-script.md v2.0 (1080p/60fps, subtitulos tecnicos breves) y afinar mensajes cortos de outreach para Databricks, Palantir y Repsol IA. Acceptance: video <=90 s revisado y listo para LinkedIn.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:31Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "GT-07",
+      "title": "Gate 6 — Reproducibilidad clean-clone, URL publica, video 90 s y nota AI-vault",
+      "state": "proposed",
+      "group": "GT",
+      "deps": ["F6-03"],
+      "at": "2026-12-11T21:35:24Z",
+      "by": "Planner",
+      "desc": "Gate humano final (F6, 3 h). Verificar reproduccion desde cero (git clone + docker compose up + make verify), URL publica sin API keys, video 90 s y creacion de nota indice en ~/AI-vault/01-Projects/Iberian Control Tower.md.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:31Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F1-07",
+      "title": "3 conectores REST fisicos (MITECO diesel, Open-Meteo clima/mar, OSRM rutas GeoJSON)",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-01"],
+      "at": "2026-12-12T11:44:05Z",
+      "by": "Planner",
+      "desc": "Budget 4 h. worker:tier1. Implementar src/control_tower/external/{miteco,open_meteo,osrm}.py (gratuitos, sin API key): precio real Gasoleo A por provincia (MITECO), clima/oleaje en los 8 nodos (Open-Meteo Weather+Marine) y distancias/tiempos/polilineas GeoJSON reales de autovias (OSRM). Ingestar a Bronze Delta con snapshots SHA-256 de fallback en data/external/snapshots/ (D14). Acceptance: modo live y modo snapshot offline testeados, 0 flakiness en CI.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        },
+        {
+          "at": "2026-12-19T08:35:36Z",
+          "by": "gemini",
+          "text": "Descompuesta para mantener PRs atomicos de 2-6 h en kanvas-dispatch (v2.0)"
+        }
+      ]
+    },
+    {
+      "id": "F1-08",
+      "title": "Conector DGT DATEX II (XML trafico Espana) + Fuerza Mayor + cuarentena XML",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-01"],
+      "at": "2026-12-12T11:44:05Z",
+      "by": "Planner",
+      "desc": "Budget 6 h. worker:tier1. Implementar src/control_tower/external/dgt_datex2.py consumiendo el feed XML oficial de incidencias de la DGT (nap.dgt.es), mapeando cortes activos (incl. Nivel Negro/Rojo elegibles para Fuerza Mayor) por proximidad geoespacial a los corredores de la red, aislando XML malformados/sin coordenadas para silver.quarantine_records y persistiendo snapshot SHA-256 en data/external/snapshots/ (D14). Acceptance: tests con XML real + corruptos verifican parseo, mapeo, hash y cuarentena.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:30:28Z",
+          "by": "gemini",
+          "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        }
+      ]
+    },
+    {
+      "id": "F2-08",
+      "title": "Dominio puro: Dual Shadow Prices y extractor IIS (domain/sensitivity.py)",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["F2-02"],
+      "at": "2026-12-19T08:30:31Z",
+      "by": "gemini",
+      "desc": "Budget 4 h. worker:tier2. Implementar src/control_tower/domain/sensitivity.py (100% puro Python + OR-Tools, D17, D19): extrae precios sombra marginales (EUR/unidad) en restricciones vinculantes de planes factibles y calcula el conjunto minimo en conflicto (IIS) + deficit en toneladas por (SKU, bucket) mediante relajacion elastica en escenarios INFEASIBLE (S4). Acceptance: tests unitarios verifican ranking de cuellos de botella en S1/S2 e IIS exacto en S4.",
+      "notes": [
+        {
+          "at": "2026-12-19T08:35:37Z",
+          "by": "gemini",
+          "text": "Descompuesta para mantener PRs atomicos de 2-6 h en kanvas-dispatch (v2.0)"
+        }
+      ]
+    },
+    {
+      "id": "F1-09",
+      "title": "Conector REData (apidatos.ree.es): intensidad carbono gCO2/kWh y electricidad",
+      "state": "proposed",
+      "group": "F1",
+      "deps": ["F1-01"],
+      "at": "2026-12-19T08:35:37Z",
+      "by": "gemini",
+      "desc": "Budget 3 h. worker:tier1. Implementar src/control_tower/external/ree_redata.py consumiendo la API publica sin clave de Red Electrica (apidatos.ree.es): intensidad de carbono del grid espanol (gCO2/kWh) y precio electrico horario (EUR/MWh) para fundamentar Scope 3 del ferrocarril electrico vs camion diesel MITECO. Ingestar a Bronze Delta con snapshot SHA-256 en data/external/snapshots/ (D14, D16). Acceptance: modo live y snapshot offline testeados, 0 flakiness en CI."
+    },
+    {
+      "id": "F2-09",
+      "title": "Dominio puro: Fuerza Mayor determinista (force_majeure.py) y verifier.py",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["F2-02"],
+      "at": "2026-12-19T08:35:37Z",
+      "by": "gemini",
+      "desc": "Budget 4 h. worker:tier1. Implementar src/control_tower/domain/{force_majeure,verifier}.py (100% puro, sin LLM/HTTP/DB, D16, D17, D19): evaluador determinista de elegibilidad de Fuerza Mayor frente a telemetria DGT/Open-Meteo + ventana de aviso 12 h, y verifier matematico independiente que re-comprueba conservacion temporal 72 h, capacidades, ADR Clase 3, lotes minimos, Scope 3, ROI de waivers y citas/bbox verbatim. Acceptance: >=20 tests unitarios verificando bloqueos por violacion fisica, ADR o bbox invalido."
+    },
+    {
+      "id": "F2-10",
+      "title": "Nodo waiver_arbitrage: bucle cerrado IIS/Shadow Prices -> RAG -> Unlock Moves",
+      "state": "proposed",
+      "group": "F2",
+      "deps": ["F2-01", "F2-08", "F2-09"],
+      "at": "2026-12-19T08:35:37Z",
+      "by": "gemini",
+      "desc": "Budget 4 h. worker:tier2. Implementar graph/nodes/waiver_arbitrage.py (D17): toma exclusivamente los cuellos de botella vinculantes / IIS emitidos por domain/sensitivity.py y las senales de domain/force_majeure.py, consulta rag.contract_chunks buscando waivers/Fuerza Mayor, re-resuelve contrafactuales con domain/solver.py cobrando la tarifa contractual exacta y emite UnlockMoves ordenados con ROI neto en EUR verificado por solver. Acceptance: tests prueban S1 Fuerza Mayor (+64k EUR), S2 waiver rail 4.1 (4200 EUR -> +118.4k EUR, 28.2x ROI) y S4 rescate spot."
+    },
+    {
+      "id": "F4-08",
+      "title": "Scrubber Cascada T+0..T+72 h, Diff Espacial Fantasma (v1 vs fork-N) y Bleed HUD",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F4-04"],
+      "at": "2026-12-19T08:35:37Z",
+      "by": "gemini",
+      "desc": "Budget 4 h. worker:tier2. Implementar web/src/components/map/{CascadeScrubber,BleedHud}.tsx sobre el teatro 2.5D (D18): scrubber interactivo de 12 pasos (play/pause/scrub + conmutador Sin Accion vs v1 vs fork-1 vs fork-2) que drena en vivo las torres 3D de inventario y muestra el acantilado de HUB-VAL a T+18 h, capa de Diff Espacial Contrafactual (estelas fantasma v1 en plata discontinua bajo corredores fork-N vivos) y HUD sobredimensionado de hemorragia financiera con scale jump tipografico. Acceptance: scrub fluido 60 fps y fork Valencia visualmente evidente en <300 ms."
+    },
+    {
+      "id": "F4-09",
+      "title": "Inspector Forense Split-Screen: PDF renderizado (PyMuPDF bbox) <-> ERP SQL",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F4-01", "F4-03"],
+      "at": "2026-12-19T08:35:37Z",
+      "by": "gemini",
+      "desc": "Budget 3 h. worker:tier1. Implementar web/src/components/inspector/ForensicEvidencePanel.tsx (D18): vista split-screen que muestra a la izquierda la pagina PNG real del contrato PDF (GET /contracts/{pdf_id}/page/{n}) con el recuadro exacto [x0,y0,x1,y1] resaltado sobre la clausula (ej. 7.2 / 4.1 / 11.3) y a la derecha la fila viva contradictoria de Postgres erp.*, conectadas por badge delta rojo + tarjeta Certificado de Telemetria Fuerza Mayor (SHA-256 DGT/Open-Meteo y cuenta atras 12 h). Acceptance: clicar CONTRADICTION_CRITICAL en S1/S2 resalta la clausula exacta sin PDF.js."
+    },
+    {
+      "id": "F4-10",
+      "title": "Vista Dual Dry-Run Diff Git SQL + Paquete Legal autogenerado + HITL Commit",
+      "state": "proposed",
+      "group": "UI",
+      "deps": ["F4-02", "F4-03"],
+      "at": "2026-12-19T08:35:37Z",
+      "by": "gemini",
+      "desc": "Budget 2 h. worker:tier1. Implementar web/src/components/inspector/DiffCommitPanel.tsx (D17, D18): diff unificado estilo Git resaltado sobre erp.shipments/allocations/inventory, pestana/panel del Paquete Legal autogenerado (aviso Fuerza Mayor / waiver con citas literales y SHA-256), visualizacion de idempotency_key y controles Aprobar/Rechazar con confirmacion atomica HITL. Acceptance: flujo S1 aprueba commit idempotente y muestra recibo de ledger + hashes."
+    }
+  ]
+}
