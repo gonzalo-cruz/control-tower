@@ -27,6 +27,7 @@ from control_tower.graph.decision_engine import (
     ChoiceQuestion,
     DecisionEngine,
     DecisionResult,
+    has_negation,
     normalize_text,
     resolve_decision_engine,
 )
@@ -35,7 +36,9 @@ AUTO_APPLY_CONFIDENCE = 0.65
 MoveType = Literal["APPLY_WAIVER", "INVOKE_FORCE_MAJEURE", "SPOT_CHARTER"]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
-_SEGMENT_SPLIT_RE = re.compile(r"\s+ni\s+|\s+y\s+|[,;]\s*", re.IGNORECASE)
+_SEGMENT_SPLIT_RE = re.compile(
+    r"(\s+ni\s+|\s+and\s+|\s+y\s+|\s+e\s+|[,;]\s*)", re.IGNORECASE
+)
 _CLAUSE_ID_RE = re.compile(r"^\d+(?:\.\d+)+$")
 
 _KIND_OPTIONS: tuple[ChoiceKind, ...] = (
@@ -55,8 +58,10 @@ _KIND_CRITERIA: dict[str, str | None] = {
     "APPLY_WAIVER": "Operator invokes a paid contractual waiver clause",
     "INVOKE_FORCE_MAJEURE": "Operator invokes a telemetry-verified Force Majeure clause",
     "SPOT_CHARTER": "Operator activates an emergency spot charter clause",
-    "NOOP": "Instruction requests no change",
-    "CLARIFY": "Instruction is ambiguous or unsupported",
+    "NOOP": "Instruction requests no change, negates an unlock, or only uses a resource",
+    "CLARIFY": (
+        "Instruction is ambiguous, unsupported, or a positive non-ban statement"
+    ),
 }
 _BAN_KINDS: tuple[ChoiceKind, ...] = ("ban_node", "ban_edge", "ban_mode")
 _UNLOCK_KINDS: tuple[ChoiceKind, ...] = (
@@ -131,12 +136,28 @@ def _as_text_commands(
     return commands
 
 
+def _split_segment_entries(text: str) -> tuple[tuple[str, bool], ...]:
+    """Split a compound command and track inherited ``ni`` negation polarity."""
+    parts = _SEGMENT_SPLIT_RE.split(text.strip())
+    entries: list[tuple[str, bool]] = []
+    previous_negated = False
+    for index in range(0, len(parts), 2):
+        part = parts[index].strip()
+        if not part:
+            continue
+        separator = parts[index - 1] if index > 0 else ""
+        inherited = bool(
+            re.search(r"\bni\b", normalize_text(separator)) and previous_negated
+        )
+        negated = has_negation(part) or inherited
+        entries.append((part, negated))
+        previous_negated = negated
+    return tuple(entries)
+
+
 def split_constraint_segments(text: str) -> tuple[str, ...]:
-    """Split a compound Spanish command on ``ni`` / ``y`` / punctuation."""
-    segments = [
-        part.strip() for part in _SEGMENT_SPLIT_RE.split(text.strip()) if part.strip()
-    ]
-    return tuple(segments)
+    """Split a compound Spanish/English command on ``ni``/``and``/``y``."""
+    return tuple(part for part, _ in _split_segment_entries(text))
 
 
 def _coerce_mapping(value: Any, *, label: str) -> dict[str, Any]:
@@ -277,12 +298,15 @@ def _build_questions(
         segment_text = str(segment.get("text", ""))
         kind_id = str(segment.get("kind_question_id", f"seg{index}_kind"))
         target_id = str(segment.get("target_question_id", f"seg{index}_target"))
+        negated = bool(segment.get("negated", False))
         questions[kind_id] = ChoiceQuestion(
             instructions=(
                 f"Classify segment {index} of a Spanish/English Time-Travel "
-                f"operator command: {segment_text!r}. Unlock actions map to "
-                "APPLY_WAIVER, INVOKE_FORCE_MAJEURE or SPOT_CHARTER; negated "
-                "logistics resources map to ban_node, ban_edge or ban_mode."
+                f"operator command: {segment_text!r} (negated={negated}). "
+                "Only negated logistics resources map to ban_node, ban_edge or "
+                "ban_mode. Affirmative unlock requests map to APPLY_WAIVER, "
+                "INVOKE_FORCE_MAJEURE or SPOT_CHARTER. Positive use statements "
+                "and negated unlock requests must map to NOOP or CLARIFY."
             ),
             options=_KIND_OPTIONS,
             criteria=_KIND_CRITERIA,
@@ -340,6 +364,17 @@ def _parse_result(
         kind = kind_answer.choice
         target = target_answer.choice
         confidence = _confidence_for(kind_answer, target_answer)
+        negated = bool(segment.get("negated", False))
+        if kind in _BAN_KINDS and not negated:
+            warnings.append(
+                f"segment {index}: ban action requires explicit negation; ignored"
+            )
+            confidences.append(round(min(confidence, 0.35), 4))
+            continue
+        if kind in _UNLOCK_KINDS and negated:
+            warnings.append(f"segment {index}: negated unlock action ignored")
+            confidences.append(round(min(confidence, 0.35), 4))
+            continue
         if kind in _BAN_KINDS:
             if kind == "ban_node" and target not in node_ids:
                 warnings.append(f"segment {index}: unknown node target {target!r}")
@@ -412,13 +447,15 @@ def _parse_result(
             confidences.append(round(min(confidence, 0.35), 4))
     overall_confidence = round(min(confidences), 4) if confidences else 0.0
     has_items = bool(constraints or unlock_actions)
+    if decision.fallback_used:
+        warnings.append(
+            f"decision engine fallback used: {decision.fallback_reason or 'unknown'}"
+        )
     requires_review = (
         not has_items
         or overall_confidence < confidence_threshold
-        or any(
-            warning.endswith("unknown node target 'UNKNOWN'") for warning in warnings
-        )
-        or any("ambiguous" in warning or "omitted" in warning for warning in warnings)
+        or bool(warnings)
+        or decision.fallback_used
     )
     return ConstraintParseResult(
         incident_id=incident_id,
@@ -482,6 +519,7 @@ def run_constraint_parser(
             "index": len(segments),
             "text": (f"{move_type} {clause_id or unlock_id or ''}".strip()),
             "clause_id": clause_id or unlock_id,
+            "negated": False,
             "structured_action": {
                 "move_type": move_type,
                 "clause_id": clause_id,
@@ -490,11 +528,12 @@ def run_constraint_parser(
         }
         segments.append(structured_segment)
     for command in command_texts:
-        for part in split_constraint_segments(command):
+        for part, negated in _split_segment_entries(command):
             segments.append(
                 {
                     "index": len(segments),
                     "text": part,
+                    "negated": negated,
                     "kind_question_id": f"seg{len(segments)}_kind",
                     "target_question_id": f"seg{len(segments)}_target",
                 }

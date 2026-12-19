@@ -125,18 +125,21 @@ _UNLOCK_PATTERNS: tuple[tuple[ChoiceKind, tuple[str, ...]], ...] = (
         ("spot charter", "fletamento", "charter"),
     ),
 )
-_NEGATION_HINTS = (
-    "no uses",
-    "no utilices",
-    "no usar",
-    "no use",
-    "prohibido",
-    "bloquea",
-    "ban",
-    "avoid",
-    "do not use",
-    "don't use",
-    "sin ",
+_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"no\s+(?:uses?|utilices?|usar|utilizar|apliques?|aplicar|invoques?|"
+    r"invocar|actives?|activar|emplees?|emplear|waiver|fuerza mayor|"
+    r"force majeure|charter)"
+    r"|prohibido|bloquea(?:r)?|ban(?:ned|s|ning)?|avoid"
+    r"|do\s+not\s+use|don't\s+use|never\s+use"
+    r"|sin\s+(?:usar|utilizar|aplicar|invocar|waiver|fuerza|force|charter)"
+    r"|without\s+using"
+    r")\b"
+)
+_SEA_CONTEXT_RE = re.compile(
+    r"(?:\b(?:mode|freight|transport|route|cargo|shipping|use|uses|using|"
+    r"ban|bans|avoid|via|by|por|transporte|usar|usa|utiliza)\s+sea\b"
+    r"|\bsea\s+(?:mode|freight|transport|route|cabotage|shipping)\b)"
 )
 _DEFAULT_PROBABILITY_EPS = 1e-6
 
@@ -281,6 +284,11 @@ def normalize_text(value: str) -> str:
     decomposed = unicodedata.normalize("NFKD", value)
     ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return " ".join(ascii_text.lower().split())
+
+
+def has_negation(text: str) -> bool:
+    """Return whether an operator instruction negates a ban or Unlock action."""
+    return _NEGATION_RE.search(normalize_text(text)) is not None
 
 
 def _elapsed_ms(start: float) -> float:
@@ -492,6 +500,8 @@ def _match_alias(text: str, aliases: Mapping[str, str]) -> str | None:
     for alias, target in aliases.items():
         if not alias:
             continue
+        if alias == "sea" and not _SEA_CONTEXT_RE.search(normalized):
+            continue
         if len(alias) <= 4 and " " not in alias:
             if alias not in tokens:
                 continue
@@ -540,8 +550,14 @@ def _parse_segment(
                     unlock_id if isinstance(unlock_id, str) and unlock_id else "UNKNOWN"
                 )
             return cast(ChoiceKind, move_type), clause, 0.97
+    negated_value = segment.get("negated")
+    negated = (
+        negated_value if isinstance(negated_value, bool) else has_negation(raw_text)
+    )
     for kind, needles in _UNLOCK_PATTERNS:
         if any(needle in normalized for needle in needles):
+            if negated:
+                return "NOOP", "UNKNOWN", 0.95
             clause = _extract_clause_id(raw_text)
             if clause is None:
                 for unlock in _state_list(state, "available_unlocks"):
@@ -568,21 +584,20 @@ def _parse_segment(
                     edge_aliases[normalize_text(alias)] = target
     node = _match_alias(raw_text, node_aliases)
     if node is not None:
-        has_negation = any(hint in normalized for hint in _NEGATION_HINTS)
-        confidence = 0.97 if has_negation else 0.9
-        return "ban_node", node, confidence
+        if not negated:
+            return "NOOP", "UNKNOWN", 0.6
+        return "ban_node", node, 0.97
     mode = _match_alias(raw_text, mode_aliases)
     if mode is not None:
-        has_negation = any(hint in normalized for hint in _NEGATION_HINTS)
-        confidence = 0.97 if has_negation else 0.9
-        return "ban_mode", mode, confidence
+        if not negated:
+            return "NOOP", "UNKNOWN", 0.6
+        return "ban_mode", mode, 0.97
     edge = _match_alias(raw_text, edge_aliases)
     if edge is not None:
-        return "ban_edge", edge, 0.94
-    if not normalized or (
-        all(hint not in normalized for hint in _NEGATION_HINTS)
-        and _extract_clause_id(raw_text) is None
-    ):
+        if not negated:
+            return "NOOP", "UNKNOWN", 0.6
+        return "ban_edge", edge, 0.97
+    if not normalized:
         return "NOOP", "UNKNOWN", 0.35
     return "CLARIFY", "UNKNOWN", 0.4
 

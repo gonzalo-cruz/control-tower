@@ -388,24 +388,19 @@ def _deterministic_layer(
             issues.extend(report.issues)
     physics_checked = bool(physics_reports)
     physics_valid = physics_checked and all(report.valid for report in physics_reports)
-
-    for check in citations:
-        issues.extend(_check_citation(check, force_evidence=citation_require_evidence))
-    if (
-        not physics_checked
-        and not citations
-        and not unlock_checks
-        and not contradictions
-    ):
+    if not physics_checked:
         issues.append(
             VerificationIssue(
-                code="verification_evidence_missing",
+                code="physics_evidence_missing",
                 message=(
-                    "Guardrail received no solver plan/frontier, citation, Unlock "
-                    "claim or contradiction evidence"
+                    "Guardrail requires a solution plan or Pareto frontier backed "
+                    "by SolverProblem for physics verification"
                 ),
             )
         )
+
+    for check in citations:
+        issues.extend(_check_citation(check, force_evidence=citation_require_evidence))
 
     for unlock_check in unlock_checks:
         if unlock_check.has_solver_context:
@@ -435,6 +430,16 @@ def _deterministic_layer(
             issues.extend(report.issues)
         else:
             issues.extend(_check_unlock_claim_accounting(unlock_check))
+            issues.append(
+                VerificationIssue(
+                    code="unlock_solver_context_missing",
+                    message=(
+                        "Unlock Move ROI requires baseline and counterfactual "
+                        "SolverProblem/SolutionPlan artifacts"
+                    ),
+                    entity_id=unlock_check.claim.unlock_id,
+                )
+            )
     roi_issue_codes = {
         "waiver_fee_mismatch",
         "counterfactual_fee_not_charged",
@@ -442,6 +447,7 @@ def _deterministic_layer(
         "waiver_net_roi_mismatch",
         "waiver_non_positive_roi",
         "waiver_roi_ratio_mismatch",
+        "unlock_solver_context_missing",
     }
     citation_issue_codes = {
         "citation_missing",
@@ -783,7 +789,11 @@ def run_verifier_guardrail(
         risk_probabilities=score_answer.probabilities,
         override_reasons=tuple(override_reasons),
         requires_escalation=final_tier != "AUTO_SAFE",
-        auto_commit_allowed=final_tier == "AUTO_SAFE" and deterministic.valid,
+        auto_commit_allowed=(
+            final_tier == "AUTO_SAFE"
+            and deterministic.valid
+            and deterministic.physics_checked
+        ),
         requested_engine=decision.requested_engine,
         engine=decision.engine,
         model=decision.model,

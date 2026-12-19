@@ -23,8 +23,9 @@ from control_tower.domain.models import (
     OperatorConstraint,
     ParetoFrontierResult,
     SolverProblem,
+    WaiverRelaxation,
 )
-from control_tower.domain.solver import solve_pareto_frontier
+from control_tower.domain.solver import solve_pareto_frontier, solve_single
 from control_tower.domain.verifier import (
     CitationClaim,
     ClauseEvidence,
@@ -326,6 +327,7 @@ def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None
     assert broken.fallback_used is True
     assert broken.fallback_reason is not None
     assert "jev error" in broken.fallback_reason
+    assert broken.requires_review is True
     assert broken.unlock_action is not None
     assert broken.unlock_action.clause_id == "4.1"
 
@@ -338,6 +340,7 @@ def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None
     assert llm_fallback.fallback_used is True
     assert llm_fallback.fallback_reason is not None
     assert "LLM_API_KEY" in llm_fallback.fallback_reason
+    assert llm_fallback.requires_review is True
     assert llm_fallback.unlock_action is not None
     assert llm_fallback.unlock_action.clause_id == "4.1"
 
@@ -366,6 +369,7 @@ def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None
     assert malformed.fallback_used is True
     assert malformed.fallback_reason is not None
     assert "llm error" in malformed.fallback_reason
+    assert malformed.requires_review is True
     assert malformed.operator_constraints[0].target_id == "HUB-VAL"
 
 
@@ -414,6 +418,68 @@ def test_constraint_parser_structured_unlock_and_node_contract() -> None:
     assert update["operator_constraints"][0]["constraint_id"] == ("OP-BAN-NODE-HUB-VAL")
     assert update["constraint_parse"]["branch_id"] == "fork-1"
     json.dumps(update)
+
+
+def test_constraint_parser_enforces_polarity_and_english_compound_negation() -> None:
+    engine = DeterministicDecisionEngine()
+    for text in (
+        "no apliques el waiver 4.1",
+        "usa el almacen de Valencia",
+        "que el pedido no sea tarde",
+    ):
+        result = run_constraint_parser(text, engine=engine)
+        assert result.operator_constraints == ()
+        assert result.unlock_actions == ()
+        assert result.requires_review is True
+        assert result.warnings
+
+    subjunctive = run_constraint_parser("que el pedido no sea tarde", engine=engine)
+    assert all(item.target_id != "SEA" for item in subjunctive.operator_constraints)
+
+    english = run_constraint_parser(
+        "do not use Valencia and do not use rail", engine=engine
+    )
+    assert [item.target_id for item in english.operator_constraints] == [
+        "HUB-VAL",
+        "RAIL",
+    ]
+    assert [item.kind for item in english.operator_constraints] == [
+        "ban_node",
+        "ban_mode",
+    ]
+    assert english.requires_review is False
+
+    mixed = run_constraint_parser(
+        "No uses el almacen de Valencia y usa ferrocarril", engine=engine
+    )
+    assert [item.target_id for item in mixed.operator_constraints] == ["HUB-VAL"]
+    assert mixed.requires_review is True
+    assert mixed.warnings
+
+    fallback_negated = run_constraint_parser(
+        "no apliques el waiver 4.1",
+        settings=Settings(decision_engine="jev"),
+    )
+    assert fallback_negated.operator_constraints == ()
+    assert fallback_negated.unlock_actions == ()
+    assert fallback_negated.requires_review is True
+
+    # Even providers that misclassify polarity cannot invert a negated action.
+    jev_engine = JevDecisionEngine(client=FakeJevClient())
+    llm_engine = LLMDecisionEngine(_llm_config(), transport=LlmScriptedTransport())
+    for provider_engine in (jev_engine, llm_engine):
+        forced_negated = run_constraint_parser(
+            "no apliques el waiver 4.1", engine=provider_engine
+        )
+        assert forced_negated.operator_constraints == ()
+        assert forced_negated.unlock_actions == ()
+        assert forced_negated.requires_review is True
+        forced_positive = run_constraint_parser(
+            "usa el almacen de Valencia", engine=provider_engine
+        )
+        assert forced_positive.operator_constraints == ()
+        assert forced_positive.unlock_actions == ()
+        assert forced_positive.requires_review is True
 
 
 def _problem_from_s1() -> tuple[SolverProblem, ParetoFrontierResult]:
@@ -551,6 +617,96 @@ def _valid_citation_pair() -> tuple[CitationClaim, ClauseEvidence]:
     return claim, evidence
 
 
+def _solver_backed_unlock_check(
+    citation: CitationClaim,
+    evidence: ClauseEvidence,
+) -> UnlockMoveCheck:
+    rail_problem = SolverProblem(
+        incident_id="RAIL-GUARDRAIL",
+        horizon_hours=6,
+        bucket_hours=6,
+        nodes=(
+            DomainNode(node_id="T1", node_type="terminal"),
+            DomainNode(
+                node_id="C1",
+                node_type="customer",
+                tier="STANDARD",
+                served_sku_ids=("PP-HOMO-25",),
+            ),
+        ),
+        skus=(DomainSku(sku_id="PP-HOMO-25", food_grade=True),),
+        edges=(
+            DomainEdge(
+                edge_id="E-RAIL",
+                source_node_id="T1",
+                target_node_id="C1",
+                mode="RAIL",
+                distance_km=300.0,
+                transit_hours=4.0,
+                capacity_t_per_day=800.0,
+                cost_eur_per_tonne=30.0,
+                co2_kg_per_tonne=6.0,
+                min_lot_tonnes=60.0,
+            ),
+            DomainEdge(
+                edge_id="E-TRUCK",
+                source_node_id="T1",
+                target_node_id="C1",
+                mode="TRUCK",
+                distance_km=300.0,
+                transit_hours=3.0,
+                capacity_t_per_day=800.0,
+                cost_eur_per_tonne=120.0,
+                co2_kg_per_tonne=30.0,
+            ),
+        ),
+        initial_inventory=(
+            InventoryEntry(node_id="T1", sku_id="PP-HOMO-25", quantity_t=50.0),
+        ),
+        demands=(
+            DemandEntry(
+                customer_id="C1",
+                sku_id="PP-HOMO-25",
+                bucket_index=0,
+                quantity_t=30.0,
+            ),
+        ),
+    )
+    baseline_plan = solve_single(rail_problem)
+    assert baseline_plan is not None
+    waived_problem = rail_problem.model_copy(
+        update={
+            "waivers": (
+                WaiverRelaxation(
+                    waiver_id="W-4.1",
+                    fee_eur=500.0,
+                    waive_rail_min_lots=True,
+                ),
+            )
+        }
+    )
+    counterfactual_plan = solve_single(waived_problem)
+    assert counterfactual_plan is not None
+    claim = WaiverRoiClaim(
+        unlock_id="S2-UNLOCK-RAIL-WAIVER-4.1",
+        move_type="APPLY_WAIVER",
+        fee_eur=500.0,
+        gross_savings_eur=2700.0,
+        net_roi_eur=2200.0,
+        roi_ratio=5.4,
+        citation=citation,
+    )
+    return UnlockMoveCheck(
+        claim=claim,
+        clause_evidence=evidence,
+        baseline_problem=rail_problem,
+        baseline_plan=baseline_plan,
+        counterfactual_problem=waived_problem,
+        counterfactual_plan=counterfactual_plan,
+        require_citation=True,
+    )
+
+
 def test_verifier_guardrail_deterministic_physics_bbox_roi_fail_closed(
     s1_problem_frontier: tuple[SolverProblem, ParetoFrontierResult],
 ) -> None:
@@ -558,7 +714,7 @@ def test_verifier_guardrail_deterministic_physics_bbox_roi_fail_closed(
     deterministic = DeterministicDecisionEngine()
     empty = run_verifier_guardrail(engine=deterministic)
     assert empty.escalation_tier == "CRITICAL_BLOCK"
-    assert "verification_evidence_missing" in {issue.code for issue in empty.issues}
+    assert "physics_evidence_missing" in {issue.code for issue in empty.issues}
     assert empty.auto_commit_allowed is False
 
     clean = run_verifier_guardrail(
@@ -573,16 +729,31 @@ def test_verifier_guardrail_deterministic_physics_bbox_roi_fail_closed(
     assert clean.operational_risk_score == 1.0
 
     citation, evidence = _valid_citation_pair()
+    partial_cite = run_verifier_guardrail(
+        citations=[CitationCheck(citation=citation, evidence=evidence)],
+        engine=deterministic,
+    )
+    assert partial_cite.deterministic.physics_checked is False
+    assert partial_cite.escalation_tier == "CRITICAL_BLOCK"
+    assert partial_cite.auto_commit_allowed is False
+    assert "physics_evidence_missing" in {issue.code for issue in partial_cite.issues}
+
     valid_cite = run_verifier_guardrail(
+        problem=problem,
+        frontier=frontier,
         citations=[CitationCheck(citation=citation, evidence=evidence)],
         engine=deterministic,
     )
     assert valid_cite.deterministic.citations_valid is True
     assert valid_cite.deterministic.bbox_valid is True
+    assert valid_cite.deterministic.physics_checked is True
     assert valid_cite.escalation_tier == "AUTO_SAFE"
+    assert valid_cite.auto_commit_allowed is True
 
     bad_bbox = citation.model_copy(update={"bbox_json": (0.9, 0.9, 0.1, 0.1)})
     invalid_cite = run_verifier_guardrail(
+        problem=problem,
+        frontier=frontier,
         citations=[CitationCheck(citation=bad_bbox, evidence=evidence)],
         engine=deterministic,
     )
@@ -594,6 +765,8 @@ def test_verifier_guardrail_deterministic_physics_bbox_roi_fail_closed(
 
     bad_quote = citation.model_copy(update={"verbatim_quote": "Invented clause"})
     bad_quote_result = run_verifier_guardrail(
+        problem=problem,
+        frontier=frontier,
         citations=[CitationCheck(citation=bad_quote, evidence=evidence)],
         engine=deterministic,
     )
@@ -602,52 +775,73 @@ def test_verifier_guardrail_deterministic_physics_bbox_roi_fail_closed(
         issue.code for issue in bad_quote_result.issues
     }
 
-    good_claim = WaiverRoiClaim(
-        unlock_id="UNLOCK-S2-RAIL-WAIVER-4.1",
-        fee_eur=4200.0,
-        gross_savings_eur=118400.0,
-        net_roi_eur=114200.0,
-        roi_ratio=118400.0 / 4200.0,
-        citation=citation,
-    )
+    good_check = _solver_backed_unlock_check(citation, evidence)
     good_roi = run_verifier_guardrail(
         problem=problem,
         frontier=frontier,
-        unlock_checks=[
-            UnlockMoveCheck(
-                claim=good_claim,
-                clause_evidence=evidence,
-                require_citation=True,
-            )
-        ],
+        unlock_checks=[good_check],
         engine=deterministic,
     )
     assert good_roi.deterministic.roi_valid is True
-    assert good_roi.deterministic_valid is True
+    assert good_roi.deterministic.valid is True
     assert good_roi.escalation_tier == "AUTO_SAFE"
+    assert good_roi.auto_commit_allowed is True
 
-    bad_claim = good_claim.model_copy(
-        update={"gross_savings_eur": 100.0, "net_roi_eur": 5000.0, "roi_ratio": None}
+    bad_check = good_check.model_copy(
+        update={
+            "claim": good_check.claim.model_copy(
+                update={
+                    "gross_savings_eur": 100.0,
+                    "net_roi_eur": 5000.0,
+                    "roi_ratio": None,
+                }
+            )
+        }
     )
     bad_roi = run_verifier_guardrail(
-        unlock_checks=[
-            UnlockMoveCheck(
-                claim=bad_claim,
-                clause_evidence=evidence,
-                require_citation=True,
-            )
-        ],
+        problem=problem,
+        frontier=frontier,
+        unlock_checks=[bad_check],
         engine=deterministic,
     )
     assert bad_roi.deterministic.roi_valid is False
     assert bad_roi.escalation_tier == "CRITICAL_BLOCK"
     codes = {issue.code for issue in bad_roi.issues}
     assert "waiver_net_roi_mismatch" in codes
-    assert "waiver_non_positive_roi" in codes
+    assert "waiver_gross_savings_mismatch" in codes
+
+    fabricated_claim = WaiverRoiClaim(
+        unlock_id="UNLOCK-FABRICATED",
+        fee_eur=100.0,
+        gross_savings_eur=500.0,
+        net_roi_eur=400.0,
+        roi_ratio=5.0,
+        citation=citation,
+    )
+    fabricated = run_verifier_guardrail(
+        problem=problem,
+        frontier=frontier,
+        unlock_checks=[
+            UnlockMoveCheck(
+                claim=fabricated_claim,
+                clause_evidence=evidence,
+                require_citation=True,
+            )
+        ],
+        engine=deterministic,
+    )
+    assert fabricated.deterministic.roi_valid is False
+    assert fabricated.escalation_tier == "CRITICAL_BLOCK"
+    assert fabricated.auto_commit_allowed is False
+    assert "unlock_solver_context_missing" in {
+        issue.code for issue in fabricated.issues
+    }
 
     # A provider trying to say AUTO_SAFE cannot override deterministic failure.
     fake_jev = FakeJevClient(always_safe=True)
     fail_closed = run_verifier_guardrail(
+        problem=problem,
+        frontier=frontier,
         citations=[CitationCheck(citation=bad_bbox, evidence=evidence)],
         engine=JevDecisionEngine(client=fake_jev),
     )
@@ -658,7 +852,10 @@ def test_verifier_guardrail_deterministic_physics_bbox_roi_fail_closed(
     assert fail_closed.operational_risk_score >= 9.0
 
 
-def test_verifier_guardrail_semantic_tiers_parallel_jev_and_llm() -> None:
+def test_verifier_guardrail_semantic_tiers_parallel_jev_and_llm(
+    s1_problem_frontier: tuple[SolverProblem, ParetoFrontierResult],
+) -> None:
+    problem, frontier = s1_problem_frontier
     deterministic = DeterministicDecisionEngine()
     high_contradiction = {
         "contradiction_id": "CONTRA-S1-TARIFF-3.4",
@@ -676,7 +873,10 @@ def test_verifier_guardrail_semantic_tiers_parallel_jev_and_llm() -> None:
         "citation_quote": "Clause 7.2 - Liquidated Damages: EUR 3,400.00 per hour.",
     }
     high = run_verifier_guardrail(
-        contradictions=[high_contradiction], engine=deterministic
+        problem=problem,
+        frontier=frontier,
+        contradictions=[high_contradiction],
+        engine=deterministic,
     )
     assert high.escalation_tier == "HUMAN_REVIEW"
     assert high.requires_escalation is True
@@ -686,7 +886,10 @@ def test_verifier_guardrail_semantic_tiers_parallel_jev_and_llm() -> None:
     assert high.operational_risk_score >= 5.0
 
     critical = run_verifier_guardrail(
-        contradictions=[critical_contradiction], engine=deterministic
+        problem=problem,
+        frontier=frontier,
+        contradictions=[critical_contradiction],
+        engine=deterministic,
     )
     assert critical.escalation_tier == "CRITICAL_BLOCK"
     assert critical.semantic_contradiction_confirmed is True
@@ -695,6 +898,8 @@ def test_verifier_guardrail_semantic_tiers_parallel_jev_and_llm() -> None:
 
     jev_client = FakeJevClient()
     jev = run_verifier_guardrail(
+        problem=problem,
+        frontier=frontier,
         contradictions=[high_contradiction],
         engine=JevDecisionEngine(client=jev_client),
     )
@@ -713,6 +918,8 @@ def test_verifier_guardrail_semantic_tiers_parallel_jev_and_llm() -> None:
 
     llm_transport = LlmScriptedTransport()
     llm = run_verifier_guardrail(
+        problem=problem,
+        frontier=frontier,
         contradictions=[high_contradiction],
         engine=LLMDecisionEngine(_llm_config(), transport=llm_transport),
     )
@@ -725,11 +932,16 @@ def test_verifier_guardrail_semantic_tiers_parallel_jev_and_llm() -> None:
     assert len(llm_transport.requests) == 1
 
 
-def test_verifier_guardrail_node_contract() -> None:
+def test_verifier_guardrail_node_contract(
+    s1_problem_frontier: tuple[SolverProblem, ParetoFrontierResult],
+) -> None:
+    problem, frontier = s1_problem_frontier
     citation, evidence = _valid_citation_pair()
     update = verifier_guardrail_node(
         {
-            "incident_id": "INC-F1-01",
+            "incident_id": problem.incident_id,
+            "solver_problem": problem,
+            "pareto_frontier": frontier,
             "citation_checks": [{"citation": citation, "evidence": evidence}],
         },
         engine=DeterministicDecisionEngine(),
