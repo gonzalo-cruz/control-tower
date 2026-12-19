@@ -14,6 +14,7 @@ dependencies = [
     "duckdb>=1.1,<2.0",
     "pymupdf>=1.24,<2.0",
     "reportlab>=4.2,<5.0",
+    "ortools>=9.15.6755",
 ]
 
 [project.scripts]
@@ -98,6 +99,10 @@ warn_unused_configs = true
 # Add per-module [[tool.mypy.overrides]] only for genuinely untyped third-party
 # dependencies when they are introduced; a global ignore hides typo'd imports.
 exclude = ["^\\.venv/", "^\\.agents/", "^\\.claude/", "^web/", "^data/"]
+
+[[tool.mypy.overrides]]
+module = ["ortools", "ortools.*"]
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["pyarrow", "pyarrow.*"]
