@@ -17,6 +17,22 @@ jobs:
     name: verify (ruff, mypy, pytest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: control_tower
+          POSTGRES_PASSWORD: control_tower
+          POSTGRES_DB: control_tower
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U control_tower -d control_tower"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://control_tower:control_tower@localhost:5432/control_tower
     steps:
       - name: Checkout
         uses: actions/checkout@v4
