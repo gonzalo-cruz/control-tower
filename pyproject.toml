@@ -19,6 +19,7 @@ dependencies = [
     "langgraph>=0.4,<2.0",
     "langgraph-checkpoint-postgres>=2.0,<4.0",
     "psycopg-pool>=3.2,<4.0",
+    "mlflow>=3.18.2,<3.19",
 ]
 
 [project.scripts]
