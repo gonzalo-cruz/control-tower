@@ -252,6 +252,25 @@ def test_legal_packet_requires_dgt_and_open_meteo_proofs() -> None:
         )
 
 
+@pytest.mark.parametrize("raw_value", ["1e309", "9" * 40])
+def test_extreme_numeric_values_raise_value_error(raw_value: str) -> None:
+    proofs = load_default_telemetry_proofs(SNAPSHOT_DIR)
+    request = _pure_request().model_copy(
+        update={
+            "mutations": (
+                ErpMutation(
+                    table="erp.inventory",
+                    operation="UPDATE",
+                    key={"node_id": "HUB-VAL", "sku_id": "ADD-LUB-40"},
+                    values={"quantity_t": raw_value},
+                ),
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="finite numeric"):
+        build_dry_run_diff(request, _pure_current_rows(), telemetry_proofs=proofs)
+
+
 @pytest.fixture()
 def postgres_url() -> str:
     url = Settings().database_url
@@ -422,6 +441,12 @@ def test_dry_run_has_no_side_effects_and_double_execute_mutates_once(
         assert duplicate.diff_sha256 == receipt.diff_sha256
         assert duplicate.legal_notice_sha256 == receipt.legal_notice_sha256
 
+        revised = execution.model_copy(
+            update={"diff_sha256": hashlib.sha256(b"revised-plan").hexdigest()}
+        )
+        with pytest.raises(ErpExecutionError, match="different diff_sha256"):
+            execute_erp_plan(revised, connection=conn)
+
         allocation_count, ledger_count, shipment_status, inventory_qty = (
             counts_and_state()
         )
@@ -455,18 +480,15 @@ def test_dry_run_has_no_side_effects_and_double_execute_mutates_once(
             effective_at=request.effective_at,
             mutations=(
                 ErpMutation(
-                    table="erp.inventory",
-                    operation="UPDATE",
-                    key={
-                        "node_id": inventory_node,
-                        "sku_id": inventory_sku,
-                    },
-                    values={"quantity_t": 1.0},
-                ),
-                ErpMutation(
                     table="erp.shipments",
                     operation="UPDATE",
-                    key={"shipment_id": "SHP-DOES-NOT-EXIST"},
+                    key={"shipment_id": shipment_id},
+                    values={"status": "IN_TRANSIT"},
+                ),
+                ErpMutation(
+                    table="erp.allocations",
+                    operation="UPDATE",
+                    key={"allocation_id": "ALC-DOES-NOT-EXIST"},
                     values={"status": "CANCELLED"},
                 ),
             ),
@@ -480,6 +502,131 @@ def test_dry_run_has_no_side_effects_and_double_execute_mutates_once(
         ).fetchone()
         assert rollback_ledger is not None
         assert rollback_ledger[0] == 0
+
+        # Integrity failures (duplicate PK) surface as ErpExecutionError too.
+        existing_alloc = dataset.erp_baseline.allocations[0]
+        bad_pk = ErpExecutionRequest(
+            incident_id="INC-F2-06-PK",
+            thread_id="thread-f2-06-e2e",
+            branch_id="fork-2",
+            plan_id="PLAN-PK",
+            diff_sha256=first_diff.diff_sha256,
+            legal_notice_sha256=first_diff.legal_notice_sha256,
+            executed_by="hitl-operator",
+            effective_at=request.effective_at,
+            mutations=(
+                ErpMutation(
+                    table="erp.allocations",
+                    operation="INSERT",
+                    key={"allocation_id": existing_alloc.allocation_id},
+                    values={
+                        "order_id": existing_alloc.order_id,
+                        "shipment_id": existing_alloc.shipment_id,
+                        "node_id": existing_alloc.node_id,
+                        "sku_id": existing_alloc.sku_id,
+                        "quantity_t": existing_alloc.quantity_t,
+                    },
+                ),
+            ),
+        )
+        with pytest.raises(ErpExecutionError, match="integrity constraint"):
+            execute_erp_plan(bad_pk, connection=conn)
+        assert counts_and_state() == before_rollback
+        pk_ledger = conn.execute(
+            "SELECT count(*) FROM erp.execution_ledger WHERE idempotency_key=%s",
+            ("INC-F2-06-PK:fork-2:PLAN-PK",),
+        ).fetchone()
+        assert pk_ledger is not None
+        assert pk_ledger[0] == 0
     finally:
         conn.rollback()
         conn.close()
+
+
+def test_owned_connection_commit_and_replay_across_connections(
+    postgres_url: str,
+) -> None:
+    dataset = generate_dataset()
+    base_request, targets = _integration_request(dataset)
+    request = base_request.model_copy(
+        update={
+            "incident_id": "INC-F2-06-OWNED",
+            "thread_id": "thread-f2-06-owned",
+            "plan_id": "PLAN-OWNED",
+        }
+    )
+    key = "INC-F2-06-OWNED:fork-2:PLAN-OWNED"
+    shipment_id = str(targets["shipment_id"])
+    inventory_node = str(targets["inventory_node"])
+    inventory_sku = str(targets["inventory_sku"])
+    with psycopg.connect(postgres_url) as cleanup:
+        cleanup.execute(
+            "DELETE FROM erp.execution_ledger WHERE idempotency_key=%s", (key,)
+        )
+        cleanup.commit()
+    seed_erp_postgres(dataset=dataset, database_url=postgres_url)
+
+    def observe() -> tuple[int, int, str, Decimal]:
+        with psycopg.connect(postgres_url) as observer:
+            alloc = observer.execute("SELECT count(*) FROM erp.allocations").fetchone()
+            ledger = observer.execute(
+                "SELECT count(*) FROM erp.execution_ledger WHERE idempotency_key=%s",
+                (key,),
+            ).fetchone()
+            status = observer.execute(
+                "SELECT status FROM erp.shipments WHERE shipment_id=%s",
+                (shipment_id,),
+            ).fetchone()
+            quantity = observer.execute(
+                "SELECT quantity_t FROM erp.inventory WHERE node_id=%s AND sku_id=%s",
+                (inventory_node, inventory_sku),
+            ).fetchone()
+            assert alloc is not None and ledger is not None
+            assert status is not None and quantity is not None
+            return (
+                int(alloc[0]),
+                int(ledger[0]),
+                str(status[0]),
+                Decimal(str(quantity[0])),
+            )
+
+    try:
+        before = observe()
+        dry = run_dry_run_diff(
+            request, database_url=postgres_url, snapshot_dir=SNAPSHOT_DIR
+        )
+        assert dry.idempotency_key == key
+        assert observe() == before
+
+        execution = ErpExecutionRequest(
+            incident_id=request.incident_id,
+            thread_id=request.thread_id,
+            branch_id=request.branch_id,
+            plan_id=request.plan_id,
+            idempotency_key=dry.idempotency_key,
+            diff_sha256=dry.diff_sha256,
+            legal_notice_sha256=dry.legal_notice_sha256,
+            executed_by="hitl-operator",
+            effective_at=request.effective_at,
+            mutations=request.mutations,
+        )
+        receipt = execute_erp_plan(execution, database_url=postgres_url)
+        assert receipt.applied is True
+        assert receipt.already_executed is False
+        after_commit = observe()
+        assert after_commit[1] == 1
+        assert after_commit[2] == "CANCELLED"
+        assert after_commit[3] == before[3] - Decimal("10.000")
+
+        replay = execute_erp_plan(execution, database_url=postgres_url)
+        assert replay.applied is False
+        assert replay.already_executed is True
+        assert observe() == after_commit
+    finally:
+        with psycopg.connect(postgres_url) as cleanup:
+            cleanup.execute(
+                "DELETE FROM erp.execution_ledger WHERE idempotency_key=%s",
+                (key,),
+            )
+            cleanup.commit()
+        seed_erp_postgres(dataset=dataset, database_url=postgres_url)

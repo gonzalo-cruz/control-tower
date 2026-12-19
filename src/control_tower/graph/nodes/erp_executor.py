@@ -207,7 +207,7 @@ def _apply_mutation(
             sql.SQL(", ").join(sql.Identifier(column) for column in columns),
             sql.SQL(", ").join(sql.Placeholder() for _ in columns),
         )
-        cursor.execute(query, [row[column] for column in columns])
+        params: list[Any] = [row[column] for column in columns]
     elif mutation.operation == "UPDATE":
         changes = build_update_values(mutation, effective_at)
         changed_columns = [column for column in columns if column in changes]
@@ -219,13 +219,21 @@ def _apply_mutation(
         query = sql.SQL("UPDATE {} SET {} WHERE {}").format(
             table_sql, set_clause, where_clause
         )
-        params: list[Any] = [changes[column] for column in changed_columns]
+        params = [changes[column] for column in changed_columns]
         params.extend(where_params)
-        cursor.execute(query, params)
     else:
         where_clause, where_params = _where_key(table, mutation.key)
         query = sql.SQL("DELETE FROM {} WHERE {}").format(table_sql, where_clause)
-        cursor.execute(query, where_params)
+        params = list(where_params)
+
+    try:
+        cursor.execute(query, params)
+    except psycopg.IntegrityError as exc:
+        detail = exc.diag.message_primary or str(exc)
+        raise ErpExecutionError(
+            f"{mutation.operation} on {table} {mutation.key} "
+            f"violated a database integrity constraint: {detail}"
+        ) from exc
 
     affected = int(cursor.rowcount)
     if affected != 1:
@@ -247,6 +255,33 @@ def _ordered_mutations(
             canonical_key(mutation.table, mutation.key),
         ),
     )
+
+
+def _verify_duplicate_payload(
+    existing: dict[str, Any],
+    *,
+    request: ErpExecutionRequest,
+    idempotency_key: str,
+    selected_plan: str,
+) -> None:
+    """Reject replay of a key with different digests or branch identity."""
+    expected = {
+        "incident_id": request.incident_id,
+        "thread_id": request.thread_id,
+        "branch_id": request.branch_id,
+        "selected_plan": selected_plan,
+        "diff_sha256": request.diff_sha256,
+        "legal_notice_sha256": request.legal_notice_sha256,
+    }
+    mismatches = [
+        column for column, value in expected.items() if str(existing[column]) != value
+    ]
+    if mismatches:
+        raise ErpExecutionError(
+            f"Idempotency key {idempotency_key!r} already executed with "
+            f"different {', '.join(mismatches)}; refusing to replay stale "
+            "ledger entry"
+        )
 
 
 def _duplicate_result(
@@ -298,6 +333,12 @@ def _execute_in_transaction(
                     f"idempotency_key {idempotency_key!r}"
                 )
             existing = dict(zip(_LEDGER_COLUMNS, existing_record, strict=True))
+            _verify_duplicate_payload(
+                existing,
+                request=request,
+                idempotency_key=idempotency_key,
+                selected_plan=selected_plan,
+            )
             logger.info("Idempotent execution skipped for key %s", idempotency_key)
             return _duplicate_result(existing)
 

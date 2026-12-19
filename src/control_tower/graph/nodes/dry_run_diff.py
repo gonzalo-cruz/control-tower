@@ -473,11 +473,18 @@ def _normalize_value(table: str, column: str, value: Any) -> Any:
             raise ValueError(f"{table}.{column} must be numeric")
         try:
             numeric = Decimal(str(value))
-        except (InvalidOperation, ValueError) as exc:
-            raise ValueError(f"{table}.{column} must be numeric") from exc
-        if not numeric.is_finite():
-            raise ValueError(f"{table}.{column} must be finite")
-        quantized = numeric.quantize(_NUMERIC_QUANTUM, rounding=ROUND_HALF_UP)
+            if not numeric.is_finite():
+                raise InvalidOperation
+            quantized = numeric.quantize(_NUMERIC_QUANTUM, rounding=ROUND_HALF_UP)
+        except (
+            InvalidOperation,
+            OverflowError,
+            ValueError,
+        ) as exc:
+            raise ValueError(
+                f"{table}.{column} must be a finite numeric value "
+                "representable with 0.001 precision"
+            ) from exc
         if column == "quantity_t":
             if table == "erp.inventory" and quantized < 0:
                 raise ValueError(f"{table}.quantity_t must be >= 0")
