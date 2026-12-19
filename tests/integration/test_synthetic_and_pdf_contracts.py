@@ -47,3 +47,6 @@ def test_pdf_factory_and_contradictions_verify_pymupdf_bboxes(tmp_path: Path) ->
     assert s1.citation.page_number == 4
     assert len(s1.citation.bbox_json) == 4
     assert all(0.0 <= coord <= 1.0 for coord in s1.citation.bbox_json)
+
+    unlock_ids = {u.unlock_id for u in artifacts.report.unlock_clauses}
+    assert {"S1-UNLOCK-FM-11.3", "S2-UNLOCK-RAIL-WAIVER-4.1"} <= unlock_ids
