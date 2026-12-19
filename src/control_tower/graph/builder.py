@@ -16,6 +16,7 @@ Execution topology:
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import psycopg
+import pymupdf
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -44,14 +46,22 @@ from control_tower.domain.models import (
 )
 from control_tower.domain.sensitivity import analyze_sensitivity
 from control_tower.domain.solver import solve_pareto_frontier
-from control_tower.domain.verifier import ClauseEvidence
+from control_tower.domain.verifier import (
+    CitationClaim,
+    ClauseEvidence,
+    normalize_whitespace,
+)
 from control_tower.graph.constraint_parser import (
     AUTO_APPLY_CONFIDENCE,
     constraint_parser_node,
 )
 from control_tower.graph.decision_engine import DecisionEngine
 from control_tower.graph.llm import LLMClient
-from control_tower.graph.nodes.contracts_rag import contracts_rag_node
+from control_tower.graph.nodes.contracts_rag import (
+    _clip_rect,
+    _resolve_pdf_path,
+    contracts_rag_node,
+)
 from control_tower.graph.nodes.dry_run_diff import (
     DryRunDiffResult,
     DryRunRequest,
@@ -66,7 +76,14 @@ from control_tower.graph.nodes.erp_executor import (
     erp_executor_node,
 )
 from control_tower.graph.nodes.hitl_approval import hitl_approval_node
-from control_tower.graph.nodes.impact_sql import SqlProposer, impact_sql_node
+from control_tower.graph.nodes.impact_sql import (
+    _SYSTEM_PROMPT as _SQL_SYSTEM_PROMPT,
+)
+from control_tower.graph.nodes.impact_sql import (
+    SqlGenerationRequest,
+    SqlProposer,
+    impact_sql_node,
+)
 from control_tower.graph.nodes.intake import intake_node
 from control_tower.graph.nodes.waiver_arbitrage import (
     RetrieverFn,
@@ -80,6 +97,7 @@ from control_tower.graph.state import (
     increment_node_count,
 )
 from control_tower.graph.verifier_guardrail import (
+    CitationCheck,
     UnlockMoveCheck,
     verifier_guardrail_node,
 )
@@ -355,6 +373,152 @@ def _build_default_dry_run_request(
     )
 
 
+def _llm_client_sql_proposer(llm: LLMClient) -> SqlProposer:
+    """Adapt an injected ``LLMClient`` into an Impact SQL proposer."""
+
+    def _propose(request: SqlGenerationRequest) -> str:
+        prompt = {
+            "incident": request.incident.model_dump(mode="json"),
+            "attempt": request.attempt,
+            "max_attempts": request.max_attempts,
+            "gold_schema_hint": request.gold_schema_hint,
+            "previous_sql": request.previous_sql,
+            "previous_error": request.previous_error,
+            "error_history": [
+                item.model_dump(mode="json") for item in request.error_history
+            ],
+        }
+        response = llm.complete(
+            [
+                {"role": "system", "content": _SQL_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        prompt, sort_keys=True, separators=(",", ":")
+                    ),
+                },
+            ]
+        )
+        return response.content
+
+    return _propose
+
+
+def _extract_clause_evidence_from_pdf(
+    *,
+    pdf_dir: Path,
+    pdf_id: str,
+    doc_type: str,
+    entity_id: str,
+    clause_id: str,
+    page_number: int,
+    bbox_json: tuple[float, float, float, float],
+) -> ClauseEvidence | None:
+    """Extract independent page + clipped bbox text directly from the source PDF."""
+    try:
+        pdf_path = _resolve_pdf_path(pdf_id, pdf_dir)
+        with pymupdf.open(pdf_path) as doc:  # type: ignore[no-untyped-call]
+            if page_number < 1 or page_number > doc.page_count:
+                return None
+            page = doc[page_number - 1]
+            page_text = normalize_whitespace(page.get_text("text"))
+            clip = _clip_rect(
+                bbox_json,
+                float(page.rect.width),
+                float(page.rect.height),
+            )
+            bbox_text = normalize_whitespace(
+                page.get_text("text", clip=clip, sort=True)
+            )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not page_text:
+        return None
+    return ClauseEvidence(
+        pdf_id=pdf_id,
+        doc_type=doc_type,
+        entity_id=entity_id,
+        clause_id=clause_id,
+        page_number=page_number,
+        bbox_json=bbox_json,
+        page_text=page_text,
+        bbox_text=bbox_text or None,
+    )
+
+
+def _build_citation_checks_from_rag(
+    state: ControlTowerState,
+    *,
+    pdf_dir: Path | None,
+    clause_evidence_by_chunk: Mapping[str, ClauseEvidence] | None,
+) -> list[dict[str, Any]]:
+    """Build independent ``CitationCheck`` items from ``contracts_rag`` clauses."""
+    contracts = state.get("contracts_rag") or {}
+    raw_clauses = contracts.get("clauses") or ()
+    evidence_by_clause: dict[str, ClauseEvidence] = {}
+    if clause_evidence_by_chunk:
+        for ev in clause_evidence_by_chunk.values():
+            evidence_by_clause.setdefault(f"{ev.pdf_id}:{ev.clause_id}", ev)
+
+    resolved_pdf_dir: Path | None = pdf_dir
+    if resolved_pdf_dir is None:
+        state_pdf = state.get("pdf_dir")
+        if isinstance(state_pdf, str | Path):
+            resolved_pdf_dir = Path(state_pdf)
+
+    checks: list[dict[str, Any]] = []
+    seen_claims: set[tuple[str, str, int, tuple[float, float, float, float]]] = set()
+    for clause in raw_clauses:
+        if not isinstance(clause, Mapping):
+            continue
+        raw_bbox = clause.get("bbox_json") or clause.get("bbox")
+        quote = clause.get("verbatim_quote")
+        if not raw_bbox or not isinstance(quote, str) or not quote.strip():
+            continue
+        bbox_values = tuple(float(v) for v in raw_bbox)
+        if len(bbox_values) != 4:
+            continue
+        bbox = (bbox_values[0], bbox_values[1], bbox_values[2], bbox_values[3])
+        pdf_id = str(clause["pdf_id"])
+        doc_type = str(clause.get("doc_type") or "")
+        entity_id = str(clause.get("entity_id") or "")
+        clause_id = str(clause["clause_id"])
+        page_number = int(clause["page_number"])
+        dedup_key = (pdf_id, clause_id, page_number, bbox)
+        if dedup_key in seen_claims:
+            continue
+        seen_claims.add(dedup_key)
+
+        claim = CitationClaim(
+            pdf_id=pdf_id,
+            doc_type=doc_type,
+            entity_id=entity_id,
+            clause_id=clause_id,
+            page_number=page_number,
+            bbox_json=bbox,
+            verbatim_quote=quote,
+        )
+        evidence = evidence_by_clause.get(f"{pdf_id}:{clause_id}")
+        if evidence is None and resolved_pdf_dir is not None:
+            evidence = _extract_clause_evidence_from_pdf(
+                pdf_dir=resolved_pdf_dir,
+                pdf_id=pdf_id,
+                doc_type=doc_type,
+                entity_id=entity_id,
+                clause_id=clause_id,
+                page_number=page_number,
+                bbox_json=bbox,
+            )
+        checks.append(
+            CitationCheck(
+                citation=claim,
+                evidence=evidence,
+                require_evidence=True,
+            ).model_dump(mode="json")
+        )
+    return checks
+
+
 def _unlock_checks_from_state(
     state: ControlTowerState,
     *,
@@ -423,11 +587,14 @@ def build_control_tower_graph(
 
     def _impact_sql(state: ControlTowerState) -> dict[str, Any]:
         _notify(deps, "impact_sql_agent", state)
+        proposer = deps.sql_proposer
+        if proposer is None and deps.llm is not None:
+            proposer = _llm_client_sql_proposer(deps.llm)
         # Parallel branch writes only its own key to avoid reducer conflicts.
         return impact_sql_node(
             state,
             warehouse_path=deps.warehouse_path,
-            proposer=deps.sql_proposer,
+            proposer=proposer,
             settings=deps.settings,
         )
 
@@ -461,11 +628,16 @@ def build_control_tower_graph(
                         if node_name != "evidence_join"
                         else "canonical Time-Travel checkpoint anchor"
                     ),
-                    "cached_from_branch": None,
                 }
             )
+        citation_checks = _build_citation_checks_from_rag(
+            state,
+            pdf_dir=deps.pdf_dir,
+            clause_evidence_by_chunk=deps.clause_evidence_by_chunk,
+        )
         updates: dict[str, Any] = {
             "evidence_joined": True,
+            "citation_checks": citation_checks,
             "node_execution_counts": counts,
             "execution_log": log,
         }
@@ -724,12 +896,21 @@ def build_control_tower_graph(
         dry_run_req = state.get("dry_run_request") or {}
         decision = state.get("hitl_decision") or {}
         selected_plan = state.get("selected_plan") or {}
-        plan_id = str(
-            decision.get("selected_plan_id")
-            or dry_run.get("plan_id")
-            or selected_plan.get("plan_id")
-            or "PLAN"
+        dry_run_plan_id = str(
+            dry_run.get("plan_id") or selected_plan.get("plan_id") or "PLAN"
         )
+        requested_plan_id = decision.get("selected_plan_id")
+        if (
+            isinstance(requested_plan_id, str)
+            and requested_plan_id.strip()
+            and requested_plan_id.strip() != dry_run_plan_id
+        ):
+            raise ValueError(
+                f"Approved selected_plan_id={requested_plan_id!r} does not match "
+                f"dry-run plan_id={dry_run_plan_id!r}; rebuild dry-run diff "
+                "before committing"
+            )
+        plan_id = dry_run_plan_id
         exec_request = ErpExecutionRequest(
             incident_id=str(state["incident_id"]),
             thread_id=str(state["thread_id"]),

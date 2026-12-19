@@ -10,7 +10,7 @@ guaranteed 0 re-executions on every fork.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import StateSnapshot
@@ -113,6 +113,34 @@ def _is_canonical_evidence_join_snapshot(snapshot: StateSnapshot) -> bool:
     )
 
 
+def _find_branch_latest_snapshot(
+    snapshots: Sequence[StateSnapshot],
+    branch_id: str,
+) -> StateSnapshot | None:
+    """Return the newest snapshot strictly belonging to ``branch_id``."""
+    for snapshot in snapshots:
+        values = snapshot.values if isinstance(snapshot.values, Mapping) else {}
+        if values.get("branch_id") == branch_id:
+            return snapshot
+    return None
+
+
+def _borrow_parent_unlocks(
+    source_values: dict[str, Any],
+    parent_snapshot: StateSnapshot | None,
+) -> None:
+    """Inherit Unlock Moves strictly from ``parent_branch_id``'s snapshot."""
+    if parent_snapshot is None or not isinstance(parent_snapshot.values, Mapping):
+        return
+    parent_values = parent_snapshot.values
+    if "available_unlocks" not in source_values and parent_values.get(
+        "available_unlocks"
+    ):
+        source_values["available_unlocks"] = parent_values["available_unlocks"]
+    if "unlock_moves" not in source_values and parent_values.get("unlock_moves"):
+        source_values["unlock_moves"] = parent_values["unlock_moves"]
+
+
 def _build_fork_patch(
     *,
     source_values: Mapping[str, Any],
@@ -151,7 +179,6 @@ def _build_fork_patch(
             "unlock_actions",
             "applied_waivers",
             "unlock_moves",
-            "citation_checks",
             "unlock_checks",
         }:
             patch[key] = []
@@ -348,20 +375,13 @@ def fork_from_evidence_join(
     at ``constraint_parser`` with 0 re-calls to ``impact_sql_agent`` and
     ``contracts_rag_agent``.
     """
+    history = list(graph.get_state_history(make_thread_config(thread_id)))
     anchor = find_evidence_join_checkpoint(graph, thread_id)
-    latest_snapshot = graph.get_state(make_thread_config(thread_id))
     source_values = dict(anchor.values)
-    # Borrow discovered Unlock Moves from the latest branch snapshot (e.g. v1)
-    # when the anchor checkpoint itself pre-dates waiver_arbitrage.
-    latest_values = (
-        latest_snapshot.values if isinstance(latest_snapshot.values, Mapping) else {}
-    )
-    if "available_unlocks" not in source_values and latest_values.get(
-        "available_unlocks"
-    ):
-        source_values["available_unlocks"] = latest_values["available_unlocks"]
-    if "unlock_moves" not in source_values and latest_values.get("unlock_moves"):
-        source_values["unlock_moves"] = latest_values["unlock_moves"]
+    # Borrow discovered Unlock Moves strictly from the requested parent branch
+    # (never from the thread's latest snapshot, which may belong to a sibling fork).
+    parent_snapshot = _find_branch_latest_snapshot(history, parent_branch_id)
+    _borrow_parent_unlocks(source_values, parent_snapshot)
     source_checkpoint_id = _snapshot_checkpoint_id(anchor)
 
     patch, branch_kind = _build_fork_patch(
@@ -423,18 +443,14 @@ async def afork_from_evidence_join(
     resumes via ``await graph.ainvoke(None, fork_config)`` directly from
     ``constraint_parser`` with 0 re-calls to SQL/RAG.
     """
+    history = [
+        snapshot
+        async for snapshot in graph.aget_state_history(make_thread_config(thread_id))
+    ]
     anchor = await afind_evidence_join_checkpoint(graph, thread_id)
-    latest_snapshot = await graph.aget_state(make_thread_config(thread_id))
     source_values = dict(anchor.values)
-    latest_values = (
-        latest_snapshot.values if isinstance(latest_snapshot.values, Mapping) else {}
-    )
-    if "available_unlocks" not in source_values and latest_values.get(
-        "available_unlocks"
-    ):
-        source_values["available_unlocks"] = latest_values["available_unlocks"]
-    if "unlock_moves" not in source_values and latest_values.get("unlock_moves"):
-        source_values["unlock_moves"] = latest_values["unlock_moves"]
+    parent_snapshot = _find_branch_latest_snapshot(history, parent_branch_id)
+    _borrow_parent_unlocks(source_values, parent_snapshot)
     source_checkpoint_id = _snapshot_checkpoint_id(anchor)
 
     patch, branch_kind = _build_fork_patch(
@@ -478,18 +494,6 @@ async def afork_from_evidence_join(
     )
 
 
-def fork_kind_label(
-    branch_kind: Literal["baseline", "nl_constraint", "unlock_move"],
-) -> str:
-    """Human-readable label for branch tree display."""
-    labels = {
-        "baseline": "Baseline v1",
-        "nl_constraint": "NL Constraint Fork",
-        "unlock_move": "Unlock Move Fork",
-    }
-    return labels[branch_kind]
-
-
 __all__ = [
     "EVIDENCE_JOIN_NODE",
     "BranchRecord",
@@ -500,6 +504,5 @@ __all__ = [
     "alist_branches",
     "find_evidence_join_checkpoint",
     "fork_from_evidence_join",
-    "fork_kind_label",
     "list_branches",
 ]

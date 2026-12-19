@@ -145,7 +145,6 @@ def intake_node(
         "telemetry_proofs": telemetry_proofs,
         "mlflow_trace": mlflow_trace,
         "evidence_joined": False,
-        "error": None,
     }
     if "base_solver_problem" not in state and isinstance(
         state.get("solver_problem"), Mapping

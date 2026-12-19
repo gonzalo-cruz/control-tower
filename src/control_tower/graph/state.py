@@ -30,7 +30,6 @@ class NodeExecutionEvent(BaseModel):
     branch_id: str = Field(min_length=1)
     status: Literal["completed", "skipped", "interrupted", "failed"] = "completed"
     detail: str = ""
-    cached_from_branch: str | None = None
 
 
 class HitlDecision(BaseModel):
@@ -43,16 +42,6 @@ class HitlDecision(BaseModel):
     notes: str = ""
     selected_plan_id: str | None = None
     idempotency_key_override: str | None = None
-
-
-def _replace_dict(
-    existing: dict[str, Any] | None,
-    update: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Keep the latest dict value when present."""
-    if update is None:
-        return dict(existing) if existing is not None else {}
-    return dict(update)
 
 
 class ControlTowerState(TypedDict, total=False):
@@ -133,7 +122,6 @@ class ControlTowerState(TypedDict, total=False):
     mlflow_trace: dict[str, Any]
     node_execution_counts: dict[str, int]
     execution_log: list[dict[str, Any]]
-    error: str | None
 
 
 DOWNSTREAM_FORK_RESET_KEYS: tuple[str, ...] = (
@@ -148,7 +136,6 @@ DOWNSTREAM_FORK_RESET_KEYS: tuple[str, ...] = (
     "sensitivity_report",
     "waiver_arbitrage",
     "unlock_moves",
-    "citation_checks",
     "unlock_checks",
     "verifier_guardrail",
     "dry_run_request",
@@ -157,7 +144,6 @@ DOWNSTREAM_FORK_RESET_KEYS: tuple[str, ...] = (
     "hitl_payload",
     "hitl_decision",
     "erp_execution",
-    "error",
 )
 
 
@@ -191,16 +177,6 @@ def increment_node_count(
     }
 
 
-def merge_parallel_counts(
-    *updates: dict[str, Any],
-) -> dict[str, Any]:
-    """Helper for tests or adapters merging node execution dictionaries."""
-    merged: dict[str, Any] = {}
-    for update in updates:
-        merged = _replace_dict(merged, update)
-    return merged
-
-
 __all__ = [
     "DEFAULT_BRANCH_ID",
     "DOWNSTREAM_FORK_RESET_KEYS",
@@ -210,5 +186,4 @@ __all__ = [
     "HitlDecisionStatus",
     "NodeExecutionEvent",
     "increment_node_count",
-    "merge_parallel_counts",
 ]

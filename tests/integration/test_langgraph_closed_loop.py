@@ -45,15 +45,18 @@ from control_tower.graph import (
     FakeLLM,
     GraphDependencies,
     LLMError,
+    TimeTravelError,
     afork_from_evidence_join,
     alist_branches,
     build_control_tower_graph,
+    find_evidence_join_checkpoint,
     fork_from_evidence_join,
     generate_structured,
     list_branches,
     make_thread_config,
     open_async_postgres_checkpointer,
     open_postgres_checkpointer,
+    resolve_llm_client,
 )
 from control_tower.graph.nodes.dry_run_diff import (
     DryRunRequest,
@@ -665,6 +668,15 @@ def test_fake_llm_structured_validation_and_call_tracking() -> None:
         generate_structured(llm, [{"role": "user", "content": "missing"}], _PlanSummary)
     assert llm.call_count == 3
 
+    # resolve_llm_client must fail closed by default when LLM_API_KEY is unset
+    offline_settings = Settings(llm_api_key=None)
+    with pytest.raises(LLMError, match="LLM_API_KEY is required"):
+        resolve_llm_client(offline_settings)
+    assert isinstance(
+        resolve_llm_client(offline_settings, fallback_to_fake=True),
+        FakeLLM,
+    )
+
 
 def test_s1_parallel_fanout_multi_branch_forks_and_hitl_commit(
     e2e_env: dict[str, Any],
@@ -684,7 +696,6 @@ def test_s1_parallel_fanout_multi_branch_forks_and_hitl_commit(
 
         deps = GraphDependencies(
             warehouse_path=e2e_env["warehouse_path"],
-            sql_proposer=_make_fake_sql_proposer(fake_llm),
             llm=fake_llm,
             rag_conn=e2e_env["rag_conn"],
             pdf_dir=e2e_env["corpus_dir"],
@@ -730,6 +741,14 @@ def test_s1_parallel_fanout_multi_branch_forks_and_hitl_commit(
             assert v1_out["pareto_frontier"]["status"] in {"OPTIMAL", "FEASIBLE"}
             assert v1_out["unlock_moves"]
             assert v1_out["verifier_guardrail"] is not None
+            assert v1_out["citation_checks"]
+            assert v1_out["verifier_guardrail"]["deterministic"][
+                "citations_checked"
+            ] == len(v1_out["citation_checks"])
+            assert (
+                v1_out["verifier_guardrail"]["deterministic"]["citations_valid"] is True
+            )
+            assert v1_out["verifier_guardrail"]["deterministic"]["bbox_valid"] is True
             assert v1_out["dry_run_diff"]["diff_sha256"]
             assert v1_out["legal_notice_packet"] is not None
             assert node_calls.count("impact_sql_agent") == 1
@@ -755,6 +774,23 @@ def test_s1_parallel_fanout_multi_branch_forks_and_hitl_commit(
             )
             assert fork1.state["node_execution_counts"]["impact_sql_agent"] == 1
             assert fork1.state["node_execution_counts"]["contracts_rag_agent"] == 1
+            assert fork1.state["citation_checks"]
+            assert fork1.state["verifier_guardrail"]["deterministic"][
+                "citations_checked"
+            ] == len(fork1.state["citation_checks"])
+
+            # Inject a sibling-only unlock marker onto fork-1's latest snapshot
+            # and verify fork-2 (parent_branch_id='v1') never borrows it.
+            sentinel_unlock = {"unlock_id": "UNL-FORK1-ONLY-SENTINEL"}
+            await graph.aupdate_state(
+                cast(RunnableConfig, fork1.resume_config),
+                {
+                    "available_unlocks": [
+                        *fork1.state["available_unlocks"],
+                        sentinel_unlock,
+                    ]
+                },
+            )
 
             # --- Fork 2: Unlock Move fork invoking Force Majeure Clause 11.3 ---
             fm_move = next(
@@ -786,13 +822,49 @@ def test_s1_parallel_fanout_multi_branch_forks_and_hitl_commit(
             )
             assert fork2.state["legal_notice_packet"]["telemetry_proofs"]
             assert fork2.source_checkpoint_id == fork1.source_checkpoint_id
+            assert all(
+                item.get("unlock_id") != "UNL-FORK1-ONLY-SENTINEL"
+                for item in fork2.state["available_unlocks"]
+            )
 
             # Immutable branch lineage preserves v1, fork-1, fork-2
             branches = await alist_branches(graph, thread_id)
             branch_ids = {b.branch_id for b in branches}
             assert {"v1", "fork-1", "fork-2"}.issubset(branch_ids)
 
-            # Resume fork-2 HITL with APPROVED -> atomic ERP commit
+            # Mismatched operator selected_plan_id must fail closed before ERP writes
+            with pytest.raises(ValueError, match="does not match dry-run plan_id"):
+                await graph.ainvoke(
+                    Command(
+                        resume={
+                            "decision": "APPROVED",
+                            "actor": "ops-lead",
+                            "selected_plan_id": "WRONG-PLAN-ID",
+                        }
+                    ),
+                    cast(RunnableConfig, fork2.resume_config),
+                )
+            with connect(url) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status FROM erp.shipments WHERE shipment_id = %s",
+                    (shipment_id,),
+                )
+                assert cur.fetchone() == ("PLANNED",)
+
+            # Fresh fork-3 resumes cleanly with matching APPROVED -> atomic ERP commit
+            fork3 = await afork_from_evidence_join(
+                graph,
+                thread_id,
+                branch_id="fork-3",
+                parent_branch_id="v1",
+                structured_unlock_action={
+                    "move_type": "INVOKE_FORCE_MAJEURE",
+                    "unlock_id": fm_move["unlock_id"],
+                    "clause_id": fm_move["clause_id"],
+                },
+            )
+            assert node_calls.count("impact_sql_agent") == 1
+            assert node_calls.count("contracts_rag_agent") == 1
             committed = await graph.ainvoke(
                 Command(
                     resume={
@@ -801,7 +873,7 @@ def test_s1_parallel_fanout_multi_branch_forks_and_hitl_commit(
                         "notes": "Force Majeure Clause 11.3 verified",
                     }
                 ),
-                cast(RunnableConfig, fork2.resume_config),
+                cast(RunnableConfig, fork3.resume_config),
             )
             assert committed["hitl_decision"]["decision"] == "APPROVED"
             assert committed["erp_execution"]["applied"] is True
@@ -978,6 +1050,15 @@ def test_s2_s3_s4_s5_closed_loop_and_idempotency(e2e_env: dict[str, Any]) -> Non
             "v1",
             "fork-1",
         }
+        assert find_evidence_join_checkpoint(s4_graph, s4_thread, branch_id="v1")
+        with pytest.raises(TimeTravelError, match="No 'evidence_join' checkpoint"):
+            find_evidence_join_checkpoint(s4_graph, "thread-does-not-exist")
+        s4_fork_rejected = s4_graph.invoke(
+            Command(resume={"decision": "REJECTED", "actor": "ops-reviewer"}),
+            cast(RunnableConfig, s4_fork.resume_config),
+        )
+        assert s4_fork_rejected["hitl_decision"]["decision"] == "REJECTED"
+        assert s4_fork_rejected.get("erp_execution") is None
 
         # --- S5: Bilbao delay + commit + duplicate idempotency replay ---
         s5 = e2e_env["incidents"]["S5"]

@@ -311,9 +311,9 @@ class FakeLLM:
 def resolve_llm_client(
     settings: Settings | None = None,
     *,
-    fallback_to_fake: bool = True,
+    fallback_to_fake: bool = False,
 ) -> LLMClient:
-    """Resolve the configured OpenAI-compatible client or ``FakeLLM`` offline."""
+    """Resolve the configured OpenAI-compatible client, failing closed by default."""
     resolved = settings if settings is not None else Settings()
     adapter = resolved.llm_adapter
     if adapter.configured:
