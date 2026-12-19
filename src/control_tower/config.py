@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from pydantic import SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,8 +23,12 @@ ExternalFeedsMode = Literal["live", "snapshot"]
 DecisionEngineName = Literal["jev", "llm", "deterministic"]
 LLMProviderName = Literal["deepseek", "openai", "anthropic"]
 
+_DEFAULT_POSTGRES_USER = "control_tower"
+_DEFAULT_POSTGRES_AUTH = "control_tower"
+_DEFAULT_POSTGRES_DB = "control_tower"
 DEFAULT_DATABASE_URL = (
-    "postgresql://control_tower:control_tower@localhost:5432/control_tower"
+    f"postgresql://{_DEFAULT_POSTGRES_USER}:{_DEFAULT_POSTGRES_AUTH}"
+    f"@localhost:5432/{_DEFAULT_POSTGRES_DB}"
 )
 DEFAULT_MLFLOW_TRACKING_URI = "http://localhost:5000"
 
@@ -33,19 +37,28 @@ _MIN_ADMIN_KEY_LENGTH = 16
 _PLACEHOLDER_SECRETS = frozenset(
     {
         "admin",
-        "changeme",
-        "change-me",
-        "change_me",
         "default",
         "dev",
         "development",
-        "example",
-        "password",
-        "secret",
         "test",
         "todo",
-        "your-api-key",
     }
+)
+# Normalized substrings catch prefixed/suffixed placeholders such as
+# "sk-changeme", "changeme1" or "sk-your-api-key".
+_PLACEHOLDER_MARKERS = (
+    "changeme",
+    "yourapikey",
+    "yoursecret",
+    "placeholder",
+    "replaceme",
+    "insertkey",
+    "inserthere",
+    "apikeyhere",
+    "example",
+    "dummy",
+    "password",
+    "secret",
 )
 _INSECURE_DB_PASSWORDS = frozenset(
     {
@@ -57,6 +70,16 @@ _INSECURE_DB_PASSWORDS = frozenset(
         "secret",
     }
 )
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    """Return whether ``value`` is a default, placeholder or example secret."""
+    normalized = value.strip().lower()
+    if normalized in _PLACEHOLDER_SECRETS:
+        return True
+    compact = "".join(char for char in normalized if char.isalnum())
+    return any(marker in compact for marker in _PLACEHOLDER_MARKERS)
+
 
 _PROVIDER_DEFAULTS: dict[LLMProviderName, tuple[str, str]] = {
     "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat"),
@@ -119,10 +142,12 @@ class Settings(BaseSettings):
     typesafe_api_key: SecretStr | None = None
     admin_api_key: SecretStr | None = None
 
-    database_url: str = DEFAULT_DATABASE_URL
-    postgres_user: str = "control_tower"
-    postgres_password: SecretStr = SecretStr("control_tower")
-    postgres_db: str = "control_tower"
+    # Explicit DATABASE_URL is authoritative; when empty, the DSN is derived
+    # from POSTGRES_* below so live mode validates and consumers use one value.
+    database_url: str = ""
+    postgres_user: str = _DEFAULT_POSTGRES_USER
+    postgres_password: SecretStr = SecretStr(_DEFAULT_POSTGRES_AUTH)
+    postgres_db: str = _DEFAULT_POSTGRES_DB
 
     delta_root: Path = Path("data/delta")
     mlflow_tracking_uri: str = DEFAULT_MLFLOW_TRACKING_URI
@@ -186,16 +211,52 @@ class Settings(BaseSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return Path("data/delta")
         if isinstance(value, str):
-            return Path(value.strip())
+            return Path(value.strip()).expanduser()
+        if isinstance(value, Path):
+            return value.expanduser()
         return value
+
+    @field_validator("delta_root", mode="after")
+    @classmethod
+    def _expand_delta_root(cls, value: Path) -> Path:
+        return value.expanduser()
 
     @field_validator("database_url", mode="before")
     @classmethod
-    def _default_database_url(cls, value: Any) -> Any:
+    def _blank_database_url_derives_from_postgres(cls, value: Any) -> Any:
         if value is None or (isinstance(value, str) and not value.strip()):
-            return DEFAULT_DATABASE_URL
+            return ""
         if isinstance(value, str):
             return value.strip()
+        return value
+
+    @field_validator("postgres_user", "postgres_db", mode="before")
+    @classmethod
+    def _blank_postgres_field_uses_default(
+        cls, value: Any, info: ValidationInfo
+    ) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            defaults = {
+                "postgres_db": _DEFAULT_POSTGRES_DB,
+                "postgres_user": _DEFAULT_POSTGRES_USER,
+            }
+            field_name = info.field_name
+            if field_name is None:
+                return value
+            return defaults[field_name]
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("postgres_password", mode="before")
+    @classmethod
+    def _blank_postgres_password_uses_default(cls, value: Any) -> Any:
+        if value is None:
+            return _DEFAULT_POSTGRES_AUTH
+        if isinstance(value, SecretStr):
+            return value if value.get_secret_value().strip() else _DEFAULT_POSTGRES_AUTH
+        if isinstance(value, str):
+            return value.strip() or _DEFAULT_POSTGRES_AUTH
         return value
 
     @field_validator(
@@ -222,7 +283,7 @@ class Settings(BaseSettings):
         if value is None:
             return None
         raw = value.get_secret_value()
-        if raw.lower() in _PLACEHOLDER_SECRETS:
+        if _looks_like_placeholder(raw):
             raise ValueError("API key looks like a placeholder; use a real credential")
         return value
 
@@ -232,7 +293,7 @@ class Settings(BaseSettings):
         if value is None:
             return None
         raw = value.get_secret_value()
-        if raw.lower() in _PLACEHOLDER_SECRETS or len(raw) < _MIN_ADMIN_KEY_LENGTH:
+        if _looks_like_placeholder(raw) or len(raw) < _MIN_ADMIN_KEY_LENGTH:
             raise ValueError(
                 "ADMIN_API_KEY must be a non-placeholder secret of at least "
                 f"{_MIN_ADMIN_KEY_LENGTH} characters"
@@ -241,6 +302,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_live_mode(self) -> Self:
+        if not self.database_url:
+            self.database_url = self._derive_database_url()
         if self.app_mode != "live":
             return self
         if self.admin_api_key is None:
@@ -253,8 +316,9 @@ class Settings(BaseSettings):
             raise ValueError("DECISION_ENGINE=llm in live mode requires LLM_API_KEY")
         if self._uses_insecure_database_credentials():
             raise ValueError(
-                "APP_MODE=live requires non-default database credentials; set "
-                "DATABASE_URL or POSTGRES_PASSWORD"
+                "APP_MODE=live requires a password-protected PostgreSQL "
+                "DATABASE_URL with a non-default password, or POSTGRES_PASSWORD "
+                "set with DATABASE_URL empty"
             )
         return self
 
@@ -298,9 +362,18 @@ class Settings(BaseSettings):
         """Delta Gold layer root."""
         return self.delta_root / "gold"
 
+    def _derive_database_url(self) -> str:
+        user = quote(self.postgres_user, safe="")
+        password = quote(self.postgres_password.get_secret_value(), safe="")
+        database = quote(self.postgres_db, safe="")
+        return f"postgresql://{user}:{password}@localhost:5432/{database}"
+
     def _uses_insecure_database_credentials(self) -> bool:
-        if self.database_url == DEFAULT_DATABASE_URL:
-            return True
         parsed = urlparse(self.database_url)
-        password = parsed.password or self.postgres_password.get_secret_value()
-        return password.lower() in _INSECURE_DB_PASSWORDS
+        if parsed.scheme not in {"postgres", "postgresql"}:
+            return True
+        raw_password = parsed.password
+        if not raw_password:
+            return True
+        password = unquote(raw_password).strip().lower()
+        return password in _INSECURE_DB_PASSWORDS or _looks_like_placeholder(password)

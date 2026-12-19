@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from control_tower.config import Settings
+from control_tower.config import DEFAULT_DATABASE_URL, Settings
 
 _ENV_NAMES = (
     "ADMIN_API_KEY",
@@ -28,8 +28,10 @@ _ENV_NAMES = (
     "TYPESAFE_API_KEY",
 )
 
-_ADMIN_KEY = "a-very-long-admin-secret-key"
+_ADMIN_KEY = "a-very-long-operator-key-2026"
 _DB_URL = "postgresql://tower:S3curePassw0rd@db.internal:5432/tower"
+_PG_STRONG_AUTH = "S3cure@Passw0rd"
+_PG_STRONG_AUTH_PLAIN = "S3curePassw0rd"
 
 
 def make_settings(**overrides: Any) -> Settings:
@@ -55,6 +57,7 @@ def test_defaults_are_safe_and_offline_ready() -> None:
     assert settings.admin_api_key is None
     assert settings.llm_api_key is None
     assert settings.typesafe_api_key is None
+    assert settings.database_url == DEFAULT_DATABASE_URL
     assert settings.delta_root == Path("data/delta")
     assert settings.mlflow_tracking_uri == "http://localhost:5000"
 
@@ -98,6 +101,7 @@ def test_blank_env_values_fall_back_to_safe_defaults(
     assert settings.llm_api_key is None
     assert settings.typesafe_api_key is None
     assert settings.admin_api_key is None
+    assert settings.database_url == DEFAULT_DATABASE_URL
     assert settings.delta_root == Path("data/delta")
     assert settings.mlflow_tracking_uri == "http://localhost:5000"
 
@@ -111,8 +115,13 @@ def test_blank_env_values_fall_back_to_safe_defaults(
         ("llm_provider", "mistral", "LLM_PROVIDER"),
         ("llm_base_url", "ftp://models.example/v1", "http:// or https://"),
         ("admin_api_key", "changeme", "ADMIN_API_KEY"),
+        ("admin_api_key", "changeme-changeme", "ADMIN_API_KEY"),
         ("admin_api_key", "short-key", "ADMIN_API_KEY"),
         ("llm_api_key", "your-api-key", "placeholder"),
+        ("llm_api_key", "sk-changeme", "placeholder"),
+        ("llm_api_key", "changeme1", "placeholder"),
+        ("llm_api_key", "sk-your-api-key", "placeholder"),
+        ("llm_api_key", "  CHANGEME  ", "placeholder"),
         ("typesafe_api_key", "secret", "placeholder"),
     ],
 )
@@ -172,15 +181,57 @@ def test_live_mode_requires_admin_key() -> None:
 
 
 def test_live_mode_rejects_default_database_credentials() -> None:
-    with pytest.raises(ValidationError, match="database credentials"):
+    with pytest.raises(ValidationError, match="password-protected"):
         make_settings(app_mode="live", admin_api_key=_ADMIN_KEY)
 
-    with pytest.raises(ValidationError, match="database credentials"):
+    with pytest.raises(ValidationError, match="password-protected"):
         make_settings(
             app_mode="live",
             admin_api_key=_ADMIN_KEY,
             database_url="postgresql://tower:postgres@db:5432/tower",
         )
+
+    with pytest.raises(ValidationError, match="password-protected"):
+        make_settings(
+            app_mode="live",
+            admin_api_key=_ADMIN_KEY,
+            database_url="postgresql://tower:changeme%31@db:5432/tower",
+        )
+
+
+def test_live_mode_accepts_secure_postgres_password_without_database_url() -> None:
+    settings = make_settings(
+        app_mode="live",
+        admin_api_key=_ADMIN_KEY,
+        postgres_password=_PG_STRONG_AUTH,
+    )
+
+    assert settings.app_mode == "live"
+    assert settings.database_url == (
+        "postgresql://control_tower:S3cure%40Passw0rd@localhost:5432/control_tower"
+    )
+
+
+def test_live_mode_rejects_passwordless_database_url_despite_postgres_password() -> (
+    None
+):
+    with pytest.raises(ValidationError, match="password-protected"):
+        make_settings(
+            app_mode="live",
+            admin_api_key=_ADMIN_KEY,
+            database_url="postgresql://tower@db:5432/tower",
+            postgres_password=_PG_STRONG_AUTH_PLAIN,
+        )
+
+
+def test_live_mode_treats_explicit_database_url_as_authoritative() -> None:
+    settings = make_settings(
+        app_mode="live",
+        admin_api_key=_ADMIN_KEY,
+        database_url=_DB_URL,
+    )
+
+    assert settings.database_url == _DB_URL
 
 
 def test_live_mode_requires_key_for_selected_model_engine() -> None:
@@ -234,3 +285,15 @@ def test_delta_layer_paths_derive_from_root() -> None:
     assert settings.delta_bronze_dir == Path("/srv/control-tower/delta/bronze")
     assert settings.delta_silver_dir == Path("/srv/control-tower/delta/silver")
     assert settings.delta_gold_dir == Path("/srv/control-tower/delta/gold")
+
+
+def test_delta_root_expands_user_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("DELTA_ROOT", "~/delta")
+
+    settings = Settings()
+
+    assert settings.delta_root == tmp_path / "delta"
+    assert settings.delta_bronze_dir == tmp_path / "delta" / "bronze"
