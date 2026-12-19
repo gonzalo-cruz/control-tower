@@ -107,14 +107,29 @@ def _render_png_atomic(
             dpi,
             target,
         )
+    except PageRenderError:
+        raise
+    except Exception as exc:
+        raise PageRenderError(
+            f"Failed to render {pdf_path.name} page {page_number}: {exc}"
+        ) from exc
     finally:
         if tmp_name is not None:
             Path(tmp_name).unlink(missing_ok=True)
 
 
-def _png_dimensions(path: Path) -> tuple[int, int]:
-    pixmap = pymupdf.Pixmap(str(path))  # type: ignore[no-untyped-call]
-    return int(pixmap.width), int(pixmap.height)
+def _try_png_dimensions(path: Path) -> tuple[int, int] | None:
+    """Return PNG pixel dimensions or ``None`` when the cache file is corrupt."""
+    try:
+        pixmap = pymupdf.Pixmap(str(path))  # type: ignore[no-untyped-call]
+        width, height = int(pixmap.width), int(pixmap.height)
+    except Exception:
+        logger.warning("Corrupt cached PNG will be re-rendered: %s", path)
+        return None
+    if width <= 0 or height <= 0:
+        logger.warning("Invalid cached PNG dimensions will be re-rendered: %s", path)
+        return None
+    return width, height
 
 
 def render_page(
@@ -144,10 +159,21 @@ def render_page(
 
     pdf_sha256 = _sha256_file(pdf_path)
     target = _cache_target(pdf_path, page_number, dpi, pdf_sha256, cache_dir)
-    if not target.is_file() or target.stat().st_size == 0:
+    width_px: int | None = None
+    height_px: int | None = None
+    if target.is_file() and target.stat().st_size > 0:
+        cached_dimensions = _try_png_dimensions(target)
+        if cached_dimensions is not None:
+            width_px, height_px = cached_dimensions
+        else:
+            target.unlink(missing_ok=True)
+    if width_px is None or height_px is None:
         _render_png_atomic(pdf_path, page_number, dpi, target)
-
-    width_px, height_px = _png_dimensions(target)
+        rendered_dimensions = _try_png_dimensions(target)
+        if rendered_dimensions is None:
+            target.unlink(missing_ok=True)
+            raise PageRenderError(f"Rendered page image is invalid: {target}")
+        width_px, height_px = rendered_dimensions
     with pymupdf.open(pdf_path) as doc:  # type: ignore[no-untyped-call]
         if page_number > doc.page_count:
             raise PageRenderError(

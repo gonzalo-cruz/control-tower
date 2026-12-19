@@ -18,7 +18,11 @@ import psycopg
 from pydantic import BaseModel, ConfigDict, Field
 
 from control_tower.db.postgres import connect
-from control_tower.rag.embeddings import embed_text, embedding_literal
+from control_tower.rag.embeddings import (
+    embed_text,
+    embedding_literal,
+    expand_domain_query,
+)
 from control_tower.synthetic.pdf_factory import ClauseCitation
 
 logger = logging.getLogger(__name__)
@@ -141,7 +145,7 @@ def _build_filter_clause(
 
 def _tsquery_text(query: str) -> str:
     tokens = list(dict.fromkeys(_TOKEN_RE.findall(query.lower())))
-    return " | ".join(tokens[:64])
+    return " | ".join(tokens)
 
 
 def _bm25_search(
@@ -152,7 +156,7 @@ def _bm25_search(
     doc_types: Sequence[DocType] | None,
     entity_ids: Sequence[str] | None,
 ) -> list[tuple[_ChunkRow, float]]:
-    tsquery = _tsquery_text(query)
+    tsquery = _tsquery_text(expand_domain_query(query))
     if not tsquery:
         return []
     filter_params: list[Any] = []
@@ -181,7 +185,7 @@ def _vector_search(
 ) -> list[tuple[_ChunkRow, float]]:
     if not _TOKEN_RE.findall(query):
         return []
-    literal = embedding_literal(embed_text(query))
+    literal = embedding_literal(embed_text(expand_domain_query(query)))
     filter_params: list[Any] = []
     filters = _build_filter_clause(doc_types, entity_ids, filter_params)
     sql = (

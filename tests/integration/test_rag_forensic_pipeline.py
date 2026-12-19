@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import pymupdf
 import pytest
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.platypus import Paragraph, SimpleDocTemplate
 
 from control_tower.db.postgres import apply_migrations, connect
 from control_tower.rag.embeddings import EMBEDDING_DIM, embed_text
 from control_tower.rag.ingest_pdfs import (
     IngestReport,
+    PdfChunkingError,
     build_chunk_records,
     ingest_directory,
 )
@@ -33,6 +39,234 @@ DEFAULT_TEST_URL = (
     "postgresql://control_tower:control_tower@localhost:5432/control_tower"
 )
 _RASTER_PADDING_PT = 0.75
+
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "of",
+        "to",
+        "in",
+        "on",
+        "for",
+        "with",
+        "from",
+        "by",
+        "at",
+        "as",
+        "is",
+        "are",
+        "be",
+        "been",
+        "being",
+        "it",
+        "its",
+        "this",
+        "that",
+        "those",
+        "these",
+        "any",
+        "all",
+        "each",
+        "every",
+        "per",
+        "no",
+        "not",
+        "must",
+        "may",
+        "can",
+        "shall",
+        "will",
+        "under",
+        "after",
+        "before",
+        "within",
+        "during",
+        "when",
+        "while",
+        "once",
+        "into",
+        "onto",
+        "through",
+        "across",
+        "about",
+        "against",
+        "between",
+        "both",
+        "either",
+        "neither",
+        "more",
+        "most",
+        "less",
+        "least",
+        "very",
+        "only",
+        "also",
+        "than",
+        "then",
+        "there",
+        "here",
+        "such",
+        "own",
+        "same",
+        "so",
+        "too",
+        "just",
+        "do",
+        "does",
+        "did",
+        "done",
+        "have",
+        "has",
+        "had",
+        "having",
+        "i",
+        "you",
+        "he",
+        "she",
+        "we",
+        "they",
+        "them",
+        "their",
+        "our",
+        "your",
+        "his",
+        "her",
+    }
+)
+
+# Independently written user-like paraphrases (not substrings or 8-word copies
+# of indexed clauses); each maps to the clause a human would expect in top-5.
+PARAPHRASE_QUERIES: tuple[tuple[str, str], ...] = (
+    (
+        "recurring hourly damages for overdue consignments at the Valencia "
+        "factory under the base terms",
+        "CTR-IBERPLAST-2026-MSA:p2:7.1",
+    ),
+    (
+        "advance warning required a full day ahead of expected warehouse run-out",
+        "CTR-IBERPLAST-2026-MSA:p2:7.3",
+    ),
+    (
+        "inflated hourly damages plus hefty re-ignition payment after thirty-six "
+        "hours without supply",
+        "CTR-IBERPLAST-2026-ADD:p4:7.2",
+    ),
+    (
+        "sensor records and checksum anchored to its origin and capture time",
+        "CTR-IBERPLAST-2026-ADD:p5:11.2",
+    ),
+    (
+        "stormy sea swell over three and a half metres persisting for half a "
+        "dozen hours or fierce blasts permits emergency relief after prompt "
+        "letter with checksum",
+        "CTR-IBERPLAST-2026-ADD:p5:11.3",
+    ),
+    (
+        "during confirmed emergency, late charges and re-ignition payment are "
+        "paused for impacted consignments with nothing accumulating",
+        "CTR-IBERPLAST-2026-ADD:p5:11.4",
+    ),
+    (
+        "flammable solvent must never ride alongside edible resin in one lorry, "
+        "train car or boat load and needs its own carrier",
+        "CTR-ADR-ESG-CHARTER-2026:p3:3.1",
+    ),
+    (
+        "hazmat paperwork listing chemical code, hazard tier, weight and urgent "
+        "phone number",
+        "CTR-ADR-ESG-CHARTER-2026:p3:3.2",
+    ),
+    (
+        "train footprint derived from Spanish electricity emission factor while "
+        "lorries rely on fuel coefficients; results stated as tonnes greenhouse "
+        "gas per consignment",
+        "CTR-ADR-ESG-CHARTER-2026:p4:4.1",
+    ),
+    (
+        "carbon excess levy per unit of haul distance once consignment climate "
+        "impact surpasses ceiling",
+        "CTR-ADR-ESG-CHARTER-2026:p4:4.2",
+    ),
+    (
+        "every actor has to archive measurements, shipping logs and fine "
+        "arithmetic for half a decade so regulators can inspect them",
+        "CTR-ADR-ESG-CHARTER-2026:p4:6.1",
+    ),
+    (
+        "deal lists multiple resin families shipped to the Valencia compounding "
+        "factory within promised transit durations",
+        "CTR-IBERPLAST-2026-MSA:p1:2.1",
+    ),
+    (
+        "Iberian jurisdiction clause chooses Spain's tribunal system in the "
+        "capital while respecting compulsory European carriage protection "
+        "statutes",
+        "CTR-IBERPLAST-2026-MSA:p3:15.1",
+    ),
+    (
+        "legally binding communications transmitted via verified digital post to "
+        "official inboxes become operative the following working morning",
+        "CTR-IBERPLAST-2026-MSA:p3:16.2",
+    ),
+    (
+        "dock walkout triggers twenty-eight percent markup on every road and "
+        "train shipment and blocks lots smaller than sixty tonnes without paid "
+        "relief",
+        "CTR-TRANSIBERIA:p2:3.4",
+    ),
+    (
+        "provider can relax the sixty-tonne train threshold for forty-two "
+        "hundred euros for each route every three days if spare rolling stock "
+        "and accepted consignments exist",
+        "CTR-TRANSIBERIA:p3:4.1",
+    ),
+    (
+        "transporting dangerous chemicals costs an extra fifty-five euros a "
+        "tonne for isolation and bans sharing space with edible goods",
+        "CTR-TRANSIBERIA:p3:5.1",
+    ),
+    (
+        "haulier responsibility for ruined freight limited to about eight point "
+        "three three special drawing rights a kilo except deliberate bad faith",
+        "CTR-TRANSIBERIA:p3:6.1",
+    ),
+    (
+        "ordinary lorry trips cost thirty-five euros a tonne to handle and "
+        "ordinary train trips eighteen euros a tonne prior to modal add-ons",
+        "CTR-TRANSIBERIA:p1:2.2",
+    ),
+    (
+        "each week's haulage energy adjustment comes from the government's "
+        "regional oil benchmark and is spread evenly over every lorry route",
+        "CTR-TRANSIBERIA:p2:3.1",
+    ),
+    (
+        "dock stoppage at either Catalan or Murcian terminal lets hauler add "
+        "emergency markup on every impacted lane",
+        "CTR-TRANSIBERIA:p2:3.2",
+    ),
+    (
+        "train runs arranged in blocks of six hours pending rolling-stock supply "
+        "and the batch-size rule",
+        "CTR-TRANSIBERIA:p2:3.3",
+    ),
+    (
+        "ordinary haulage pricing is expressed per unit distance covering "
+        "typical cargo handling, paperwork and regular fuel changes except when "
+        "clause three emergency add-on is triggered",
+        "CTR-TRANSIBERIA:p1:2.1",
+    ),
+    (
+        "every distribution centre has to estimate remaining cover in six-hour "
+        "blocks and raise alarm once expected shortfall drops under eighteen "
+        "hours for premium-client goods",
+        "CTR-ADR-ESG-CHARTER-2026:p2:2.2",
+    ),
+)
 
 
 @pytest.fixture(scope="module")
@@ -58,6 +292,29 @@ def corpus_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _manifest(corpus_dir: Path) -> ContractManifest:
     path = corpus_dir / "contracts_manifest.json"
     return ContractManifest.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", text.lower())) - _STOPWORDS
+
+
+def _write_numbered_pdf(path: Path, paragraphs: list[str]) -> None:
+    doc = SimpleDocTemplate(
+        str(path),
+        pagesize=A4,
+        leftMargin=72,
+        rightMargin=72,
+        topMargin=72,
+        bottomMargin=72,
+    )
+    style = ParagraphStyle(
+        "Body",
+        fontName="Helvetica",
+        fontSize=10,
+        leading=14.5,
+        spaceAfter=12,
+    )
+    doc.build([Paragraph(paragraph, style) for paragraph in paragraphs])
 
 
 def test_embeddings_are_deterministic_unit_384d_vectors() -> None:
@@ -162,34 +419,33 @@ def test_ingest_verifies_100pct_bboxes_and_is_idempotent(
         conn.close()
 
 
-def test_hybrid_rrf_recall_at_5_and_trap_queries(
+def test_hybrid_rrf_paraphrase_recall_at_5_and_trap_queries(
     corpus_dir: Path,
     db_url: str,
 ) -> None:
-    manifest = _manifest(corpus_dir)
+    records_by_id = {
+        record.chunk_id: record for record in build_chunk_records(corpus_dir)
+    }
     conn = connect(db_url)
     try:
         ingest_directory(corpus_dir, conn=conn)
-        total = 0
         correct = 0
-        for entry in manifest.pdfs:
-            for clause in entry.clauses:
-                target_chunk = (
-                    f"{entry.pdf_id}:p{clause.page_number}:{clause.clause_id}"
-                )
-                quote_norm = normalize_ws(clause.verbatim_quote)
-                body = (
-                    quote_norm.split(". ", 1)[1] if ". " in quote_norm else quote_norm
-                )
-                query = f"{clause.section_title} {' '.join(body.split()[:8])}"
-                result = hybrid_search(query, top_k=5, conn=conn)
-                total += 1
-                if target_chunk in {hit.chunk_id for hit in result.hits}:
-                    correct += 1
+        overlap_ratios: list[float] = []
+        for query, target_chunk in PARAPHRASE_QUERIES:
+            query_tokens = _tokens(query)
+            target_tokens = _tokens(records_by_id[target_chunk].content)
+            overlap_ratios.append(
+                len(query_tokens & target_tokens) / max(1, len(query_tokens))
+            )
+            result = hybrid_search(query, top_k=5, conn=conn)
+            if target_chunk in {hit.chunk_id for hit in result.hits}:
+                correct += 1
 
-        recall_at_5 = correct / total
-        assert total == 40
+        recall_at_5 = correct / len(PARAPHRASE_QUERIES)
         assert recall_at_5 >= 0.95, f"Recall@5 dropped to {recall_at_5:.3f}"
+        # Guard against self-retrieval: paraphrases must not copy the chunk.
+        assert max(overlap_ratios) <= 0.25
+        assert sum(overlap_ratios) / len(overlap_ratios) <= 0.10
 
         trap_expectations = {
             "furnace-restart cliff 85,000 EUR 36 h": "CTR-IBERPLAST-2026-ADD:p4:7.2",
@@ -237,6 +493,67 @@ def test_hybrid_rrf_recall_at_5_and_trap_queries(
         conn.close()
 
 
+def test_reingesting_single_pdf_subset_prunes_stale_pdf_chunks(
+    corpus_dir: Path,
+    db_url: str,
+    tmp_path: Path,
+) -> None:
+    subset_dir = tmp_path / "subset"
+    subset_dir.mkdir()
+    charter_filename = "CTR-ADR-ESG-CHARTER-2026.pdf"
+    shutil.copy2(corpus_dir / charter_filename, subset_dir / charter_filename)
+    shutil.copy2(
+        corpus_dir / "contracts_manifest.json",
+        subset_dir / "contracts_manifest.json",
+    )
+
+    conn = connect(db_url)
+    try:
+        first = ingest_directory(corpus_dir, conn=conn)
+        assert first.chunk_count == 40
+
+        pruned = ingest_directory(subset_dir, conn=conn)
+        assert pruned.pdf_ids == ("CTR-ADR-ESG-CHARTER-2026",)
+        assert pruned.chunk_count == 10
+        assert pruned.removed_stale_chunks == 30
+
+        rows = conn.execute(
+            "SELECT pdf_id FROM rag.contract_chunks ORDER BY chunk_id"
+        ).fetchall()
+        assert len(rows) == 10
+        assert {str(row[0]) for row in rows} == {"CTR-ADR-ESG-CHARTER-2026"}
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_manifest_free_ingest_rejects_clause_spanning_page_break(
+    tmp_path: Path,
+) -> None:
+    pdf_path = tmp_path / "CLIENT-X-SPLIT.pdf"
+    long_body = " ".join(["prolonged contractual sentence"] * 500)
+    _write_numbered_pdf(pdf_path, [f"1.1 Split Clause. {long_body}"])
+    with pymupdf.open(pdf_path) as doc:  # type: ignore[no-untyped-call]
+        assert doc.page_count >= 2
+
+    with pytest.raises(PdfChunkingError, match="page break"):
+        build_chunk_records(tmp_path)
+
+
+def test_manifest_free_ingest_rejects_duplicate_clause_id(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "CLIENT-X-DUP.pdf"
+    _write_numbered_pdf(
+        pdf_path,
+        [
+            "1.1 First Heading. Short first clause body.",
+            "1.1 Second Heading. Short second clause body.",
+        ],
+    )
+
+    with pytest.raises(PdfChunkingError, match=r"duplicate clause_id 1\.1 on page 1"):
+        build_chunk_records(tmp_path)
+
+
 def test_cached_150dpi_png_render_and_bbox_pixel_mapping(
     corpus_dir: Path,
     tmp_path: Path,
@@ -267,6 +584,21 @@ def test_cached_150dpi_png_render_and_bbox_pixel_mapping(
     assert cached.png_path == rendered.png_path
     assert cached.png_path.stat().st_mtime_ns == first_mtime
     assert render_page_bytes(pdf_path, 4, cache_dir=cache_dir) == png_bytes
+
+    rendered.png_path.write_bytes(b"corrupt-but-nonzero")
+    healed = render_page(pdf_path, 4, cache_dir=cache_dir)
+    assert healed.png_path == rendered.png_path
+    assert healed.width_px == rendered.width_px
+    assert healed.height_px == rendered.height_px
+    healed_bytes = healed.png_path.read_bytes()
+    assert healed_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(healed_bytes) > 5_000
+    assert healed_bytes == png_bytes
+
+    rendered.png_path.write_bytes(b"")
+    healed_empty = render_page(pdf_path, 4, cache_dir=cache_dir)
+    assert healed_empty.png_path == rendered.png_path
+    assert healed_empty.png_path.read_bytes() == png_bytes
 
     pixel_bbox = normalized_bbox_to_pixels(
         clause_7_2.bbox_json,

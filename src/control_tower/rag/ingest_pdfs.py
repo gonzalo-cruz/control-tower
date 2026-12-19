@@ -23,7 +23,12 @@ import pymupdf
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from control_tower.db.postgres import apply_migrations, connect
-from control_tower.rag.embeddings import EMBEDDING_DIM, embed_text, embedding_literal
+from control_tower.rag.embeddings import (
+    EMBEDDING_DIM,
+    embed_text,
+    embedding_literal,
+    expand_domain_query,
+)
 from control_tower.synthetic.pdf_factory import (
     MANIFEST_FILENAME,
     ClauseManifestEntry,
@@ -123,6 +128,12 @@ class IngestReport(BaseModel):
 class _PdfLine:
     text: str
     bbox: tuple[float, float, float, float]
+    font: str
+    size: float
+
+    @property
+    def style(self) -> tuple[str, float]:
+        return (self.font, round(self.size, 1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,16 +147,14 @@ class _ExtractedClause:
 
 
 def _extract_page_lines(page: Any) -> list[_PdfLine]:
-    height = float(page.rect.height)
     page_dict: dict[str, Any] = page.get_text("dict")
     lines: list[_PdfLine] = []
     for block in page_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
-            raw_text = "".join(
-                str(span.get("text", "")) for span in line.get("spans", [])
-            )
+            spans = line.get("spans", [])
+            raw_text = "".join(str(span.get("text", "")) for span in spans)
             text = normalize_ws(raw_text)
             if not text:
                 continue
@@ -153,12 +162,44 @@ def _extract_page_lines(page: Any) -> list[_PdfLine]:
             if len(coords) != 4:
                 continue
             bbox = (coords[0], coords[1], coords[2], coords[3])
-            if bbox[1] < height * _CHROME_TOP_FRACTION:
-                continue
-            if bbox[3] > height * _CHROME_BOTTOM_FRACTION:
-                continue
-            lines.append(_PdfLine(text=text, bbox=bbox))
+            first_span: dict[str, Any] = next(
+                (span for span in spans if str(span.get("text", "")).strip()),
+                spans[0] if spans else {},
+            )
+            font = str(first_span.get("font", ""))
+            size = float(first_span.get("size", 0.0))
+            lines.append(_PdfLine(text=text, bbox=bbox, font=font, size=size))
     return lines
+
+
+def _is_chrome_line(line: _PdfLine, page_height: float) -> bool:
+    return (
+        line.bbox[1] < page_height * _CHROME_TOP_FRACTION
+        or line.bbox[3] > page_height * _CHROME_BOTTOM_FRACTION
+    )
+
+
+def _line_text_spans(
+    lines: list[_PdfLine],
+    page_text_norm: str,
+    *,
+    pdf_name: str,
+    page_number: int,
+) -> list[tuple[int, int]]:
+    """Map each extracted line to its exact character span in normalized text."""
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for line in lines:
+        start = page_text_norm.find(line.text, cursor)
+        if start < 0:
+            raise PdfChunkingError(
+                f"{pdf_name}: page {page_number} line {line.text!r} could not be "
+                "anchored in normalized page text"
+            )
+        end = start + len(line.text)
+        spans.append((start, end))
+        cursor = end
+    return spans
 
 
 def _union_bbox(lines: list[_PdfLine]) -> tuple[float, float, float, float]:
@@ -189,69 +230,121 @@ def _verify_clip_text(
     clause_id: str,
     content: str,
     bbox_json: BBox,
+    *,
+    pdf_name: str,
+    page_number: int,
 ) -> None:
     clip = _clip_rect(bbox_json, float(page.rect.width), float(page.rect.height))
     extracted = normalize_ws(page.get_text("text", clip=clip, sort=True))
     if extracted != content:
         raise PdfChunkingError(
-            f"Clause {clause_id} bbox clip text mismatch: expected {content!r}, "
-            f"got {extracted!r}"
+            f"{pdf_name}: page {page_number} clause {clause_id} bbox clip text "
+            f"mismatch: expected {content!r}, got {extracted!r}"
         )
 
 
-def _extract_page_clauses(page: Any, page_number: int) -> list[_ExtractedClause]:
-    lines = _extract_page_lines(page)
-    raw_groups: list[tuple[str, list[_PdfLine]]] = []
-    current_id: str | None = None
-    current_lines: list[_PdfLine] = []
+def _extract_page_clauses(
+    page: Any,
+    page_number: int,
+    *,
+    pdf_name: str,
+    previous_tail: _PdfLine | None,
+) -> tuple[list[_ExtractedClause], _PdfLine | None]:
+    height = float(page.rect.height)
+    all_lines = _extract_page_lines(page)
+    page_text_norm = normalize_ws(page.get_text("text"))
+    line_spans = _line_text_spans(
+        all_lines, page_text_norm, pdf_name=pdf_name, page_number=page_number
+    )
+    content_entries = [
+        (line, span)
+        for line, span in zip(all_lines, line_spans, strict=True)
+        if not _is_chrome_line(line, height)
+    ]
 
-    def flush() -> None:
-        if current_id is not None and current_lines:
-            raw_groups.append((current_id, list(current_lines)))
-
-    for index, line in enumerate(lines):
+    start_indices: dict[int, str] = {}
+    for index, (line, _span) in enumerate(content_entries):
         match = _CLAUSE_START_RE.match(line.text)
         starts_new_block = index == 0 or (
-            line.bbox[1] - lines[index - 1].bbox[3] > _PARAGRAPH_GAP_PT
+            line.bbox[1] - content_entries[index - 1][0].bbox[3] > _PARAGRAPH_GAP_PT
         )
         if match and starts_new_block:
+            start_indices[index] = match.group(1)
+    first_start = min(start_indices) if start_indices else len(content_entries)
+
+    if previous_tail is not None:
+        for line, _span in content_entries[:first_start]:
+            if line.style == previous_tail.style:
+                raise PdfChunkingError(
+                    f"{pdf_name}: page {page_number} starts with a continuation "
+                    "of a clause split across the page break; multi-page clauses "
+                    "cannot be anchored to a single-page bbox"
+                )
+        previous_text = previous_tail.text.rstrip()
+        if content_entries and not previous_text.endswith((".", "!", "?", ";", ":")):
+            raise PdfChunkingError(
+                f"{pdf_name}: page {page_number} appears to continue a clause "
+                "split across the page break; multi-page clauses cannot be "
+                "anchored to a single-page bbox"
+            )
+
+    raw_groups: list[tuple[str, list[tuple[_PdfLine, tuple[int, int]]]]] = []
+    current_id: str | None = None
+    current_entries: list[tuple[_PdfLine, tuple[int, int]]] = []
+    seen_on_page: set[str] = set()
+
+    def flush() -> None:
+        if current_id is not None and current_entries:
+            raw_groups.append((current_id, list(current_entries)))
+
+    for index, entry in enumerate(content_entries):
+        clause_id = start_indices.get(index)
+        if clause_id is not None:
             flush()
-            current_id = match.group(1)
-            current_lines = [line]
+            if clause_id in seen_on_page:
+                raise PdfChunkingError(
+                    f"{pdf_name}: duplicate clause_id {clause_id} on page {page_number}"
+                )
+            seen_on_page.add(clause_id)
+            current_id = clause_id
+            current_entries = [entry]
         elif current_id is not None:
-            current_lines.append(line)
+            current_entries.append(entry)
     flush()
 
-    page_text_norm = normalize_ws(page.get_text("text"))
     page_width = float(page.rect.width)
-    page_height = float(page.rect.height)
     clauses: list[_ExtractedClause] = []
-    for clause_id, group_lines in raw_groups:
+    for clause_id, group_entries in raw_groups:
+        group_lines = [line for line, _span in group_entries]
         content = normalize_ws(" ".join(line.text for line in group_lines))
-        char_start = page_text_norm.find(content)
-        if char_start < 0:
-            raise PdfChunkingError(
-                f"Page {page_number} clause {clause_id} text not found in "
-                "normalized page text"
-            )
-        char_end = char_start + len(content)
+        char_start = group_entries[0][1][0]
+        char_end = group_entries[-1][1][1]
         if page_text_norm[char_start:char_end] != content:
             raise PdfChunkingError(
-                f"Page {page_number} clause {clause_id} character span mismatch"
+                f"{pdf_name}: page {page_number} clause {clause_id} character "
+                "span does not match extracted clause text"
             )
         raw_bbox = _union_bbox(group_lines)
         bbox_json: BBox = (
             round(raw_bbox[0] / page_width, 6),
-            round(raw_bbox[1] / page_height, 6),
+            round(raw_bbox[1] / height, 6),
             round(raw_bbox[2] / page_width, 6),
-            round(raw_bbox[3] / page_height, 6),
+            round(raw_bbox[3] / height, 6),
         )
         x0, y0, x1, y1 = bbox_json
         if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
             raise PdfChunkingError(
-                f"Page {page_number} clause {clause_id} bbox out of bounds: {bbox_json}"
+                f"{pdf_name}: page {page_number} clause {clause_id} bbox out of "
+                f"bounds: {bbox_json}"
             )
-        _verify_clip_text(page, clause_id, content, bbox_json)
+        _verify_clip_text(
+            page,
+            clause_id,
+            content,
+            bbox_json,
+            pdf_name=pdf_name,
+            page_number=page_number,
+        )
         title_match = _SECTION_TITLE_RE.match(content)
         section_title = title_match.group(1) if title_match else ""
         clauses.append(
@@ -264,7 +357,8 @@ def _extract_page_clauses(page: Any, page_number: int) -> list[_ExtractedClause]
                 bbox_json=bbox_json,
             )
         )
-    return clauses
+    tail = content_entries[-1][0] if raw_groups and content_entries else None
+    return clauses, tail
 
 
 def _load_manifest(
@@ -322,11 +416,27 @@ def _records_for_pdf(
 
     records: list[ChunkRecord] = []
     found_clause_ids: set[str] = set()
+    seen_clause_pages: dict[str, int] = {}
+    previous_tail: _PdfLine | None = None
     with pymupdf.open(pdf_path) as doc:  # type: ignore[no-untyped-call]
         for page_index in range(doc.page_count):
             page = doc[page_index]
             page_number = page_index + 1
-            for extracted in _extract_page_clauses(page, page_number):
+            page_clauses, previous_tail = _extract_page_clauses(
+                page,
+                page_number,
+                pdf_name=pdf_path.name,
+                previous_tail=previous_tail,
+            )
+            for extracted in page_clauses:
+                if extracted.clause_id in seen_clause_pages:
+                    first_page = seen_clause_pages[extracted.clause_id]
+                    raise PdfChunkingError(
+                        f"{pdf_path.name}: duplicate clause_id "
+                        f"{extracted.clause_id} on pages {first_page} and "
+                        f"{page_number}"
+                    )
+                seen_clause_pages[extracted.clause_id] = page_number
                 manifest_clause = clause_lookup.get((page_number, extracted.clause_id))
                 if clause_lookup and manifest_clause is None:
                     raise PdfChunkingError(
@@ -358,7 +468,9 @@ def _records_for_pdf(
                         char_start=extracted.char_start,
                         char_end=extracted.char_end,
                         bbox_json=extracted.bbox_json,
-                        embedding=embed_text(f"{section_title} {extracted.content}"),
+                        embedding=embed_text(
+                            expand_domain_query(f"{section_title} {extracted.content}")
+                        ),
                     )
                 )
     if clause_lookup:
@@ -424,7 +536,13 @@ def _write_chunks(
         ids_by_pdf.setdefault(record.pdf_id, []).append(record.chunk_id)
 
     removed = 0
+    indexed_pdf_ids = sorted(ids_by_pdf)
     with conn.cursor() as cursor:
+        cursor.execute(
+            "DELETE FROM rag.contract_chunks WHERE NOT (pdf_id = ANY(%s::text[]))",
+            (indexed_pdf_ids,),
+        )
+        removed += max(cursor.rowcount, 0)
         for pdf_id, chunk_ids in sorted(ids_by_pdf.items()):
             cursor.execute(
                 "DELETE FROM rag.contract_chunks "
