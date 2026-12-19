@@ -134,7 +134,7 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: ["NEGRO", "ROJO", "NARANJA", "AMARILLO", "BLANCO"]
+                values: ["NEGRO", "ROJO", "NARANJA", "AMARILLO"]
       - name: telemetry_sha256
         tests:
           - not_null

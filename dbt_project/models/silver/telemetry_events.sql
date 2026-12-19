@@ -12,6 +12,7 @@ with ranked as (
         and shipment_id is not null
         and is_valid_payload
         and eta_slip_minutes is not null
+        and payload_shipment_id = shipment_id
 )
 
 select

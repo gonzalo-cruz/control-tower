@@ -16,8 +16,8 @@ with raw as (
         cast(fetched_at as timestamptz) as fetched_at,
         cast(ingested_at as timestamptz) as ingested_at,
         (
-            regexp_matches(trim(cast(raw_xml as varchar)), '</[A-Za-z0-9_:.-]+>$')
-            or regexp_matches(trim(cast(raw_xml as varchar)), '/>$')
+            regexp_matches(cast(raw_xml as varchar), '</[A-Za-z0-9_:.-]+>\s*$')
+            or regexp_matches(cast(raw_xml as varchar), '/>\s*$')
         ) as well_formed
     from {{ source('bronze', 'external_dgt_incidents_raw') }}
 ),
@@ -36,6 +36,14 @@ extracted as (
         nullif(trim(regexp_extract(raw_xml, '<(?:[A-Za-z0-9_]+:)?causeType>([^<]+)<', 1)), '') as cause_type,
         nullif(trim(regexp_extract(raw_xml, '<(?:[A-Za-z0-9_]+:)?roadOrCarriagewayOrLaneManagementType>([^<]+)<', 1)), '') as management_type,
         nullif(trim(regexp_extract(raw_xml, '<(?:[A-Za-z0-9_]+:)?laneUsage>([^<]+)<', 1)), '') as lane_usage,
+        regexp_matches(
+            raw_xml,
+            '<(?:[A-Za-z0-9_]+:)?laneUsage>\s*[^<\s]'
+        ) as has_nonempty_lane_usage,
+        regexp_matches(
+            raw_xml,
+            '<(?:[A-Za-z0-9_]+:)?laneUsage>\s*allLanesCompleteCarriageway\s*<'
+        ) as has_all_lanes_closed,
         nullif(trim(regexp_extract(raw_xml, '<(?:[A-Za-z0-9_]+:)?overallStartTime>([^<]+)<', 1)), '') as started_text,
         nullif(trim(regexp_extract(raw_xml, '<(?:[A-Za-z0-9_]+:)?overallEndTime>([^<]+)<', 1)), '') as ends_text,
         nullif(trim(regexp_extract(raw_xml, '<(?:[A-Za-z0-9_]+:)?situationRecordVersionTime>([^<]+)<', 1)), '') as updated_text,
@@ -63,31 +71,101 @@ located as (
         corridor.distance_to_corridor_km
     from typed as t
     left join lateral (
-        select
-            w.corridor_id,
-            round(
-                min(
-                    sqrt(
-                        power((cast(w.latitude as double) - t.latitude) * 111.32, 2)
-                        + power(
-                            (cast(w.longitude as double) - t.longitude)
-                            * 111.32
-                            * cos(radians(t.latitude)),
-                            2
-                        )
+        -- Point-to-polyline distance mirroring dgt_datex2.distance_to_waypoints_km.
+        with segments as (
+            select
+                a.corridor_id,
+                a.road_aliases,
+                cast(a.latitude as double) as lat_start,
+                cast(a.longitude as double) as lon_start,
+                cast(b.latitude as double) as lat_end,
+                cast(b.longitude as double) as lon_end
+            from {{ ref('ref_dgt_corridor_waypoints') }} as a
+            inner join {{ ref('ref_dgt_corridor_waypoints') }} as b
+                on a.corridor_id = b.corridor_id
+                and cast(b.waypoint_index as integer)
+                    = cast(a.waypoint_index as integer) + 1
+        ),
+
+        projected as (
+            select
+                corridor_id,
+                road_aliases,
+                radians(lon_start - t.longitude)
+                    * cos(radians(t.latitude))
+                    * 6371.0088 as ax,
+                radians(lat_start - t.latitude) * 6371.0088 as ay,
+                radians(lon_end - t.longitude)
+                    * cos(radians(t.latitude))
+                    * 6371.0088 as ex,
+                radians(lat_end - t.latitude) * 6371.0088 as ey
+            from segments
+            where t.latitude is not null and t.longitude is not null
+        ),
+
+        vectors as (
+            select
+                *,
+                ex - ax as dx,
+                ey - ay as dy,
+                power(ex - ax, 2) + power(ey - ay, 2) as length_sq
+            from projected
+        ),
+
+        interpolated as (
+            select
+                *,
+                case
+                    when length_sq = 0 then 0.0
+                    else least(
+                        1.0,
+                        greatest(0.0, -(ax * dx + ay * dy) / length_sq)
                     )
-                ),
-                3
-            ) as distance_to_corridor_km
-        from {{ ref('ref_dgt_corridor_waypoints') }} as w
-        where t.latitude is not null and t.longitude is not null
-        group by w.corridor_id
-        order by distance_to_corridor_km asc, w.corridor_id asc
+                end as t_param
+            from vectors
+        ),
+
+        corridor_distances as (
+            select
+                corridor_id,
+                road_aliases,
+                round(
+                    min(
+                        sqrt(
+                            power(ax + t_param * dx, 2)
+                            + power(ay + t_param * dy, 2)
+                        )
+                    ),
+                    3
+                ) as distance_to_corridor_km
+            from interpolated
+            group by corridor_id, road_aliases
+        )
+
+        select
+            corridor_id,
+            distance_to_corridor_km
+        from corridor_distances
+        where distance_to_corridor_km <= 40.0
+        order by
+            case
+                when t.road_name is not null
+                    and list_contains(
+                        string_split(upper(road_aliases), '|'),
+                        upper(trim(t.road_name))
+                    ) then 0
+                else 1
+            end,
+            distance_to_corridor_km asc,
+            corridor_id asc
         limit 1
     ) as corridor on true
 ),
 
 classified as (
+    -- Mirror dgt_datex2._classify_incident exactly: closure is driven by
+    -- management_type only, full closures escalate to NEGRO, and
+    -- force_majeure_eligible is closure AND NEGRO/ROJO.
     select
         *,
         coalesce(
@@ -103,13 +181,30 @@ classified as (
                 'intermittentShortTermClosures'
             ),
             false
+        ) as is_closure,
+        coalesce(
+            management_type in ('roadClosed', 'carriagewayClosures'),
+            false
         )
-            or lower(coalesce(regexp_extract(raw_xml, '<(?:[A-Za-z0-9_]+:)?roadClosed>([^<]+)<', 1), '')) = 'true'
-        as is_closure,
+            and (
+                management_type = 'roadClosed'
+                or has_all_lanes_closed
+                or not has_nonempty_lane_usage
+            ) as is_full_closure,
         case
             when severity = 'highest' then 'NEGRO'
             when severity = 'high' then 'ROJO'
+            when coalesce(
+                management_type in ('roadClosed', 'carriagewayClosures'),
+                false
+            )
+                and (
+                    management_type = 'roadClosed'
+                    or has_all_lanes_closed
+                    or not has_nonempty_lane_usage
+                ) then 'NEGRO'
             when severity in ('medium', 'moderate') then 'NARANJA'
+            when severity = 'low' then 'AMARILLO'
             else 'AMARILLO'
         end as computed_alert_level
     from located
@@ -134,9 +229,7 @@ select
     severity,
     computed_alert_level as alert_level,
     is_closure,
-    is_closure
-        and management_type in ('roadClosed', 'carriagewayClosures')
-        and management_type <> 'laneClosures' as is_full_closure,
+    is_full_closure,
     is_closure and computed_alert_level in ('NEGRO', 'ROJO') as force_majeure_eligible,
     normalized_validity as validity_status,
     started_at,

@@ -139,19 +139,60 @@ shipments_quarantine as (
         or row_num > 1
 ),
 
+telemetry_valid as (
+    select
+        *,
+        row_number() over (
+            partition by event_id
+            order by ingested_at asc, observed_at asc
+        ) as row_num
+    from {{ ref('stg_telemetry_events') }}
+    where event_id is not null
+        and shipment_id is not null
+        and is_valid_payload
+        and eta_slip_minutes is not null
+        and payload_shipment_id = shipment_id
+),
+
 telemetry_quarantine as (
     select
         'telemetry_events' as source_table,
         coalesce(event_id, '<NULL_EVENT_ID>') as record_pk,
-        'invalid_payload_json' as rejection_rule,
+        case
+            when event_id is null or shipment_id is null then 'null_required_field'
+            when not coalesce(is_valid_payload, false) then 'invalid_payload_json'
+            when eta_slip_minutes is null then 'missing_delay_metric'
+            else 'payload_shipment_id_mismatch'
+        end as rejection_rule,
         json_object(
             'event_id', event_id,
             'shipment_id', shipment_id,
+            'payload_shipment_id', payload_shipment_id,
             'payload_json', raw_payload_json
         ) as raw_payload_json,
         ingested_at as detected_at
     from {{ ref('stg_telemetry_events') }}
-    where not coalesce(is_valid_payload, false) or eta_slip_minutes is null
+    where event_id is null
+        or shipment_id is null
+        or not coalesce(is_valid_payload, false)
+        or eta_slip_minutes is null
+        or payload_shipment_id is distinct from shipment_id
+
+    union all
+
+    select
+        'telemetry_events',
+        event_id,
+        'duplicate_primary_key',
+        json_object(
+            'event_id', event_id,
+            'shipment_id', shipment_id,
+            'payload_shipment_id', payload_shipment_id,
+            'payload_json', raw_payload_json
+        ),
+        ingested_at
+    from telemetry_valid
+    where row_num > 1
 ),
 
 dgt_quarantine as (
@@ -180,13 +221,15 @@ unified as (
     select * from dgt_quarantine
 ),
 
-deduplicated as (
+numbered as (
+    -- Keep every distinct corrupt row: NULL-key rows and repeated identical
+    -- payloads are separated by payload content + deterministic occurrence.
     select
         *,
         row_number() over (
-            partition by source_table, record_pk, rejection_rule
+            partition by source_table, record_pk, rejection_rule, raw_payload_json
             order by detected_at asc
-        ) as dedup_num
+        ) as occurrence_num
     from unified
 )
 
@@ -198,11 +241,13 @@ select
         ),
         1,
         16
-    ) as quarantine_id,
+    ) || case
+        when occurrence_num > 1 then '-' || cast(occurrence_num as varchar)
+        else ''
+    end as quarantine_id,
     source_table,
     record_pk,
     rejection_rule,
     raw_payload_json,
     detected_at
-from deduplicated
-where dedup_num = 1
+from numbered
