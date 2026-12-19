@@ -1,6 +1,6 @@
 # Iberian Supply Chain Disruption Control Tower (v2.0)
 
-> **Status:** Active build — **Phase 0 (Gate 0) & Phase 1 (Medallion Lakehouse · Gate 1) complete**, Phase 2 (Closed-Loop Neuro-Symbolic Core) starting. Full hero README with 2.5D demo captures, frozen `golden` scorecard, and live Replay URL ships in `F6-02`.
+> **Status:** Active build — **Phase 0 (Gate 0), Phase 1 (Medallion Lakehouse · Gate 1) & Phase 2 (Closed-Loop Neuro-Symbolic Core · Gate 2) complete**, Phase 3 (AgentOps, MLflow 3 & Chaos) starting. Full hero README with 2.5D demo captures, frozen `golden` scorecard, and live Replay URL ships in `F6-02`.
 
 > *"Live Iberian telemetry triggers a 72-hour cascade; LLMs audit multi-document contracts; a multi-period MILP exposes binding bottlenecks and unlocks legal waivers with solver-proven ROI; the operator scrubs the counterfactual on a 2.5D map of Spain and approves an atomic SQL diff + legal notice before touching the ERP."*
 
@@ -11,9 +11,9 @@
 1. **Event-Driven Medallion Lakehouse (`deltalake` + `DuckDB` + `dbt-duckdb`) — *Verified in Phase 1*:**
    - Real `_delta_log` versioning (`v0 -> v1 -> v2` Time Travel across 10 Bronze tables), `silver.quarantine_records` (`100%` injected corruption & malformed XML capture with counterfactual impact accounting), and `gold` dependency/exposure graph validated by `101/101` dbt tests.
    - 100% synthetic B2B industrial entities (zero real corporate data or branding) enriched with **5 zero-key public Spanish/EU feeds** (MITECO provincial diesel, Open-Meteo weather/marine, OSRM motorway geometry, DGT DATEX II traffic XML, and REData `apidatos.ree.es` live grid `gCO2/kWh` & spot electricity) backed by SHA-256 cached snapshots for deterministic CI and Replay.
-2. **Closed-Loop Neuro-Symbolic Core (`domain/` + `OR-Tools` + `LangGraph`) — *Phase 2*:**
+2. **Closed-Loop Neuro-Symbolic Core (`domain/` + `OR-Tools` + `LangGraph`) — *Verified in Phase 2*:**
    - Pure deterministic `src/control_tower/domain/` package (import-tested in CI against LLM/LangGraph/DB/HTTP leakage) running a **Time-Expanded Multi-Period MILP (`T+0..T+72 h`, 6 h buckets)** with VIP factory stoppage cliffs, ADR Class 3 hazmat segregation, binary rail minimum lots, and 3-axis Pareto optimization (`Cost EUR x Delay h x Scope 3 tCO2e`).
-   - **Dual Shadow Prices / IIS -> Legal Waiver Arbitrage:** solver bottlenecks feed back into `waiver_arbitrage_node` to uncover contractual rail waivers and telemetry-verified Force Majeure clauses with mathematically proven net EUR ROI.
+   - **Dual Shadow Prices / IIS -> Legal Waiver Arbitrage:** solver bottlenecks feed back into `waiver_arbitrage` to uncover contractual rail waivers and telemetry-verified Force Majeure clauses with mathematically proven net EUR ROI.
    - Parallel SQL + `PyMuPDF` bbox-grounded Contracts RAG (`deepseek-chat` System 2), calibrated decision gates (`TypeSafe Jev` System 1 behind `DecisionEngine` with LLM/deterministic fallback), dual dry-run artifact (**Git-style Postgres SQL diff + Auto-Drafted Legal Notice Packet**), `interrupt()` HITL, multi-branch `PostgresSaver` Time-Travel forking (`0` SQL/RAG re-calls), and idempotent ACID ERP writes (`idempotency_key`).
 3. **AgentOps & Chaos (`MLflow 3`) — *Phase 3*:**
    - Deterministic Labels-from-Source benchmark (`30 dev` / `15 golden`, 10 metrics incl. `bbox_citation_validity` and `waiver_arbitrage_precision_and_roi`), System 1 (`Jev`) vs. System 2 (`DeepSeek`) ablation, 6-scenario Chaos Harness, and a proven-red CI gate.
@@ -69,11 +69,64 @@
      `INFEASIBLE` crisis)                          · `rag.contract_chunks` (`tsvector`+`pgvector`+`bbox`)
 ```
 
-**Gate 1 Verified Snapshot:** `make seed && make pipeline` completes in `~12 s` offline (`EXTERNAL_FEEDS_MODE=snapshot`) · `101/101` dbt data tests passing (`0` warnings/errors) · `30 dev / 15 golden` splits byte-identical with `0` overlap · `100%` PDF clause & `PyMuPDF` bbox verification.
+---
+
+## Closed-Loop Neuro-Symbolic Graph (Phase 2 Verified)
+
+```text
+                                 __start__
+                                     │
+                                  intake
+                        ┌────────────┴────────────┐
+                        ▼  PARALLEL SUPER-STEP    ▼
+               impact_sql_agent          contracts_rag_agent
+             (DuckDB Gold · AST         (BM25 + pgvector RRF ·
+              whitelist · retry<=3)      PyMuPDF bbox · 4-class)
+                        └────────────┬────────────┘
+                                     ▼
+                              evidence_join  ◄─── PostgresSaver Anchor (v1)
+                                     │       ───► Time-Travel fork-1 / fork-2
+                                     ▼            (0 SQL/RAG re-executions)
+                             constraint_parser
+                       (System 1 Jev / LLM / Replay)
+                                     │
+                                     ▼
+                                 optimizer
+                 (Pure domain/ MILP 72h · 3D Pareto · IIS/Duals)
+                                     │
+                                     ▼
+                             waiver_arbitrage
+                (IIS/Duals -> RAG Waivers/FM -> Counterfactual ROI)
+                                     │
+                                     ▼
+                            verifier_guardrail
+              (Pure domain/ physics+bbox + Jev Noul/Choice/Score)
+                                     │
+                                     ▼
+                               dry_run_diff
+                (Git SQL Diff erp.* + Legal Notice SHA-256)
+                                     │
+                                     ▼
+                              hitl_approval
+                          (LangGraph interrupt())
+                       ┌─────────────┴─────────────┐
+                  approve                        reject
+                       ▼                           ▼
+                 erp_executor                   __end__
+           (ACID · idempotency_key)
+                       │
+                       ▼
+                    __end__
+```
+
+**Gate 1 & Gate 2 Verified Snapshot:**
+- `make seed && make pipeline` completes in `~12 s` offline (`EXTERNAL_FEEDS_MODE=snapshot`) · `101/101` dbt data tests passing (`0` warnings/errors) · `30 dev / 15 golden` splits byte-identical with `0` overlap.
+- `make verify`: `ruff check` OK · `83` files formatted · `mypy strict` `0` issues across `75` source files · **`119/119` tests passing** (`0` warnings), including `domain/` AST import purity, `ControlTowerState` writer contract, and S1–S5 E2E runs on real `PostgresSaver` (`0` SQL/RAG recompute on `fork-1`/`fork-2`, solver-proven Unlock Move ROI, ACID `idempotency_key`).
+- Live `TypeSafe Jev` (`typesafe-sdk 0.7.6`) smoke test verified (`127–154 ms` warm, `0.98` confidence on Valencia ban, `CRITICAL_BLOCK` on S1 contradiction).
 
 ---
 
-## Local Quickstart (Phase 0 & Phase 1 Verified)
+## Local Quickstart (Phases 0–2 Verified)
 
 Prerequisites: Python 3.12+, [`uv`](https://docs.astral.sh/uv/), Docker + Docker Compose.
 
@@ -107,17 +160,19 @@ make verify
 
 ```text
 src/control_tower/
-  domain/          # Pure Python + OR-Tools (0 LLM/HTTP/DB imports, enforced in CI)
+  domain/          # Pure Python + OR-Tools: MILP 72h, Dual Shadow Prices/IIS, Force Majeure, Verifier (0 LLM/DB/HTTP)
   db/              # PostgreSQL 16 + pgvector pool, idempotent migrations & ERP seeder
   synthetic/       # 2-echelon Iberian network, seeded generator (45 inc.), ReportLab PDF + PyMuPDF bbox
   external/        # 5 real zero-key Spanish/EU API connectors + SHA-256 snapshot fallback
   lakehouse/       # deltalake v0..v2 writer/Time-Travel, dirty injector, ingest orchestrator & health report
+  rag/             # Forensic PDF chunker (PyMuPDF bbox + PNG page renderer), embeddings & hybrid BM25+pgvector RRF
+  graph/           # LangGraph closed-loop builder, state, PostgresSaver Time-Travel forking, DecisionEngine (Jev/LLM), nodes
   config.py        # Pydantic Settings (Replay/Live, DeepSeek, Jev, 5 external feeds)
   doctor.py        # `make doctor` infrastructure & Delta write smoke-check
 dbt_project/       # dbt-duckdb Medallion models (staging, silver, quarantine, gold) + 101 data tests
 data/external/snapshots/  # Versioned SHA-256 fallback snapshots for MITECO, Open-Meteo, OSRM, DGT, REData
 scripts/verify.sh  # Canonical verification gate (`make verify`)
-tests/             # Concise E2E contract tests + Poteto architecture boundary tests
+tests/             # E2E contract tests + Poteto architecture & graph state guardrails
 docs/              # Spec, ADRs (D1-D19), build plan, evaluation design, 90s demo script
 kanvas.json        # Live task board (state, dependencies, worker tiers, human gates)
 ```
