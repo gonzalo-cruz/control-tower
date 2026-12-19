@@ -117,6 +117,7 @@ dependencies = [
     { name = "httpx" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pyarrow" },
+    { name = "pydantic" },
     { name = "pydantic-settings" },
 ]
 
@@ -133,6 +134,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4.0" },
     { name = "pyarrow", specifier = ">=18.0,<24.0" },
+    { name = "pydantic", specifier = ">=2.14.4,<3.0" },
     { name = "pydantic-settings", specifier = ">=2.16.4" },
 ]
 
