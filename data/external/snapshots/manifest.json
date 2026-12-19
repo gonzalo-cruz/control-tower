@@ -26,6 +26,15 @@
       "sha256": "49eb52f89db4e2e7564a711e035847d3c32fd14d9637cf11e3992f01af655ff0",
       "source_date": null,
       "source_url": "https://router.project-osrm.org/route/v1/driving"
+    },
+    "ree_redata_grid.json": {
+      "bytes": 35177,
+      "feed": "ree_redata_grid",
+      "fetched_at": "2026-12-19T10:19:13.051139Z",
+      "filename": "ree_redata_grid.json",
+      "sha256": "dcc0a5687318a6bc1f216e50b590433db051a8356d5049c59645fde0ea12e69e",
+      "source_date": "2026-12-17",
+      "source_url": "https://apidatos.ree.es/es/datos/generacion/no-renovables-detalle-emisiones-CO2 + https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-real"
     }
   },
   "version": 1
