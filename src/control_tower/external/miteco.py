@@ -90,6 +90,36 @@ def _iter_province_responses(
         raise FeedValidationError("MITECO payload contains no ListaEESSPrecio")
 
 
+def group_target_province_responses(payload: dict[str, Any]) -> dict[str, Any]:
+    """Group a national MITECO response into compact per-province payloads."""
+    if "ListaEESSPrecio" not in payload:
+        return payload
+    rows = payload.get("ListaEESSPrecio")
+    if not isinstance(rows, list):
+        raise FeedValidationError("MITECO ListaEESSPrecio must be a list")
+    grouped: dict[str, list[dict[str, Any]]] = {
+        province_id: [] for province_id in sorted(_TARGET_PROVINCE_IDS)
+    }
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        province_id = row.get("IDProvincia")
+        if isinstance(province_id, str) and province_id in grouped:
+            grouped[province_id].append(row)
+    fecha = payload.get("Fecha")
+    responses: dict[str, Any] = {
+        province_id: {
+            "Fecha": fecha,
+            "ListaEESSPrecio": grouped[province_id],
+        }
+        for province_id in sorted(grouped)
+        if grouped[province_id]
+    }
+    if not responses:
+        raise FeedValidationError("MITECO payload has no stations for target provinces")
+    return {"responses": responses}
+
+
 class MitecoFuelClient(BaseFeedClient[ProvinceFuelPrice]):
     """Fetch and aggregate provincial Gasoleo A prices from MITECO."""
 
@@ -121,6 +151,26 @@ class MitecoFuelClient(BaseFeedClient[ProvinceFuelPrice]):
             persist_snapshots=persist_snapshots,
         )
         self._base_urls = base_urls
+
+    def _snapshot_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return group_target_province_responses(payload)
+
+    def _snapshot_source_date(self, payload: dict[str, Any]) -> str | None:
+        raw_date: Any = None
+        if "ListaEESSPrecio" in payload:
+            raw_date = payload.get("Fecha")
+        else:
+            responses = payload.get("responses", payload)
+            if isinstance(responses, dict):
+                for response in responses.values():
+                    if isinstance(response, dict):
+                        raw_date = response.get("Fecha")
+                        break
+        try:
+            observed_at = _parse_observed_at(raw_date)
+        except FeedValidationError:
+            return None
+        return observed_at.astimezone(_MADRID_TZ).date().isoformat()
 
     def _fetch_live_payload(
         self, client: httpx.Client

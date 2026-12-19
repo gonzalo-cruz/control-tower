@@ -8,14 +8,17 @@ provenance and fail closed on tampering.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .errors import SnapshotIntegrityError, SnapshotNotFoundError
 
@@ -23,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SNAPSHOT_DIR = Path("data/external/snapshots")
 MANIFEST_FILENAME = "manifest.json"
+LOCK_FILENAME = ".manifest.lock"
 
 
 class SnapshotEntry(BaseModel):
@@ -77,13 +81,31 @@ def _manifest_path(snapshot_dir: Path) -> Path:
     return snapshot_dir / MANIFEST_FILENAME
 
 
+@contextmanager
+def _manifest_lock(snapshot_dir: Path) -> Iterator[None]:
+    """Serialize manifest read-modify-write cycles across concurrent writers."""
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = snapshot_dir / LOCK_FILENAME
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def load_manifest(snapshot_dir: Path = DEFAULT_SNAPSHOT_DIR) -> SnapshotManifest:
     """Load the snapshot manifest, returning an empty manifest when absent."""
     path = _manifest_path(snapshot_dir)
     if not path.exists():
         return SnapshotManifest()
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return SnapshotManifest.model_validate(raw)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return SnapshotManifest.model_validate(raw)
+    except (OSError, json.JSONDecodeError, ValidationError, TypeError) as exc:
+        raise SnapshotIntegrityError(
+            f"Invalid snapshot manifest {path}: {exc}"
+        ) from exc
 
 
 def _save_manifest(manifest: SnapshotManifest, snapshot_dir: Path) -> None:
@@ -129,12 +151,6 @@ def write_snapshot(
         payload=payload,
     )
     data = serialize_envelope(envelope)
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-    path = snapshot_dir / filename
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    temp_path.write_bytes(data)
-    temp_path.replace(path)
-
     entry = SnapshotEntry(
         feed=feed,
         filename=filename,
@@ -144,9 +160,14 @@ def write_snapshot(
         fetched_at=timestamp,
         source_date=source_date,
     )
-    manifest = load_manifest(snapshot_dir)
-    manifest.snapshots[filename] = entry
-    _save_manifest(manifest, snapshot_dir)
+    with _manifest_lock(snapshot_dir):
+        manifest = load_manifest(snapshot_dir)
+        path = snapshot_dir / filename
+        temp_path = path.with_suffix(path.suffix + ".tmp")
+        temp_path.write_bytes(data)
+        temp_path.replace(path)
+        manifest.snapshots[filename] = entry
+        _save_manifest(manifest, snapshot_dir)
     logger.info("Persisted snapshot %s (%s)", filename, entry.sha256[:12])
     return entry
 
@@ -175,8 +196,11 @@ def load_snapshot(
             f"Snapshot {filename!r} SHA-256 mismatch: "
             f"expected {entry.sha256}, got {actual_sha256}"
         )
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    envelope = SnapshotEnvelope.model_validate(raw)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        envelope = SnapshotEnvelope.model_validate(raw)
+    except (OSError, json.JSONDecodeError, ValidationError, TypeError) as exc:
+        raise SnapshotIntegrityError(f"Invalid snapshot payload {path}: {exc}") from exc
     if envelope.feed != feed:
         raise SnapshotIntegrityError(
             f"Snapshot {filename!r} belongs to feed {envelope.feed!r}, not {feed!r}"

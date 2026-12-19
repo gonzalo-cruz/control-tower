@@ -63,19 +63,27 @@ class JsonHttpFetcher:
                         f"Expected JSON object from {url}, got {type(payload).__name__}"
                     )
                 return payload, attempt
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if 400 <= status < 500 and status != 429:
+                    raise FeedFetchError(
+                        f"GET {url} failed with non-retryable HTTP {status}",
+                        attempts=attempt,
+                    ) from exc
+                last_error = exc
             except (httpx.HTTPError, ValueError, FeedValidationError) as exc:
                 last_error = exc
-                if attempt < self._max_attempts:
-                    delay = self._backoff_base_seconds * (2 ** (attempt - 1))
-                    logger.warning(
-                        "HTTP attempt %d/%d failed for %s (%s); retrying in %.2fs",
-                        attempt,
-                        self._max_attempts,
-                        url,
-                        exc,
-                        delay,
-                    )
-                    self._sleep(delay)
+            if attempt < self._max_attempts:
+                delay = self._backoff_base_seconds * (2 ** (attempt - 1))
+                logger.warning(
+                    "HTTP attempt %d/%d failed for %s (%s); retrying in %.2fs",
+                    attempt,
+                    self._max_attempts,
+                    url,
+                    last_error,
+                    delay,
+                )
+                self._sleep(delay)
         raise FeedFetchError(
             f"GET {url} failed after {self._max_attempts} attempts: {last_error}",
             attempts=self._max_attempts,

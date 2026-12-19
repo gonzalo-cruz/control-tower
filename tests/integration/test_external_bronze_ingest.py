@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +173,7 @@ def test_ingest_snapshot_mode_writes_three_delta_bronze_tables(
         "osrm_routes": OSRM_SNAPSHOT,
     }
     for feed_name, status in report.feeds.items():
+        assert status.ok is True
         assert status.row_count == expected_rows[feed_name]
         assert status.mode == "snapshot"
         assert status.requested_mode == "snapshot"
@@ -261,6 +263,7 @@ def test_ingest_live_mode_persists_snapshots_and_writes_delta(
         "osrm_routes": OSRM_SNAPSHOT,
     }
     for feed_name, status in report.feeds.items():
+        assert status.ok is True
         assert status.mode == "live"
         assert status.requested_mode == "live"
         assert status.degraded is False
@@ -302,6 +305,7 @@ def test_ingest_live_failure_falls_back_to_snapshots_and_marks_degraded(
     )
 
     for status in report.feeds.values():
+        assert status.ok is True
         assert status.requested_mode == "live"
         assert status.mode == "snapshot"
         assert status.degraded is True
@@ -317,3 +321,39 @@ def test_ingest_live_failure_falls_back_to_snapshots_and_marks_degraded(
     assert set(fuel_table.column("degraded").to_pylist()) == {True}
     assert set(weather_table.column("degraded").to_pylist()) == {True}
     assert set(osrm_table.column("degraded").to_pylist()) == {True}
+
+
+def test_ingest_isolates_one_failed_feed_and_writes_partial_bronze(
+    tmp_path: Path,
+) -> None:
+    snapshots = tmp_path / "snapshots"
+    shutil.copytree(SNAPSHOT_DIR, snapshots)
+    (snapshots / OSRM_SNAPSHOT).unlink()
+    settings = Settings(
+        delta_root=tmp_path / "delta",
+        external_feeds_mode="snapshot",
+    )
+
+    report = ingest_external_feeds(
+        settings,
+        mode="snapshot",
+        snapshot_dir=snapshots,
+        transport=httpx.MockTransport(_unexpected_network),
+    )
+
+    assert report.feeds["miteco_fuel_prices"].ok is True
+    assert report.feeds["miteco_fuel_prices"].row_count == 8
+    assert report.feeds["open_meteo_weather"].ok is True
+    assert report.feeds["open_meteo_weather"].row_count == 8
+    osrm_status = report.feeds["osrm_routes"]
+    assert osrm_status.ok is False
+    assert osrm_status.row_count == 0
+    assert osrm_status.mode is None
+    assert osrm_status.snapshot_sha256 is None
+    assert osrm_status.error is not None
+    assert "does not exist" in osrm_status.error
+
+    bronze_dir = tmp_path / "delta" / "bronze"
+    assert (bronze_dir / FUEL_TABLE / "_delta_log").is_dir()
+    assert (bronze_dir / WEATHER_TABLE / "_delta_log").is_dir()
+    assert not (bronze_dir / OSRM_TABLE).exists()

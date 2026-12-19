@@ -73,6 +73,15 @@ class BaseFeedClient[FeedT](ABC):
     ) -> tuple[FeedT, ...]:
         """Validate the raw upstream payload and emit normalized records."""
 
+    def _snapshot_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return the canonical payload persisted in fallback snapshots."""
+        return payload
+
+    def _snapshot_source_date(self, payload: dict[str, Any]) -> str | None:
+        """Return the optional source-date provenance label for the manifest."""
+        del payload
+        return None
+
     def fetch(self, mode: ExternalFeedsMode = "snapshot") -> FeedSnapshot[FeedT]:
         """Fetch in ``live`` mode with snapshot fallback, or offline snapshot."""
         if mode == "snapshot":
@@ -145,20 +154,23 @@ class BaseFeedClient[FeedT](ABC):
         source_url: str,
         fetched_at: datetime,
     ) -> SnapshotEntry:
+        snapshot_payload = self._snapshot_payload(payload)
+        source_date = self._snapshot_source_date(payload)
         if self._persist_snapshots:
             return write_snapshot(
                 snapshot_dir=self._snapshot_dir,
                 feed=self.feed_name,
                 filename=self.snapshot_filename,
-                payload=payload,
+                payload=snapshot_payload,
                 source_url=source_url,
                 fetched_at=fetched_at,
+                source_date=source_date,
             )
         envelope = SnapshotEnvelope(
             feed=self.feed_name,
             fetched_at=fetched_at,
             source_url=source_url,
-            payload=payload,
+            payload=snapshot_payload,
         )
         data = serialize_envelope(envelope)
         return SnapshotEntry(
@@ -168,6 +180,7 @@ class BaseFeedClient[FeedT](ABC):
             bytes=len(data),
             source_url=source_url,
             fetched_at=fetched_at,
+            source_date=source_date,
         )
 
     def _fetch_snapshot(

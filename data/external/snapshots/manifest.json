@@ -1,13 +1,13 @@
 {
   "snapshots": {
     "miteco_fuel_prices.json": {
-      "bytes": 3207586,
+      "bytes": 3205940,
       "feed": "miteco_fuel_prices",
-      "fetched_at": "2026-12-19T10:08:55.468672Z",
+      "fetched_at": "2026-12-19T10:20:16.220655Z",
       "filename": "miteco_fuel_prices.json",
-      "sha256": "b7659cb7ea27ef943f9935794db44b79832299a5e29e9d8cf501527c41f95201",
+      "sha256": "fdef00f985fbb6e4e56fb212b193f20a8ab208dff7382e91b880afbb65c31f78",
       "source_date": "2026-12-15",
-      "source_url": "https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/PreciosCarburantes/EstacionesTerrestresHist/FiltroProvincia/15-12-2026/{IDPROVINCIA}"
+      "source_url": "https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/PreciosCarburantes/EstacionesTerrestresHist/15-12-2026"
     },
     "open_meteo_weather.json": {
       "bytes": 39492,

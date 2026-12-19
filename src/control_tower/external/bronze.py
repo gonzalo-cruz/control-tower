@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from control_tower.config import Settings
 
+from .errors import ExternalFeedError
 from .miteco import MitecoFuelClient
 from .models import (
     ExternalFeedsMode,
@@ -114,13 +115,14 @@ class FeedBronzeStatus(BaseModel):
     feed: str
     table: str
     table_path: str
-    row_count: int
+    ok: bool = True
+    row_count: int = 0
     requested_mode: ExternalFeedsMode
-    mode: ExternalFeedsMode
-    degraded: bool
-    snapshot_sha256: str
-    source_url: str
-    fetched_at: datetime
+    mode: ExternalFeedsMode | None = None
+    degraded: bool = False
+    snapshot_sha256: str | None = None
+    source_url: str | None = None
+    fetched_at: datetime | None = None
     error: str | None = None
 
 
@@ -262,6 +264,7 @@ def _status(
         feed=feed,
         table=table,
         table_path=str(path),
+        ok=True,
         row_count=row_count,
         requested_mode=snapshot.requested_mode,
         mode=snapshot.mode,
@@ -270,6 +273,24 @@ def _status(
         source_url=snapshot.source_url,
         fetched_at=snapshot.fetched_at,
         error=snapshot.error,
+    )
+
+
+def _error_status(
+    *,
+    feed: str,
+    table: str,
+    path: Path,
+    requested_mode: ExternalFeedsMode,
+    error: str,
+) -> FeedBronzeStatus:
+    return FeedBronzeStatus(
+        feed=feed,
+        table=table,
+        table_path=str(path),
+        ok=False,
+        requested_mode=requested_mode,
+        error=error,
     )
 
 
@@ -284,7 +305,11 @@ def ingest_external_feeds(
     backoff_base_seconds: float = 0.25,
     sleep: Callable[[float], None] = time.sleep,
 ) -> BronzeIngestReport:
-    """Fetch MITECO/Open-Meteo/OSRM feeds and write Bronze Delta tables."""
+    """Fetch MITECO/Open-Meteo/OSRM feeds and write Bronze Delta tables.
+
+    Each feed is isolated: a failure in one feed is reported with ``ok=False``
+    while the remaining feeds are still ingested into Delta Bronze.
+    """
     requested_mode: ExternalFeedsMode = mode or settings.external_feeds_mode
     ingested_at = datetime.now(tz=UTC)
     bronze_dir = settings.delta_bronze_dir
@@ -302,46 +327,73 @@ def ingest_external_feeds(
     weather_client = OpenMeteoClient(**client_kwargs)
     osrm_client = OsrmRouteClient(**client_kwargs)
 
-    fuel_snapshot = fuel_client.fetch(requested_mode)
-    weather_snapshot = weather_client.fetch(requested_mode)
-    osrm_snapshot = osrm_client.fetch(requested_mode)
-
     fuel_path = bronze_dir / FUEL_TABLE
     weather_path = bronze_dir / WEATHER_TABLE
     osrm_path = bronze_dir / OSRM_TABLE
+    feeds: dict[str, FeedBronzeStatus] = {}
 
-    fuel_rows = _fuel_rows(fuel_snapshot, ingested_at=ingested_at)
-    weather_rows = _weather_rows(weather_snapshot, ingested_at=ingested_at)
-    osrm_rows = _osrm_rows(osrm_snapshot, ingested_at=ingested_at)
+    try:
+        fuel_snapshot = fuel_client.fetch(requested_mode)
+        fuel_rows = _fuel_rows(fuel_snapshot, ingested_at=ingested_at)
+        _write_table(fuel_path, fuel_rows, FUEL_SCHEMA)
+        feeds["miteco_fuel_prices"] = _status(
+            feed="miteco_fuel_prices",
+            table=FUEL_TABLE,
+            path=fuel_path,
+            snapshot=fuel_snapshot,
+            row_count=len(fuel_rows),
+        )
+    except ExternalFeedError as exc:
+        feeds["miteco_fuel_prices"] = _error_status(
+            feed="miteco_fuel_prices",
+            table=FUEL_TABLE,
+            path=fuel_path,
+            requested_mode=requested_mode,
+            error=str(exc),
+        )
 
-    _write_table(fuel_path, fuel_rows, FUEL_SCHEMA)
-    _write_table(weather_path, weather_rows, WEATHER_SCHEMA)
-    _write_table(osrm_path, osrm_rows, OSRM_SCHEMA)
+    try:
+        weather_snapshot = weather_client.fetch(requested_mode)
+        weather_rows = _weather_rows(weather_snapshot, ingested_at=ingested_at)
+        _write_table(weather_path, weather_rows, WEATHER_SCHEMA)
+        feeds["open_meteo_weather"] = _status(
+            feed="open_meteo_weather",
+            table=WEATHER_TABLE,
+            path=weather_path,
+            snapshot=weather_snapshot,
+            row_count=len(weather_rows),
+        )
+    except ExternalFeedError as exc:
+        feeds["open_meteo_weather"] = _error_status(
+            feed="open_meteo_weather",
+            table=WEATHER_TABLE,
+            path=weather_path,
+            requested_mode=requested_mode,
+            error=str(exc),
+        )
+
+    try:
+        osrm_snapshot = osrm_client.fetch(requested_mode)
+        osrm_rows = _osrm_rows(osrm_snapshot, ingested_at=ingested_at)
+        _write_table(osrm_path, osrm_rows, OSRM_SCHEMA)
+        feeds["osrm_routes"] = _status(
+            feed="osrm_routes",
+            table=OSRM_TABLE,
+            path=osrm_path,
+            snapshot=osrm_snapshot,
+            row_count=len(osrm_rows),
+        )
+    except ExternalFeedError as exc:
+        feeds["osrm_routes"] = _error_status(
+            feed="osrm_routes",
+            table=OSRM_TABLE,
+            path=osrm_path,
+            requested_mode=requested_mode,
+            error=str(exc),
+        )
 
     return BronzeIngestReport(
         ingested_at=ingested_at,
         bronze_dir=str(bronze_dir),
-        feeds={
-            "miteco_fuel_prices": _status(
-                feed="miteco_fuel_prices",
-                table=FUEL_TABLE,
-                path=fuel_path,
-                snapshot=fuel_snapshot,
-                row_count=len(fuel_rows),
-            ),
-            "open_meteo_weather": _status(
-                feed="open_meteo_weather",
-                table=WEATHER_TABLE,
-                path=weather_path,
-                snapshot=weather_snapshot,
-                row_count=len(weather_rows),
-            ),
-            "osrm_routes": _status(
-                feed="osrm_routes",
-                table=OSRM_TABLE,
-                path=osrm_path,
-                snapshot=osrm_snapshot,
-                row_count=len(osrm_rows),
-            ),
-        },
+        feeds=feeds,
     )

@@ -22,6 +22,10 @@ from .models import (
 )
 from .open_meteo import OpenMeteoClient
 from .osrm import OsrmRouteClient
+from .refresh import (
+    refresh_all_snapshots,
+    refresh_miteco_historical_snapshot,
+)
 from .snapshots import (
     DEFAULT_SNAPSHOT_DIR,
     SnapshotEntry,
@@ -54,6 +58,8 @@ __all__ = [
     "WeatherObservation",
     "ingest_external_feeds",
     "load_snapshot",
+    "refresh_all_snapshots",
+    "refresh_miteco_historical_snapshot",
     "verify_all_snapshots",
     "write_snapshot",
 ]

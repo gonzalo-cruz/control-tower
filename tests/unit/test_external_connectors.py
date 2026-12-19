@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -9,13 +11,17 @@ import httpx
 import pytest
 
 from control_tower.external.errors import (
+    ExternalFeedError,
     SnapshotIntegrityError,
     SnapshotNotFoundError,
 )
 from control_tower.external.miteco import (
+    PRIMARY_BASE_URL,
+    MitecoFuelClient,
+)
+from control_tower.external.miteco import (
     SNAPSHOT_FILENAME as MITECO_SNAPSHOT,
 )
-from control_tower.external.miteco import MitecoFuelClient
 from control_tower.external.nodes import IBERIAN_NODES
 from control_tower.external.open_meteo import (
     SNAPSHOT_FILENAME as WEATHER_SNAPSHOT,
@@ -25,6 +31,7 @@ from control_tower.external.osrm import (
     SNAPSHOT_FILENAME as OSRM_SNAPSHOT,
 )
 from control_tower.external.osrm import OsrmRouteClient
+from control_tower.external.refresh import refresh_miteco_historical_snapshot
 from control_tower.external.snapshots import (
     load_manifest,
     load_snapshot,
@@ -200,7 +207,23 @@ def test_miteco_live_mode_aggregates_and_persists_snapshot(
     assert by_province["30"].price_eur_per_l == pytest.approx(1.58)
     assert (tmp_path / MITECO_SNAPSHOT).exists()
     manifest = load_manifest(tmp_path)
-    assert manifest.snapshots[MITECO_SNAPSHOT].sha256 == snapshot.snapshot_sha256
+    entry = manifest.snapshots[MITECO_SNAPSHOT]
+    assert entry.sha256 == snapshot.snapshot_sha256
+    assert entry.source_date == "2026-12-19"
+    assert entry.source_url.endswith("/EstacionesTerrestres/")
+    envelope, _loaded = load_snapshot(
+        snapshot_dir=tmp_path, feed="miteco_fuel_prices", filename=MITECO_SNAPSHOT
+    )
+    assert set(envelope.payload["responses"]) == {
+        "13",
+        "21",
+        "28",
+        "30",
+        "43",
+        "46",
+        "48",
+        "50",
+    }
 
     offline = MitecoFuelClient(
         snapshot_dir=tmp_path,
@@ -467,3 +490,143 @@ def test_snapshot_tampering_and_missing_files_fail_closed(tmp_path: Path) -> Non
 
     with pytest.raises(SnapshotNotFoundError):
         load_snapshot(snapshot_dir=tmp_path, feed="demo", filename="missing.json")
+
+
+def test_corrupt_manifest_raises_declared_error_in_all_modes(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "manifest.json").write_text("{not-json", encoding="utf-8")
+    (tmp_path / MITECO_SNAPSHOT).write_text("placeholder", encoding="utf-8")
+
+    with pytest.raises(SnapshotIntegrityError, match="manifest"):
+        MitecoFuelClient(
+            snapshot_dir=tmp_path,
+            transport=httpx.MockTransport(_unexpected_network),
+        ).fetch("snapshot")
+
+    with pytest.raises(ExternalFeedError, match="manifest"):
+        MitecoFuelClient(
+            snapshot_dir=tmp_path,
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, json=_miteco_payload())
+            ),
+            backoff_base_seconds=0.0,
+        ).fetch("live")
+    assert (tmp_path / MITECO_SNAPSHOT).read_text(encoding="utf-8") == "placeholder"
+
+    with pytest.raises(ExternalFeedError, match="manifest"):
+        MitecoFuelClient(
+            snapshot_dir=tmp_path,
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(503, json={"error": "down"})
+            ),
+            max_attempts=1,
+            backoff_base_seconds=0.0,
+        ).fetch("live")
+
+
+def test_http_skips_retries_on_permanent_4xx_but_retries_429() -> None:
+    calls_404: list[str] = []
+
+    def not_found(request: httpx.Request) -> httpx.Response:
+        calls_404.append(str(request.url))
+        return httpx.Response(404, json={"error": "missing"})
+
+    client_404 = MitecoFuelClient(
+        snapshot_dir=SNAPSHOT_DIR,
+        transport=httpx.MockTransport(not_found),
+        max_attempts=3,
+        backoff_base_seconds=0.0,
+    )
+    snapshot_404 = client_404.fetch("live")
+    assert snapshot_404.mode == "snapshot"
+    assert snapshot_404.degraded is True
+    assert snapshot_404.attempts == 2
+    assert len(calls_404) == 2
+
+    calls_429: list[str] = []
+
+    def rate_limited(request: httpx.Request) -> httpx.Response:
+        calls_429.append(str(request.url))
+        return httpx.Response(429, json={"error": "slow down"})
+
+    client_429 = MitecoFuelClient(
+        base_urls=(PRIMARY_BASE_URL,),
+        snapshot_dir=SNAPSHOT_DIR,
+        transport=httpx.MockTransport(rate_limited),
+        max_attempts=3,
+        backoff_base_seconds=0.0,
+    )
+    snapshot_429 = client_429.fetch("live")
+    assert snapshot_429.mode == "snapshot"
+    assert snapshot_429.degraded is True
+    assert snapshot_429.attempts == 3
+    assert len(calls_429) == 3
+
+
+def test_refresh_miteco_historical_snapshot_is_reproducible(
+    tmp_path: Path,
+) -> None:
+    historical = _miteco_payload()
+    historical["Fecha"] = "15/12/2026 0:00:00"
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json=historical)
+
+    fixed_time = datetime(2026, 12, 19, 10, 0, tzinfo=UTC)
+    first = refresh_miteco_historical_snapshot(
+        snapshot_dir=tmp_path,
+        source_date="2026-12-15",
+        transport=httpx.MockTransport(handler),
+        backoff_base_seconds=0.0,
+        fetched_at=fixed_time,
+    )
+    second = refresh_miteco_historical_snapshot(
+        snapshot_dir=tmp_path,
+        source_date="2026-12-15",
+        transport=httpx.MockTransport(handler),
+        backoff_base_seconds=0.0,
+        fetched_at=fixed_time,
+    )
+
+    assert first.sha256 == second.sha256
+    assert first.source_date == "2026-12-15"
+    assert first.source_url == (
+        f"{PRIMARY_BASE_URL}/EstacionesTerrestresHist/15-12-2026"
+    )
+    assert "{" not in first.source_url
+    assert all("/EstacionesTerrestresHist/15-12-2026" in url for url in seen_urls)
+    envelope, _entry = load_snapshot(
+        snapshot_dir=tmp_path,
+        feed="miteco_fuel_prices",
+        filename=MITECO_SNAPSHOT,
+    )
+    assert len(envelope.payload["responses"]) == 8
+    snapshot = MitecoFuelClient(
+        snapshot_dir=tmp_path,
+        transport=httpx.MockTransport(_unexpected_network),
+    ).fetch("snapshot")
+    assert len(snapshot.records) == 8
+    assert snapshot.records[0].observed_at == datetime(2026, 12, 14, 23, 0, tzinfo=UTC)
+
+
+def test_write_snapshot_serializes_concurrent_manifest_updates(
+    tmp_path: Path,
+) -> None:
+    def write_one(index: int) -> str:
+        entry = write_snapshot(
+            snapshot_dir=tmp_path,
+            feed=f"demo-{index}",
+            filename=f"demo-{index}.json",
+            payload={"index": index},
+            source_url=f"https://example.invalid/demo/{index}",
+        )
+        return entry.filename
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        filenames = list(pool.map(write_one, range(4)))
+
+    manifest = load_manifest(tmp_path)
+    assert set(manifest.snapshots) == set(filenames)
