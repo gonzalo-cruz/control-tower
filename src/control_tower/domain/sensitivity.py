@@ -5,17 +5,22 @@ and irreducible conflicting constraint sets (IIS) from ``INFEASIBLE``
 problems using pure Python and ``OR-Tools`` (``GLOP`` simplex LP with exact
 MILP fallback for purely combinatorial ADR/rail-lot conflicts).
 
-* **Feasible plans (``extract_shadow_prices``):** Fixes the incumbent integer
-  decisions from ``SolutionPlan`` (active rail lots, ADR slot occupancy, and
-  late/cliff flags when backlog is present), solves the restricted LP with
+* **Feasible plans (``extract_shadow_prices``):** Fixes active rail lots and
+  late/cliff backlog structure from ``SolutionPlan``, locks ADR segregation
+  on occupied ``(edge, bucket)`` slots (unused lanes remain relaxed in the ADR
+  dimension, so duals remain valid lower bounds), solves the restricted LP with
   ``GLOP``, records raw simplex dual multipliers (EUR/unit), and checks
   directional right-hand-side savings on top candidates so dual degeneracy
   never inflates bottleneck rankings.
-* **Infeasible problems (``extract_iis``):** Solves a time-expanded elastic
-  relaxation LP to compute exact ``(SKU, bucket)`` tonnage shortfalls, then
-  runs a deterministic deletion filter over disruptions, operator bans,
-  weather closures, and (for LP-feasible integer conflicts) ADR/rail-lot
-  rules to guarantee a minimal irreducible subsystem (IIS).
+* **Infeasible problems (``extract_iis``):** Short-circuits the elastic LP when
+  ``allow_final_backlog=True`` (backlog absorbs unmet demand by construction),
+  otherwise solves a time-expanded elastic relaxation LP to compute minimum
+  ``SKU`` shortfall totals (with a small monotone penalty concentrating
+  depletion into later ``T+NNh`` buckets), then runs a deterministic deletion
+  filter over disruptions, operator bans, weather closures (grouped under
+  ``WEATHER-SEA-CLOSURE``), and — using status-aware MILP checks so timeouts
+  never drop necessary constraints — ADR/rail-lot rules for LP-feasible
+  combinatorial conflicts.
 """
 
 from __future__ import annotations
@@ -35,7 +40,11 @@ from .models import (
     SolverProblem,
     TransportMode,
 )
-from .solver import compute_edge_bucket_capacity, solve_single
+from .solver import (
+    compute_edge_bucket_capacity,
+    solve_pareto_frontier,
+    solve_single,
+)
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 _LP_BACKEND = "GLOP"
@@ -439,11 +448,13 @@ def extract_shadow_prices(
 ) -> SensitivityReport:
     """Extract marginal dual shadow prices (EUR/unit) for a feasible plan.
 
-    Fixes integer choices from ``plan`` (active rail lots, ADR slot occupancy,
-    and customer late/cliff indicators when delay is present) and solves the
-    restricted LP with ``GLOP``. Positive ``shadow_price_eur_per_unit`` on
-    capacity, rail min-lot, supply, closure, or ADR rows equals the marginal
-    EUR saved by relaxing that constraint by one unit.
+    Fixes active rail lots and customer late/cliff structure from ``plan`` and
+    locks ADR segregation on ``(edge, bucket)`` slots occupied by the incumbent
+    (unused lanes stay relaxed in the ADR dimension, so duals are valid lower
+    bounds). Solves the restricted LP with ``GLOP``. Positive
+    ``shadow_price_eur_per_unit`` on capacity, rail min-lot, supply, closure,
+    or ADR rows equals the marginal EUR saved by relaxing that constraint by
+    one unit.
     """
     t0 = time.perf_counter()
     ctx = _build_sens_context(problem)
@@ -992,16 +1003,35 @@ def _with_active_constraints(
 def extract_iis(
     problem: SolverProblem,
     *,
-    max_milp_time_ms: int = 800,
+    max_milp_time_ms: int = 1500,
 ) -> IISConflict | None:
     """Compute minimal IIS and elastic ``(SKU, bucket)`` shortfalls if infeasible.
 
-    Returns ``None`` if ``problem`` is feasible. Uses the fast ``GLOP`` elastic
-    relaxation LP for supply/capacity/lead-time infeasibilities (e.g. S4) and
-    falls back to exact MILP feasibility checks when only combinatorial ADR
-    segregation or rail minimum-lot constraints conflict.
+    Returns ``None`` if ``problem`` is feasible (or if the MILP status oracle
+    cannot prove infeasibility due to ``TIMEOUT``/``ERROR``).
+
+    Universe semantics:
+    * Candidate constraints are active disruptions, unlifted operator
+      constraints, weather-closed SEA lanes (grouped into one synthetic
+      ``WEATHER-SEA-CLOSURE`` id), and — for LP-feasible integer conflicts —
+      ``ADR-SEGREGATION`` and ``RAIL-MIN-LOTS``.
+    * When ``allow_final_backlog=True``, demand deficits are absorbed by final
+      backlog by construction, so the elastic shortfall LP is skipped and only
+      status-aware MILP infeasibility is checked.
+    * In the elastic LP, SKU totals (``shortfall_by_sku_t``) are canonical
+      minimums; per-bucket splits (``shortfall_by_sku_bucket``) concentrate
+      depletion into later ``T+NNh`` buckets via a small monotone penalty.
+    * If no relaxable disruption/operator/weather constraint exists (data-only
+      shortfall), ``constraint_ids`` and ``relaxation_candidates`` are empty
+      and ``explanation`` notes that added supply or capacity is required.
     """
-    lp_feasible, entries, by_sku, by_sku_bucket = _solve_elastic_lp(problem)
+    if problem.allow_final_backlog:
+        lp_feasible = True
+        entries: tuple[ElasticShortfall, ...] = ()
+        by_sku: dict[str, float] = {}
+        by_sku_bucket: dict[str, dict[str, float]] = {}
+    else:
+        lp_feasible, entries, by_sku, by_sku_bucket = _solve_elastic_lp(problem)
 
     waived_lifted = {
         cid for waiver in problem.waivers for cid in waiver.lifted_constraint_ids
@@ -1037,11 +1067,18 @@ def extract_iis(
         sku_summary = ", ".join(
             f"{sku}: -{gap:.2f}t" for sku, gap in sorted(by_sku.items())
         )
-        explanation = (
-            f"Minimal conflicting set ({', '.join(iis_ids)}) causes "
-            f"{total_shortfall:.2f}t unmet demand ({sku_summary}). "
-            "Lifting any single constraint in the IIS restores LP feasibility."
-        )
+        if iis_ids:
+            explanation = (
+                f"Minimal conflicting set ({', '.join(iis_ids)}) causes "
+                f"{total_shortfall:.2f}t unmet demand ({sku_summary}). "
+                "Lifting any single constraint in the IIS restores LP feasibility."
+            )
+        else:
+            explanation = (
+                "Structural supply/capacity shortfall with no active disruption, "
+                f"operator, or weather constraints: {total_shortfall:.2f}t unmet "
+                f"demand ({sku_summary}). Adding supply or lane capacity is required."
+            )
         return IISConflict(
             constraint_ids=iis_ids,
             constraint_kinds={cid: kind_map[cid] for cid in iis_ids},
@@ -1053,11 +1090,13 @@ def extract_iis(
             explanation=explanation,
         )
 
-    # Continuous LP is feasible; check whether combinatorial rules make MILP infeasible.
+    # Continuous LP is feasible (or backlog is allowed); use status-aware MILP
+    # checks so TIMEOUT/ERROR is never conflated with proven INFEASIBLE.
     probe_prob = problem.model_copy(
-        update={"max_solve_time_ms": max(200, max_milp_time_ms)}
+        update={"max_solve_time_ms": max(1500, max_milp_time_ms)}
     )
-    if solve_single(probe_prob, anchor="MIN_COST") is not None:
+    initial_status = solve_pareto_frontier(probe_prob, max_points=4).status
+    if initial_status != "INFEASIBLE":
         return None
 
     comb_ids = list(all_ids)
@@ -1069,17 +1108,29 @@ def extract_iis(
         comb_ids.append(_RAIL_MIN_LOT_ID)
 
     kept_comb = list(comb_ids)
+    unverified_probe = False
     for candidate in comb_ids:
         trial = frozenset(cid for cid in kept_comb if cid != candidate)
         trial_prob = _with_active_constraints(probe_prob, trial)
-        if solve_single(trial_prob, anchor="MIN_COST") is None:
+        trial_status = solve_pareto_frontier(trial_prob, max_points=4).status
+        if trial_status == "INFEASIBLE":
             kept_comb = [cid for cid in kept_comb if cid != candidate]
+        elif trial_status not in {"OPTIMAL", "FEASIBLE"}:
+            # Conservative soundness: keep candidate if probe did not prove status.
+            unverified_probe = True
     iis_ids = tuple(sorted(kept_comb))
-    explanation = (
-        f"Continuous flow LP is feasible, but combinatorial rules in minimal IIS "
-        f"({', '.join(iis_ids)}) make the MILP infeasible. Relaxing any single "
-        "member restores feasibility."
-    )
+    if unverified_probe:
+        explanation = (
+            f"Continuous flow LP is feasible, but MILP conflict set "
+            f"({', '.join(iis_ids)}) is infeasible. One or more relaxation "
+            "probes timed out, so this set may be a superset of a minimal IIS."
+        )
+    else:
+        explanation = (
+            f"Continuous flow LP is feasible, but combinatorial rules in minimal IIS "
+            f"({', '.join(iis_ids)}) make the MILP infeasible. Relaxing any single "
+            "member restores feasibility."
+        )
     return IISConflict(
         constraint_ids=iis_ids,
         constraint_kinds={cid: kind_map[cid] for cid in iis_ids},
