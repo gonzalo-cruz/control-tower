@@ -1,1 +1,1 @@
-"""LangGraph orchestration package (Phase 2 closed-loop control tower)."""
+"""Closed-loop neuro-symbolic LangGraph package (D6, D17)."""
