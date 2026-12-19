@@ -7,10 +7,11 @@
 # domain purity or broken builds; those must fail here first.
 set -euo pipefail
 
-# Always run from the repo root so the gate covers the whole tree even when
-# invoked from a subdirectory (e.g. `bash ../../scripts/verify.sh`).
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-cd "${SCRIPT_DIR}/.."
+# Always run from the active git repo/worktree root so the gate covers the
+# whole tree both when invoked from a subdirectory (e.g. `bash ../../scripts/verify.sh`)
+# and when copied to a temp script in /tmp by kanvas-dispatch.py.
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd))"
+cd "${REPO_ROOT}"
 
 echo "== verify: ruff check =="
 uv run ruff check .
