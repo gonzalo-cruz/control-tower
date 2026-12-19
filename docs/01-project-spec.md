@@ -1,7 +1,7 @@
 # 01 — Project Specification: Iberian Supply Chain Disruption Control Tower (v2.0)
 
 **Status:** Active (v2.0 specification refined 2026-12-19)  
-**Target budget:** ~238 h across `F0`–`F6` (52 Kanvas tasks: 36 `worker:tier1`, 9 `worker:tier2`, 7 human `Gates`)
+**Target budget:** ~238 h across `F0`–`F6` (52 Kanvas tasks: 32 `worker:tier1`, 8 `worker:tier2`, 5 `Designer`, 7 human `Gates`)
 
 > **One-line story:** *"Live Iberian telemetry triggers a 72-hour cascade; LLMs audit multi-document contracts; a multi-period MILP exposes binding bottlenecks and unlocks legal waivers with solver-proven ROI; the operator scrubs the counterfactual on a 2.5D map of Spain and approves an atomic SQL diff + legal notice before touching the ERP."*
 
