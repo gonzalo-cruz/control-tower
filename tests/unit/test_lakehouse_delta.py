@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import logging
+import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
+from control_tower.lakehouse import dirty_injector as dirty_injector_module
 from control_tower.lakehouse.delta_io import (
     DeltaVersionError,
     delta_log_versions,
@@ -17,12 +20,15 @@ from control_tower.lakehouse.delta_io import (
     read_table_version,
     table_version,
     write_table_version,
+    write_versioned_tables,
 )
 from control_tower.lakehouse.dirty_injector import (
     BRONZE_TABLES,
     EXTERNAL_TABLES,
+    _apply_corrupt_record,
     build_bronze_history,
     canonical_schema_faults,
+    main,
 )
 from control_tower.synthetic.generator import SyntheticDataset, generate_dataset
 
@@ -268,8 +274,13 @@ def test_version_as_of_recovers_clean_state_before_v2_corruption(
 
     dgt_path = table_path.parent / "external_dgt_incidents_raw"
     assert read_table_version(dgt_path, version=0).num_rows == 0
-    assert read_table_version(dgt_path, version=1).num_rows == 2
-    assert read_table_version(dgt_path, version=2).num_rows == 4
+    v1_dgt = read_table_version(dgt_path, version=1).to_pylist()
+    v2_dgt = read_table_version(dgt_path, version=2).to_pylist()
+    assert len(v1_dgt) == 2
+    assert len(v2_dgt) == 4
+    assert len({row["snapshot_sha256"] for row in v1_dgt}) == 1
+    assert len({row["snapshot_sha256"] for row in v2_dgt}) == 1
+    assert v1_dgt[0]["snapshot_sha256"] != v2_dgt[0]["snapshot_sha256"]
 
 
 def test_delta_version_diffs_are_meaningful_and_exact(bronze_dir: Path) -> None:
@@ -351,3 +362,159 @@ def test_bronze_history_is_deterministic_across_runs(
             left = read_table_version(first_dir / table_name, version=version)
             right = read_table_version(second_dir / table_name, version=version)
             assert left.to_pylist() == right.to_pylist()
+
+
+def test_delta_writer_lock_serializes_concurrent_commits(tmp_path: Path) -> None:
+    table_path = tmp_path / "probe"
+    write_table_version(table_path, pa.table({"id": [0]}), expected_version=0)
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+
+    def _writer(value: int) -> None:
+        barrier.wait()
+        try:
+            write_table_version(
+                table_path,
+                pa.table({"id": [value]}),
+                expected_version=1,
+            )
+        except DeltaVersionError:
+            outcomes.append(f"rejected-{value}")
+        else:
+            outcomes.append(f"committed-{value}")
+
+    threads = [threading.Thread(target=_writer, args=(value,)) for value in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(outcomes) == 2
+    assert sum(outcome.startswith("committed-") for outcome in outcomes) == 1
+    assert sum(outcome.startswith("rejected-") for outcome in outcomes) == 1
+    assert delta_log_versions(table_path) == (0, 1)
+
+
+def test_failed_build_is_atomic_and_preserves_existing_lakehouse(
+    tmp_path: Path,
+    dataset: SyntheticDataset,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "bronze"
+
+    def _fail_on_v1(
+        bronze_dir: Path,
+        tables: dict[str, pa.Table],
+        *,
+        expected_version: int,
+    ) -> tuple[object, ...]:
+        if expected_version == 1:
+            raise RuntimeError("simulated mid-version failure")
+        return write_versioned_tables(
+            bronze_dir, tables, expected_version=expected_version
+        )
+
+    monkeypatch.setattr(dirty_injector_module, "write_versioned_tables", _fail_on_v1)
+    with pytest.raises(RuntimeError, match="simulated mid-version failure"):
+        build_bronze_history(target, dataset=dataset)
+    assert not target.exists()
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.undo()
+    build_bronze_history(target, dataset=dataset)
+    original_checksum = _snapshot_digest(target)
+
+    monkeypatch.setattr(dirty_injector_module, "write_versioned_tables", _fail_on_v1)
+    with pytest.raises(RuntimeError, match="simulated mid-version failure"):
+        build_bronze_history(target, dataset=dataset, overwrite=True)
+    assert _snapshot_digest(target) == original_checksum
+    assert {entry.name for entry in tmp_path.iterdir()} == {"bronze"}
+
+
+def _snapshot_digest(bronze_dir: Path) -> str:
+    payload = {
+        table_name: {
+            version: read_table_version(
+                bronze_dir / table_name, version=version
+            ).to_pylist()
+            for version in (0, 1, 2)
+        }
+        for table_name in BRONZE_TABLES
+    }
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+def test_cli_builds_lakehouse_and_force_replaces_poisoned_state(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    delta_root = tmp_path / "delta"
+    bronze_dir = delta_root / "bronze"
+    caplog.set_level(logging.INFO)
+
+    assert main(["--delta-root", str(delta_root)]) == 0
+    for table_name in BRONZE_TABLES:
+        assert delta_log_versions(bronze_dir / table_name) == (0, 1, 2)
+    assert any(
+        "Built Bronze lakehouse" in record.getMessage() for record in caplog.records
+    )
+
+    # Re-running without --force fails cleanly and leaves the lakehouse intact.
+    checksum = _snapshot_digest(bronze_dir)
+    assert main(["--delta-root", str(delta_root)]) == 1
+    assert _snapshot_digest(bronze_dir) == checksum
+
+    # Simulate a poisoned/partial lakehouse and recover atomically with --force.
+    poisoned_dir = tmp_path / "poisoned"
+    poisoned_bronze = poisoned_dir / "bronze"
+    write_table_version(
+        poisoned_bronze / "erp_orders_raw",
+        pa.table({"order_id": ["PARTIAL"]}),
+        expected_version=0,
+    )
+    assert main(["--delta-root", str(poisoned_dir)]) == 1
+    assert delta_log_versions(poisoned_bronze / "erp_orders_raw") == (0,)
+    assert main(["--delta-root", str(poisoned_dir), "--force"]) == 0
+    for table_name in BRONZE_TABLES:
+        assert delta_log_versions(poisoned_bronze / table_name) == (0, 1, 2)
+
+
+def test_corrupt_record_guards_table_rule_and_mode_detail() -> None:
+    erp_rows: dict[str, list[dict[str, object]]] = {
+        "erp_orders_raw": [{"order_id": "ORD-1", "customer_id": "CUST-1"}],
+        "erp_inventory_raw": [
+            {
+                "node_id": "TERM-PUE",
+                "sku_id": "PP-HOMO-25",
+                "quantity_t": 10.0,
+                "reserved_t": 0.0,
+            }
+        ],
+        "erp_shipments_raw": [
+            {
+                "shipment_id": "SHP-1",
+                "mode": "TRUCK",
+                "depart_at": datetime(2027, 1, 1, tzinfo=UTC),
+                "eta_at": datetime(2027, 1, 2, tzinfo=UTC),
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="expects source_table='inventory'"):
+        _apply_corrupt_record(
+            erp_rows,
+            source_table="orders",
+            record_pk="TERM-PUE:PP-HOMO-25",
+            rejection_rule="negative_stock",
+            corrupt_value=-450.0,
+            detail="quantity_t=-450 t is below zero",
+        )
+    with pytest.raises(ValueError, match="invalid_enum_mode detail"):
+        _apply_corrupt_record(
+            erp_rows,
+            source_table="shipments",
+            record_pk="SHP-1",
+            rejection_rule="invalid_enum_mode",
+            corrupt_value=None,
+            detail="mode detail removed by generator refactor",
+        )
+    assert erp_rows["erp_shipments_raw"][0]["mode"] == "TRUCK"

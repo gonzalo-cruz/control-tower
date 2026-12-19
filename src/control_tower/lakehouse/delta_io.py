@@ -9,10 +9,12 @@ recomputing upstream data.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
@@ -76,6 +78,20 @@ def table_version(table_path: Path) -> int:
     return versions[-1]
 
 
+@contextmanager
+def _table_write_lock(table_path: Path) -> Iterator[None]:
+    """Serialize check-then-commit writers for one Delta table."""
+    log_dir = table_path / "_delta_log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = log_dir / ".write.lock"
+    with lock_path.open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def write_table_version(
     table_path: Path,
     table: pa.Table,
@@ -102,33 +118,34 @@ def write_table_version(
         raise DeltaVersionError(
             f"Expected version must be non-negative, got {expected_version}"
         )
-    current = delta_log_versions(table_path)
-    current_latest = current[-1] if current else None
-    if current_latest is None:
-        if expected_version != 0:
-            raise DeltaVersionError(
-                f"Cannot write v{expected_version} to empty table {table_path}; "
-                "expected v0"
-            )
-    elif expected_version != current_latest + 1:
-        raise DeltaVersionError(
-            f"Cannot write v{expected_version} to {table_path}; "
-            f"current version is v{current_latest} (expected "
-            f"v{current_latest + 1})"
-        )
-
     table_path.mkdir(parents=True, exist_ok=True)
-    write_deltalake(
-        str(table_path),
-        table,
-        mode="overwrite",
-    )
-    actual = table_version(table_path)
-    if actual != expected_version:
-        raise DeltaVersionError(
-            f"Delta commit at {table_path} produced v{actual}, "
-            f"expected v{expected_version}"
+    with _table_write_lock(table_path):
+        current = delta_log_versions(table_path)
+        current_latest = current[-1] if current else None
+        if current_latest is None:
+            if expected_version != 0:
+                raise DeltaVersionError(
+                    f"Cannot write v{expected_version} to empty table "
+                    f"{table_path}; expected v0"
+                )
+        elif expected_version != current_latest + 1:
+            raise DeltaVersionError(
+                f"Cannot write v{expected_version} to {table_path}; "
+                f"current version is v{current_latest} (expected "
+                f"v{current_latest + 1})"
+            )
+
+        write_deltalake(
+            str(table_path),
+            table,
+            mode="overwrite",
         )
+        actual = table_version(table_path)
+        if actual != expected_version:
+            raise DeltaVersionError(
+                f"Delta commit at {table_path} produced v{actual}, "
+                f"expected v{expected_version}"
+            )
     log_file = table_path / "_delta_log" / f"{expected_version:020d}.json"
     return DeltaCommit(
         table_name=table_name or table_path.name,

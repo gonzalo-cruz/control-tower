@@ -22,6 +22,8 @@ import json
 import logging
 import math
 import re
+import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -512,9 +514,10 @@ def _dgt_row(
     record_pk: str,
     situation_id: str | None,
     raw_xml: str,
+    snapshot_sha256: str,
     base_time: datetime,
 ) -> Row:
-    """Build one raw DGT DATEX II Bronze row with its raw XML digest."""
+    """Build one raw DGT DATEX II Bronze row with feed-level provenance."""
     return {
         "record_pk": record_pk,
         "situation_id": situation_id,
@@ -525,7 +528,7 @@ def _dgt_row(
         "requested_mode": "snapshot",
         "fetch_mode": "snapshot",
         "degraded": False,
-        "snapshot_sha256": _sha256_text(raw_xml),
+        "snapshot_sha256": snapshot_sha256,
         "fetched_at": base_time,
         "ingested_at": base_time,
     }
@@ -688,17 +691,21 @@ def build_external_fixture_rows(base_time: datetime) -> dict[str, list[Row]]:
         "<longitude>-0.228</longitude></pointCoordinates></situationRecord>"
         "</situationRecord>"
     )
+    dgt_valid_raws = [dgt_valid_xml, dgt_valid_xml_2]
+    dgt_snapshot_sha = _sha256_text(_canonical_json(dgt_valid_raws))
     dgt_rows: list[Row] = [
         _dgt_row(
             record_pk="DGT-SNAP-001",
             situation_id="DGT-SIT-001",
             raw_xml=dgt_valid_xml,
+            snapshot_sha256=dgt_snapshot_sha,
             base_time=base_time,
         ),
         _dgt_row(
             record_pk="DGT-SNAP-002",
             situation_id="DGT-SIT-002",
             raw_xml=dgt_valid_xml_2,
+            snapshot_sha256=dgt_snapshot_sha,
             base_time=base_time,
         ),
     ]
@@ -763,6 +770,16 @@ def _split_record_pk(record_pk: str) -> tuple[str, str]:
     return left, right
 
 
+_RULE_SOURCE_TABLES: dict[str, str] = {
+    "negative_stock": "inventory",
+    "duplicate_primary_key": "orders",
+    "null_required_field": "orders",
+    "invalid_enum_mode": "shipments",
+    "negative_reserved": "inventory",
+    "eta_before_depart": "shipments",
+}
+
+
 def _apply_corrupt_record(
     erp_rows: dict[str, list[Row]],
     *,
@@ -773,6 +790,17 @@ def _apply_corrupt_record(
     detail: str,
 ) -> None:
     """Apply one ground-truth corruption rule in place to copied ERP rows."""
+    expected_table = _RULE_SOURCE_TABLES.get(rejection_rule)
+    if expected_table is None:
+        raise ValueError(
+            f"Unsupported corrupt record rule {rejection_rule!r} for "
+            f"{source_table}/{record_pk}"
+        )
+    if source_table != expected_table:
+        raise ValueError(
+            f"Rule {rejection_rule!r} expects source_table={expected_table!r}, "
+            f"got {source_table!r} for {record_pk}"
+        )
     orders = erp_rows["erp_orders_raw"]
     inventory = erp_rows["erp_inventory_raw"]
     shipments = erp_rows["erp_shipments_raw"]
@@ -797,7 +825,11 @@ def _apply_corrupt_record(
     if rejection_rule == "invalid_enum_mode":
         row = _find_row(shipments, shipment_id=record_pk)
         match = re.search(r"mode='([^']+)'", detail)
-        row["mode"] = match.group(1) if match else "AIR"
+        if match is None:
+            raise ValueError(
+                f"invalid_enum_mode detail for {record_pk} lacks mode='...': {detail!r}"
+            )
+        row["mode"] = match.group(1)
         return
     if rejection_rule == "negative_reserved":
         node_id, sku_id = _split_record_pk(record_pk)
@@ -813,10 +845,7 @@ def _apply_corrupt_record(
             )
         row["eta_at"] = depart_at - timedelta(hours=2)
         return
-    raise ValueError(
-        f"Unsupported corrupt record rule {rejection_rule!r} for "
-        f"{source_table}/{record_pk}"
-    )
+    raise AssertionError(f"Unhandled corrupt record rule {rejection_rule!r}")
 
 
 def _apply_schema_drift(
@@ -906,20 +935,32 @@ def inject_bronze_dirt(
     base_time = dgt_rows[0]["fetched_at"]
     if not isinstance(base_time, datetime):
         raise TypeError(f"DGT fetched_at must be datetime, got {base_time!r}")
+    malformed_payloads: list[tuple[str, str, str]] = []
     for xml_spec in schema_faults.malformed_dgt_xml_records:
         raw_xml = _malformed_dgt_xml(xml_spec.record_pk, xml_spec.rejection_rule)
-        dgt_rows.append(
-            _dgt_row(
-                record_pk=xml_spec.record_pk,
-                situation_id=None,
-                raw_xml=raw_xml,
-                base_time=base_time,
-            )
+        malformed_payloads.append(
+            (xml_spec.record_pk, xml_spec.rejection_rule, raw_xml)
         )
         injected_malformed.append(
             InjectedMalformedXmlRow(
                 record_pk=xml_spec.record_pk,
                 rejection_rule=xml_spec.rejection_rule,
+            )
+        )
+    feed_raw_xmls = [str(row["raw_xml"]) for row in dgt_rows] + [
+        raw_xml for _, _, raw_xml in malformed_payloads
+    ]
+    feed_snapshot_sha = _sha256_text(_canonical_json(feed_raw_xmls))
+    for row in dgt_rows:
+        row["snapshot_sha256"] = feed_snapshot_sha
+    for record_pk, _, raw_xml in malformed_payloads:
+        dgt_rows.append(
+            _dgt_row(
+                record_pk=record_pk,
+                situation_id=None,
+                raw_xml=raw_xml,
+                snapshot_sha256=feed_snapshot_sha,
+                base_time=base_time,
             )
         )
 
@@ -958,8 +999,22 @@ def build_bronze_history(
     bronze_dir: Path,
     *,
     dataset: SyntheticDataset | None = None,
+    overwrite: bool = False,
 ) -> BronzeHistoryResult:
-    """Build Bronze raw tables and commit explicit v0, v1 and v2 Delta versions."""
+    """Build Bronze raw tables and commit explicit v0, v1 and v2 Delta versions.
+
+    All commits are written into a sibling staging directory and swapped into
+    place only after every table reaches ``v2``. A failed or interrupted build
+    therefore never leaves mixed table versions, and an existing lakehouse can
+    be replaced intentionally with ``overwrite=True`` (CLI ``--force``).
+    """
+    target = Path(bronze_dir)
+    if target.exists() and any(target.iterdir()) and not overwrite:
+        raise FileExistsError(
+            f"Bronze lakehouse already exists at {target}; pass overwrite=True "
+            "or rerun the CLI with --force"
+        )
+
     resolved = dataset if dataset is not None else generate_dataset()
     schema_faults = canonical_schema_faults(resolved)
     base_time = resolved.erp_baseline.base_time
@@ -979,24 +1034,61 @@ def build_bronze_history(
         2: _tables_for_version(dirty_erp, dirty_external),
     }
 
-    commits: list[DeltaCommit] = []
-    row_counts: dict[int, dict[str, int]] = {}
-    for version in (0, 1, 2):
-        version_tables = snapshots[version]
-        row_counts[version] = {
-            name: version_tables[name].num_rows for name in sorted(version_tables)
-        }
-        commits.extend(
-            write_versioned_tables(
-                bronze_dir,
-                version_tables,
-                expected_version=version,
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.build-", dir=target.parent))
+    try:
+        staging_commits: list[DeltaCommit] = []
+        row_counts: dict[int, dict[str, int]] = {}
+        for version in (0, 1, 2):
+            version_tables = snapshots[version]
+            row_counts[version] = {
+                name: version_tables[name].num_rows for name in sorted(version_tables)
+            }
+            staging_commits.extend(
+                write_versioned_tables(
+                    staging,
+                    version_tables,
+                    expected_version=version,
+                )
             )
-        )
 
+        backup: Path | None = None
+        try:
+            if target.exists():
+                backup = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".{target.name}.backup-", dir=target.parent
+                    )
+                )
+                backup.rmdir()
+                target.rename(backup)
+            staging.rename(target)
+        except Exception:
+            if backup is not None and backup.exists() and not target.exists():
+                backup.rename(target)
+            raise
+        if backup is not None:
+            shutil.rmtree(backup)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    final_commits = tuple(
+        DeltaCommit(
+            table_name=commit.table_name,
+            version=commit.version,
+            table_path=str(target / commit.table_name),
+            log_file=str(
+                target / commit.table_name / "_delta_log" / Path(commit.log_file).name
+            ),
+            row_count=commit.row_count,
+        )
+        for commit in staging_commits
+    )
     return BronzeHistoryResult(
-        bronze_dir=bronze_dir,
-        commits=tuple(commits),
+        bronze_dir=target,
+        commits=final_commits,
         dirty_report=report,
         row_counts=row_counts,
     )
@@ -1013,8 +1105,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=Path("data/delta"),
         help="Delta lake root; Bronze tables are written under <root>/bronze.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Atomically replace an existing Bronze lakehouse.",
+    )
     args = parser.parse_args(argv)
-    result = build_bronze_history(args.delta_root / "bronze")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        result = build_bronze_history(
+            args.delta_root / "bronze",
+            overwrite=args.force,
+        )
+    except FileExistsError as exc:
+        logger.error("%s", exc)
+        return 1
     logger.info(
         "Built Bronze lakehouse at %s (%d commits, quarantined=%d)",
         result.bronze_dir,
