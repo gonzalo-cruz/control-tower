@@ -685,6 +685,17 @@ def verify_plan(problem: SolverProblem, plan: SolutionPlan) -> VerificationRepor
                     plan_id=plan_id,
                 )
             )
+        if not 0 <= flow.arrival_bucket < bucket_count:
+            issues.append(
+                _issue(
+                    "flow_arrival_out_of_horizon",
+                    f"Flow on {flow.edge_id} arrives at bucket "
+                    f"{flow.arrival_bucket} outside [0, {bucket_count})",
+                    entity_id=flow.edge_id,
+                    bucket_index=flow.bucket_index,
+                    plan_id=plan_id,
+                )
+            )
         source_node = node_by_id.get(edge.source_node_id)
         if source_node is not None and source_node.node_type == "customer":
             issues.append(
@@ -692,6 +703,22 @@ def verify_plan(problem: SolverProblem, plan: SolutionPlan) -> VerificationRepor
                     "flow_from_customer",
                     f"Customer node {edge.source_node_id} cannot originate flows",
                     entity_id=edge.source_node_id,
+                    bucket_index=flow.bucket_index,
+                    plan_id=plan_id,
+                )
+            )
+        target_node = node_by_id.get(edge.target_node_id)
+        if (
+            target_node is not None
+            and target_node.node_type == "customer"
+            and flow.sku_id not in customer_demanded.get(edge.target_node_id, set())
+        ):
+            issues.append(
+                _issue(
+                    "flow_sku_not_demanded",
+                    f"Flow on {flow.edge_id} delivers SKU {flow.sku_id} to "
+                    f"{edge.target_node_id}, which never ordered it",
+                    entity_id=flow.edge_id,
                     bucket_index=flow.bucket_index,
                     plan_id=plan_id,
                 )
@@ -758,7 +785,6 @@ def verify_plan(problem: SolverProblem, plan: SolutionPlan) -> VerificationRepor
         total_flow_tonnes += flow.tonnes
         weighted_transit_num += flow.tonnes * edge.transit_hours
         mode_tonnes[edge.mode] += flow.tonnes
-        target_node = node_by_id.get(edge.target_node_id)
         if target_node is not None and target_node.node_type == "customer":
             arrived_to_customer[
                 (edge.target_node_id, flow.sku_id, flow.arrival_bucket)
@@ -1195,6 +1221,15 @@ def verify_pareto_frontier(
         result: Pareto frontier result emitted by ``solve_pareto_frontier``.
     """
     issues: list[VerificationIssue] = []
+    if result.incident_id != problem.incident_id:
+        issues.append(
+            _issue(
+                "incident_id_mismatch",
+                f"Result incident {result.incident_id} does not match problem "
+                f"{problem.incident_id}",
+                entity_id=result.incident_id,
+            )
+        )
     if result.status == "INFEASIBLE":
         if result.plans:
             issues.append(

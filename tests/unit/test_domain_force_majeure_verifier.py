@@ -19,6 +19,7 @@ from control_tower.domain.models import (
     DomainEdge,
     DomainNode,
     DomainSku,
+    EdgeFlowPoint,
     InventoryEntry,
     OperatorConstraint,
     ParetoFrontierResult,
@@ -313,6 +314,57 @@ def test_valid_solver_plans_pass_verifier_and_infeasible_is_honest(
     assert per_plan.recomputed_metrics["scope3_tco2e"] > 0.0
     assert per_plan.recomputed_metrics["total_cost_eur"] > 0.0
 
+    mismatched = result.model_copy(update={"incident_id": "OTHER-INCIDENT"})
+    mismatch_report = verify_pareto_frontier(problem, mismatched)
+    assert any(issue.code == "incident_id_mismatch" for issue in mismatch_report.issues)
+
+    cliff_problem = SolverProblem(
+        incident_id="COUPLED-VIP-CLIFF",
+        nodes=(
+            DomainNode(node_id="T1", node_type="terminal"),
+            DomainNode(
+                node_id="C1",
+                node_type="customer",
+                tier="VIP",
+                sla_penalty_eur_per_hour=1000.0,
+                stoppage_cliff_eur=85_000.0,
+                stoppage_threshold_hours=24,
+                served_sku_ids=("PP-HOMO-25",),
+            ),
+        ),
+        skus=(DomainSku(sku_id="PP-HOMO-25", food_grade=True),),
+        edges=(
+            DomainEdge(
+                edge_id="E-TC",
+                source_node_id="T1",
+                target_node_id="C1",
+                mode="TRUCK",
+                distance_km=100.0,
+                transit_hours=2.0,
+                capacity_t_per_day=400.0,
+                cost_eur_per_tonne=20.0,
+                co2_kg_per_tonne=10.0,
+            ),
+        ),
+        initial_inventory=(),
+        demands=(
+            DemandEntry(
+                customer_id="C1",
+                sku_id="PP-HOMO-25",
+                bucket_index=0,
+                quantity_t=10.0,
+            ),
+        ),
+        allow_final_backlog=True,
+    )
+    cliff_plan = solve_single(cliff_problem)
+    assert cliff_plan is not None
+    cliff_report = verify_plan(cliff_problem, cliff_plan)
+    assert cliff_report.valid, cliff_report.issues
+    assert cliff_plan.metrics.vip_cliffs_triggered == ("C1",)
+    assert cliff_plan.metrics.cliff_penalty_eur == pytest.approx(85_000.0)
+    assert cliff_plan.metrics.unmet_final_tonnes == pytest.approx(10.0)
+
     hallucinated = result.model_copy(
         update={"status": "INFEASIBLE", "plans": result.plans[:1], "anchors": {}}
     )
@@ -337,6 +389,50 @@ def test_verifier_blocks_physical_capacity_conservation_scope3_and_bans(
     capacity_bad = plan.model_copy(update={"flows": (overflow_flow, *plan.flows[1:])})
     capacity_codes = {issue.code for issue in verify_plan(problem, capacity_bad).issues}
     assert "capacity_exceeded" in capacity_codes
+
+    late_arrival_flow = plan.flows[0].model_copy(
+        update={"arrival_bucket": problem.bucket_count}
+    )
+    post_horizon = plan.model_copy(update={"flows": (*plan.flows, late_arrival_flow)})
+    post_horizon_codes = {
+        issue.code for issue in verify_plan(problem, post_horizon).issues
+    }
+    assert "flow_arrival_out_of_horizon" in post_horizon_codes
+
+    node_by_id = {node.node_id: node for node in problem.nodes}
+    unordered_edge = None
+    unordered_sku_id = None
+    for edge in problem.edges:
+        target = node_by_id[edge.target_node_id]
+        if target.node_type != "customer":
+            continue
+        demanded = {
+            demand.sku_id
+            for demand in problem.demands
+            if demand.customer_id == edge.target_node_id
+        }
+        missing = [sku.sku_id for sku in problem.skus if sku.sku_id not in demanded]
+        if missing:
+            unordered_edge = edge
+            unordered_sku_id = missing[0]
+            break
+    assert unordered_edge is not None
+    assert unordered_sku_id is not None
+    unordered_flow = EdgeFlowPoint(
+        edge_id=unordered_edge.edge_id,
+        source_node_id=unordered_edge.source_node_id,
+        target_node_id=unordered_edge.target_node_id,
+        mode=unordered_edge.mode,
+        sku_id=unordered_sku_id,
+        bucket_index=0,
+        arrival_bucket=unordered_edge.transit_buckets(problem.bucket_hours),
+        tonnes=5.0,
+        cost_eur=5.0 * unordered_edge.effective_cost_eur_per_tonne(),
+        co2_t=5.0 * unordered_edge.effective_co2_t_per_tonne(),
+    )
+    unordered = plan.model_copy(update={"flows": (*plan.flows, unordered_flow)})
+    unordered_codes = {issue.code for issue in verify_plan(problem, unordered).issues}
+    assert "flow_sku_not_demanded" in unordered_codes
 
     point = plan.inventory_trajectory[0]
     shifted_point = point.model_copy(update={"ending_tonnes": point.ending_tonnes + 25})
