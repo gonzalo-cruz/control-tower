@@ -1,4 +1,4 @@
-"""LangGraph nodes for the closed-loop neuro-symbolic control tower."""
+"""LangGraph nodes for the closed-loop control tower."""
 
 from .dry_run_diff import (
     DryRunDiffError,
@@ -21,6 +21,8 @@ from .erp_executor import (
     erp_executor_node,
     execute_erp_plan,
 )
+from .hitl_approval import build_hitl_payload, hitl_approval_node
+from .intake import intake_node
 
 __all__ = [
     "DryRunDiffError",
@@ -35,9 +37,12 @@ __all__ = [
     "LegalNoticeRequest",
     "TelemetryProof",
     "build_dry_run_diff",
+    "build_hitl_payload",
     "dry_run_diff_node",
     "erp_executor_node",
     "execute_erp_plan",
+    "hitl_approval_node",
+    "intake_node",
     "load_default_telemetry_proofs",
     "run_dry_run_diff",
 ]
