@@ -112,57 +112,77 @@ def _seed_rows(
     }
 
 
+_INSERT_SQL: dict[str, str] = {
+    "erp.customers": (
+        "INSERT INTO erp.customers (customer_id, name, tier, city, latitude, "
+        "longitude, sla_penalty_eur_per_hour, stoppage_cliff_eur, "
+        "stoppage_threshold_hours) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    ),
+    "erp.orders": (
+        "INSERT INTO erp.orders (order_id, customer_id, sku_id, quantity_t, "
+        "due_at, status) VALUES (%s, %s, %s, %s, %s, %s)"
+    ),
+    "erp.shipments": (
+        "INSERT INTO erp.shipments (shipment_id, order_id, origin_node_id, "
+        "destination_node_id, mode, sku_id, quantity_t, depart_at, eta_at, "
+        "status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    ),
+    "erp.allocations": (
+        "INSERT INTO erp.allocations (allocation_id, order_id, shipment_id, "
+        "node_id, sku_id, quantity_t, status) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)"
+    ),
+    "erp.inventory": (
+        "INSERT INTO erp.inventory (node_id, sku_id, quantity_t, reserved_t) "
+        "VALUES (%s, %s, %s, %s)"
+    ),
+}
+_INSERT_ORDER: tuple[str, ...] = (
+    "erp.customers",
+    "erp.orders",
+    "erp.shipments",
+    "erp.allocations",
+    "erp.inventory",
+)
+
+
+def _write_erp_rows(
+    conn: psycopg.Connection[Any],
+    rows: dict[str, list[tuple[Any, ...]]],
+) -> None:
+    """Replace the operational ERP tables with prepared parameter rows."""
+    with conn.cursor() as cursor:
+        cursor.execute(_TRUNCATE_ERP_SQL)
+        for table in _INSERT_ORDER:
+            cursor.executemany(_INSERT_SQL[table], rows[table])
+
+
 def seed_erp_postgres(
     settings: Settings | None = None,
     *,
     dataset: SyntheticDataset | None = None,
     database_url: str | None = None,
+    connection: psycopg.Connection[Any] | None = None,
 ) -> SeedReport:
-    """Apply migrations and atomically replace the seeded ``erp.*`` tables."""
+    """Apply migrations and atomically replace the seeded ``erp.*`` tables.
+
+    When ``connection`` is supplied the caller owns the transaction and the
+    writes remain uncommitted until it commits or rolls back (used by tests to
+    avoid polluting the shared PostgreSQL state).
+    """
     resolved_settings = settings if settings is not None else Settings()
     resolved_dataset = dataset if dataset is not None else generate_dataset()
     dsn = database_url if database_url is not None else resolved_settings.database_url
     rows = _seed_rows(resolved_dataset)
 
-    with connect(dsn, autocommit=True) as migration_conn:
-        applied = tuple(apply_migrations(migration_conn))
-
-    insert_sql = {
-        "erp.customers": (
-            "INSERT INTO erp.customers (customer_id, name, tier, city, latitude, "
-            "longitude, sla_penalty_eur_per_hour, stoppage_cliff_eur, "
-            "stoppage_threshold_hours) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
-        ),
-        "erp.orders": (
-            "INSERT INTO erp.orders (order_id, customer_id, sku_id, quantity_t, "
-            "due_at, status) VALUES (%s, %s, %s, %s, %s, %s)"
-        ),
-        "erp.shipments": (
-            "INSERT INTO erp.shipments (shipment_id, order_id, origin_node_id, "
-            "destination_node_id, mode, sku_id, quantity_t, depart_at, eta_at, "
-            "status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
-        ),
-        "erp.allocations": (
-            "INSERT INTO erp.allocations (allocation_id, order_id, shipment_id, "
-            "node_id, sku_id, quantity_t, status) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s)"
-        ),
-        "erp.inventory": (
-            "INSERT INTO erp.inventory (node_id, sku_id, quantity_t, reserved_t) "
-            "VALUES (%s, %s, %s, %s)"
-        ),
-    }
-
-    with connect(dsn) as conn, conn.transaction(), conn.cursor() as cursor:
-        cursor.execute(_TRUNCATE_ERP_SQL)
-        for table in (
-            "erp.customers",
-            "erp.orders",
-            "erp.shipments",
-            "erp.allocations",
-            "erp.inventory",
-        ):
-            cursor.executemany(insert_sql[table], rows[table])
+    if connection is not None:
+        applied: tuple[str, ...] = ()
+        _write_erp_rows(connection, rows)
+    else:
+        with connect(dsn, autocommit=True) as migration_conn:
+            applied = tuple(apply_migrations(migration_conn))
+        with connect(dsn) as conn, conn.transaction():
+            _write_erp_rows(conn, rows)
 
     report = SeedReport(
         seed=resolved_dataset.seed,
