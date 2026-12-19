@@ -1,0 +1,5 @@
+sku_id,sku_name,category,food_grade,hazardous,adr_class,adr_un_number,packing_group,flash_point_c,incompatible_sku_ids
+ADD-LUB-40,Lubricant Additive Package 40,additive,false,false,,,,,
+HDPE-BLOW-10,High-Density Polyethylene Blow-Moulding 10,polymer,false,false,,,,,
+PP-HOMO-25,Polypropylene Homopolymer 25 MFI (food grade),polymer,true,false,,,,,SOLV-IND-90
+SOLV-IND-90,Industrial Solvent Blend 90,solvent,false,true,3,3295,II,18.0,PP-HOMO-25

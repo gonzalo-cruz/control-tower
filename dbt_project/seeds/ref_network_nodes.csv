@@ -1,0 +1,27 @@
+node_id,node_name,node_type,city,province,province_id,latitude,longitude,tier,sla_penalty_eur_per_hour,stoppage_cliff_eur,stoppage_threshold_hours,served_sku_ids,nominal_daily_demand_t
+CUST-ALICANTE,Plásticos Alicante S.L.,customer,Alicante,Alicante,,38.345,-0.481,STANDARD,400.0,0.0,48,PP-HOMO-25|ADD-LUB-40,30.0
+CUST-ARRABAL,Manufacturas Arrabal S.L.,customer,Huesca,Huesca,,42.14,-0.41,STANDARD,420.0,0.0,48,PP-HOMO-25|ADD-LUB-40,28.0
+CUST-BIDASOA,Distribuciones Bidasoa S.L.,customer,Irun,Gipuzkoa,,43.339,-1.789,SPOT,0.0,0.0,72,HDPE-BLOW-10|ADD-LUB-40,14.0
+CUST-CARTONAJES,Cartonajes Turia S.L.,customer,Paterna,Valencia,46,39.503,-0.441,STANDARD,350.0,0.0,48,PP-HOMO-25|HDPE-BLOW-10,35.0
+CUST-COMERCIAL-IB,Comercial Ibérica S.L.,customer,Ciudad Real,Ciudad Real,13,38.984,-3.929,SPOT,0.0,0.0,72,PP-HOMO-25|HDPE-BLOW-10,16.0
+CUST-DUERO,Extrusiones Duero S.A.,customer,Valladolid,Valladolid,,41.652,-4.724,STANDARD,500.0,0.0,48,PP-HOMO-25|HDPE-BLOW-10,44.0
+CUST-ENVASENORTE,Envases Norte S.A.,customer,Vitoria-Gasteiz,Álava,,42.846,-2.671,VIP,2100.0,68000.0,32,HDPE-BLOW-10|PP-HOMO-25,48.0
+CUST-EXTREMENA,Formulaciones Extremeñas S.L.,customer,Cáceres,Cáceres,,39.473,-6.372,SPOT,0.0,0.0,72,ADD-LUB-40|SOLV-IND-90,10.0
+CUST-IBERPLAST,IberPlast Compounding S.L.,customer,Almussafes,Valencia,46,39.286,-0.426,VIP,3400.0,85000.0,36,PP-HOMO-25|HDPE-BLOW-10,68.0
+CUST-LAMANCHA,Componentes La Mancha S.L.,customer,Toledo,Toledo,,39.862,-4.027,STANDARD,380.0,0.0,48,HDPE-BLOW-10|ADD-LUB-40,32.0
+CUST-NAVARRA,Cierres Navarra S.A.,customer,Pamplona,Navarra,,42.812,-1.645,STANDARD,450.0,0.0,48,HDPE-BLOW-10|ADD-LUB-40,25.0
+CUST-POLI-EBRO,Polímeros Ebro S.A.,customer,Utebo,Zaragoza,50,41.708,-0.997,VIP,2600.0,72000.0,30,PP-HOMO-25|ADD-LUB-40,54.0
+CUST-POLISUR,Polímeros del Sureste S.L.,customer,Murcia,Murcia,30,37.992,-1.13,VIP,1500.0,55000.0,26,SOLV-IND-90|ADD-LUB-40,40.0
+CUST-RECICLADOS,Reciclados Segura S.L.,customer,Albacete,Albacete,,38.994,-1.858,SPOT,0.0,0.0,72,PP-HOMO-25|HDPE-BLOW-10,18.0
+CUST-RIOJA,Polímeros Rioja S.L.,customer,Logroño,La Rioja,,42.463,-2.445,STANDARD,360.0,0.0,48,PP-HOMO-25|ADD-LUB-40,29.0
+CUST-TAJO,Envases del Tajo S.L.,customer,Guadalajara,Guadalajara,,40.633,-3.167,STANDARD,460.0,0.0,48,PP-HOMO-25|HDPE-BLOW-10,38.0
+CUST-TALLERES,Talleres Levante S.L.,customer,Gandía,Valencia,46,38.967,-0.181,SPOT,0.0,0.0,72,SOLV-IND-90|ADD-LUB-40,12.0
+CUST-TECNOPACK,TecnoPack Madrid S.L.,customer,Getafe,Madrid,28,40.308,-3.732,VIP,4500.0,95000.0,24,PP-HOMO-25|HDPE-BLOW-10,82.0
+HUB-MAD,Hub Madrid-Coslada,hub,Coslada,Madrid,28,40.423,-3.561,,,,,,
+HUB-VAL,Hub Valencia-Sagunto,hub,Sagunto,Valencia,46,39.654,-0.228,,,,,,
+HUB-ZAR,Hub Zaragoza-Plaza,hub,Zaragoza,Zaragoza,50,41.648,-0.889,,,,,,
+TERM-BIL,Terminal de Bilbao,terminal,Bilbao,Bizkaia,48,43.263,-2.935,,,,,,
+TERM-CAR,Terminal de Cartagena,terminal,Cartagena,Murcia,30,37.605,-0.986,,,,,,
+TERM-HUE,Terminal de Huelva,terminal,Huelva,Huelva,21,37.261,-6.944,,,,,,
+TERM-PUE,Complejo de Puertollano,terminal,Puertollano,Ciudad Real,13,38.687,-4.107,,,,,,
+TERM-TAR,Terminal de Tarragona,terminal,Tarragona,Tarragona,43,41.118,1.245,,,,,,

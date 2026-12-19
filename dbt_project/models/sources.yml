@@ -1,0 +1,40 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: >-
+      Bronze Delta Lake tables under data/delta/bronze, scanned in place with
+      DuckDB's delta extension at the latest committed version (v2 after the
+      dirty-data injector).
+    schema: bronze
+    tables:
+      - name: erp_orders_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/erp_orders_raw')"
+      - name: erp_inventory_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/erp_inventory_raw')"
+      - name: erp_shipments_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/erp_shipments_raw')"
+      - name: telemetry_events_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/telemetry_events_raw')"
+      - name: contracts_manifest_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/contracts_manifest_raw')"
+      - name: external_fuel_prices_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/external_fuel_prices_raw')"
+      - name: external_weather_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/external_weather_raw')"
+      - name: external_osrm_routes_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/external_osrm_routes_raw')"
+      - name: external_dgt_incidents_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/external_dgt_incidents_raw')"
+      - name: external_grid_carbon_raw
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_DELTA_DIR', '../data/delta/bronze') }}/external_grid_carbon_raw')"

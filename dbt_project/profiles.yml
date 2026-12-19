@@ -1,0 +1,11 @@
+control_tower_lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', '../data/control_tower.duckdb') }}"
+      extensions:
+        - delta
+      settings:
+        TimeZone: UTC
+      threads: 1

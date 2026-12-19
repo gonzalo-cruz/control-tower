@@ -172,12 +172,14 @@ def test_committed_snapshots_verify_against_manifest() -> None:
         "miteco_fuel_prices",
         "open_meteo_weather",
         "osrm_routes",
+        "ree_redata_grid",
     }
     manifest = load_manifest(SNAPSHOT_DIR)
     assert set(manifest.snapshots) == {
         MITECO_SNAPSHOT,
         WEATHER_SNAPSHOT,
         OSRM_SNAPSHOT,
+        "ree_redata_grid.json",
     }
 
 

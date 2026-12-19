@@ -1,0 +1,30 @@
+-- Typed Open-Meteo weather and marine observations at network nodes.
+
+select
+    cast(node_id as varchar) as node_id,
+    cast(node_name as varchar) as node_name,
+    cast(province as varchar) as province,
+    cast(latitude as double) as latitude,
+    cast(longitude as double) as longitude,
+    cast(coastal as boolean) as coastal,
+    cast(observed_at as timestamptz) as observed_at,
+    cast(temperature_c as double) as temperature_c,
+    cast(wind_speed_kmh as double) as wind_speed_kmh,
+    cast(wind_gusts_kmh as double) as wind_gusts_kmh,
+    cast(precipitation_mm as double) as precipitation_mm,
+    cast(rain_mm as double) as rain_mm,
+    cast(wave_height_m as double) as wave_height_m,
+    cast(wind_wave_height_m as double) as wind_wave_height_m,
+    cast(swell_wave_height_m as double) as swell_wave_height_m,
+    cast(wave_period_s as double) as wave_period_s,
+    cast(raw_weather_json as varchar) as raw_weather_json,
+    cast(raw_marine_json as varchar) as raw_marine_json,
+    cast(source as varchar) as source,
+    cast(source_url as varchar) as source_url,
+    cast(requested_mode as varchar) as requested_mode,
+    cast(fetch_mode as varchar) as fetch_mode,
+    cast(degraded as boolean) as degraded,
+    cast(snapshot_sha256 as varchar) as snapshot_sha256,
+    cast(fetched_at as timestamptz) as fetched_at,
+    cast(ingested_at as timestamptz) as ingested_at
+from {{ source('bronze', 'external_weather_raw') }}

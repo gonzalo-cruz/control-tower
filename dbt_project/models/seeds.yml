@@ -1,0 +1,49 @@
+version: 2
+
+seeds:
+  - name: ref_network_nodes
+    description: Deterministic synthetic Iberian nodes (terminals, hubs, customers).
+    columns:
+      - name: node_id
+        tests:
+          - unique
+          - not_null
+      - name: node_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["terminal", "hub", "customer"]
+
+  - name: ref_network_edges
+    description: Deterministic base multimodal network topology.
+    columns:
+      - name: edge_id
+        tests:
+          - unique
+          - not_null
+      - name: source_node_id
+        tests:
+          - not_null
+      - name: target_node_id
+        tests:
+          - not_null
+      - name: mode
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["TRUCK", "RAIL", "SEA"]
+
+  - name: ref_dgt_corridor_waypoints
+    description: DGT DATEX II corridor waypoints for geographic mapping.
+    columns:
+      - name: corridor_id
+        tests:
+          - not_null
+      - name: latitude
+        tests:
+          - not_null
+      - name: longitude
+        tests:
+          - not_null
