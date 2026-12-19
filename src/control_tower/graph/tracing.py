@@ -162,14 +162,6 @@ def configure_mlflow_tracing(
         return True
 
 
-def reset_mlflow_tracing_configuration() -> None:
-    """Clear the cached tracing configuration (used by tests)."""
-    global _CONFIGURED_URI, _TRACING_ENABLED
-    with _CONFIG_LOCK:
-        _CONFIGURED_URI = None
-        _TRACING_ENABLED = False
-
-
 def _safe_set_attributes(span: LiveSpan | None, attributes: Mapping[str, Any]) -> None:
     if span is None:
         return
@@ -241,7 +233,14 @@ def trace_llm_call(
         _safe_set_attributes(span, attributes)
     try:
         yield span
-    finally:
+    except BaseException:
+        exc_info = sys.exc_info()
+        try:
+            span_cm.__exit__(*exc_info)
+        except Exception as exc:  # pragma: no cover - defensive tracing guard
+            logger.debug("Could not close MLflow LLM span %s: %s", name, exc)
+        raise
+    else:
         try:
             span_cm.__exit__(None, None, None)
         except Exception as exc:  # pragma: no cover - defensive tracing guard
@@ -777,7 +776,6 @@ __all__ = [
     "configure_mlflow_tracing",
     "is_mlflow_tracing_active",
     "record_llm_usage",
-    "reset_mlflow_tracing_configuration",
     "run_traced_node",
     "trace_llm_call",
 ]

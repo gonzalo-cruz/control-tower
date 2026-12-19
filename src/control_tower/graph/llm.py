@@ -128,11 +128,6 @@ def estimate_cost_breakdown_eur(
     return input_cost, output_cost, round(input_cost + output_cost, 8)
 
 
-def estimate_cost_eur(prompt_tokens: int, completion_tokens: int) -> float:
-    """Return the estimated blended EUR cost for one completion."""
-    return estimate_cost_breakdown_eur(prompt_tokens, completion_tokens)[2]
-
-
 def generate_structured[ModelT: BaseModel](
     client: LLMClient,
     messages: Sequence[Mapping[str, str] | LLMMessage],
@@ -389,7 +384,6 @@ __all__ = [
     "LLMResponse",
     "OpenAICompatibleLLM",
     "estimate_cost_breakdown_eur",
-    "estimate_cost_eur",
     "generate_structured",
     "resolve_llm_client",
 ]
