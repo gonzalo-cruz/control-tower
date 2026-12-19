@@ -132,9 +132,10 @@ def test_real_dgt_sample_maps_active_corridors_and_force_majeure() -> None:
 
     lane_closure_a3 = by_id["24670022"]
     assert lane_closure_a3.corridor_id == "A-3"
-    assert lane_closure_a3.alert_level == "ROJO"
+    assert lane_closure_a3.alert_level == "AMARILLO"
     assert lane_closure_a3.is_closure
-    assert lane_closure_a3.force_majeure_eligible
+    assert not lane_closure_a3.is_full_closure
+    assert not lane_closure_a3.force_majeure_eligible
 
     non_closure = by_id["26045636"]
     assert non_closure.corridor_id == "AP-7"
@@ -142,9 +143,6 @@ def test_real_dgt_sample_maps_active_corridors_and_force_majeure() -> None:
     assert not non_closure.force_majeure_eligible
 
     assert {incident.incident_id for incident in result.force_majeure_incidents} == {
-        "24670022",
-        "26045632",
-        "26045633",
         "26045634",
         "30415629",
     }
@@ -219,6 +217,54 @@ def test_doctype_entity_declarations_are_quarantined() -> None:
     assert result.incidents == ()
     assert len(result.quarantine_records) == 1
     assert result.quarantine_records[0].rejection_rule == "malicious_xml_declaration"
+
+
+def test_cdata_doctype_text_is_not_mistaken_for_a_dtd() -> None:
+    raw_xml = (
+        b"<payload><feedDescription><![CDATA[literal <!DOCTYPE text]]>"
+        b"</feedDescription></payload>"
+    )
+    result = parse_datex2_xml(raw_xml, fetched_at=FETCHED_AT)
+
+    assert result.incidents == ()
+    assert result.quarantine_records == ()
+    assert result.telemetry_sha256 == sha256_bytes(raw_xml)
+
+
+def test_empty_record_id_attribute_is_quarantined() -> None:
+    raw_xml = _minimal_xml([{"id": ""}])
+    result = parse_datex2_xml(raw_xml, fetched_at=FETCHED_AT)
+
+    assert result.incidents == ()
+    assert len(result.quarantine_records) == 1
+    quarantine = result.quarantine_records[0]
+    assert quarantine.rejection_rule == "missing_record_id"
+    assert quarantine.record_pk == "S-missing#1"
+    assert json.loads(quarantine.raw_payload_json)["record_id"] == ""
+
+
+def test_high_severity_closure_is_rojo_force_majeure_eligible() -> None:
+    raw_xml = _minimal_xml(
+        [
+            {
+                "id": "R-HIGH-CLOSURE",
+                "management": "laneClosures",
+                "lane": "leftLane",
+                "severity": "high",
+            }
+        ]
+    )
+    result = parse_datex2_xml(raw_xml, fetched_at=FETCHED_AT)
+
+    assert len(result.incidents) == 1
+    incident = result.incidents[0]
+    assert incident.alert_level == "ROJO"
+    assert incident.is_closure
+    assert not incident.is_full_closure
+    assert incident.force_majeure_eligible
+    assert [item.incident_id for item in result.force_majeure_incidents] == [
+        "R-HIGH-CLOSURE"
+    ]
 
 
 def test_missing_invalid_coordinates_and_ids_are_quarantined() -> None:
@@ -345,6 +391,8 @@ def test_live_mode_persists_hashed_snapshot(tmp_path: Path) -> None:
 
     raw_manifest = json.loads((tmp_path / MANIFEST_FILENAME).read_text("utf-8"))
     assert raw_manifest["sha256"] == sha256_bytes(raw_xml)
+    assert not list(tmp_path.glob("*.tmp"))
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 def test_live_mode_retries_then_falls_back_to_snapshot(tmp_path: Path) -> None:

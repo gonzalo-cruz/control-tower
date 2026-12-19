@@ -10,8 +10,9 @@ XML ``SituationPublication``. This module:
 * parses active ``situationRecord`` entries, extracts severity, cause and
   road-management data, and maps each record's coordinates to the nearest
   Iberian network corridor by geographic proximity;
-* classifies full/partial closures and flags ``NEGRO`` / ``ROJO`` closures as
-  Force Majeure eligible signals for the legal dispatch packet;
+* classifies full/partial closures and flags only ``NEGRO`` (highest severity
+  or full closure) and ``ROJO`` (high severity) closures as Force Majeure
+  eligible signals for the legal dispatch packet;
 * isolates malformed XML documents and records without valid coordinates or
   without a nearby network corridor into ``silver.quarantine_records``-shaped
   records instead of dropping or silently accepting them.
@@ -27,7 +28,9 @@ import itertools
 import json
 import logging
 import math
+import os
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -64,14 +67,12 @@ _CLOSURE_MANAGEMENT_TYPES = frozenset(
         "carriagewayClosures",
         "laneClosures",
         "intermittentShortTermClosures",
-        "allLanesCompleteCarriageway",
     }
 )
 _FULL_CLOSURE_MANAGEMENT_TYPES = frozenset(
     {
         "roadClosed",
         "carriagewayClosures",
-        "allLanesCompleteCarriageway",
     }
 )
 _FORCE_MAJEURE_LEVELS = frozenset({"NEGRO", "ROJO"})
@@ -677,10 +678,7 @@ def _classify_incident(
     has_all_lanes_closed = "allLanesCompleteCarriageway" in lane_usages
     is_closure = management_type in _CLOSURE_MANAGEMENT_TYPES
     is_full_closure = management_type in _FULL_CLOSURE_MANAGEMENT_TYPES and (
-        management_type == "roadClosed"
-        or has_all_lanes_closed
-        or not lane_usages
-        or management_type == "allLanesCompleteCarriageway"
+        management_type == "roadClosed" or has_all_lanes_closed or not lane_usages
     )
     if normalized_severity == "highest":
         alert_level: AlertLevel = "NEGRO"
@@ -688,8 +686,6 @@ def _classify_incident(
         alert_level = "ROJO"
     elif is_full_closure:
         alert_level = "NEGRO"
-    elif is_closure:
-        alert_level = "ROJO"
     elif normalized_severity in {"medium", "moderate"}:
         alert_level = "NARANJA"
     elif normalized_severity == "low":
@@ -697,6 +693,29 @@ def _classify_incident(
     else:
         alert_level = "AMARILLO"
     return alert_level, is_closure, is_full_closure
+
+
+def _has_dtd_declaration(raw_xml: bytes) -> bool:
+    """Return whether the XML prolog declares a DTD or entity definitions."""
+    data = raw_xml
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    data = data.lstrip(b" \t\r\n")
+    while data:
+        if data.startswith(b"<?"):
+            end = data.find(b"?>")
+            if end == -1:
+                return False
+            data = data[end + 2 :].lstrip(b" \t\r\n")
+        elif data.startswith(b"<!--"):
+            end = data.find(b"-->")
+            if end == -1:
+                return False
+            data = data[end + 3 :].lstrip(b" \t\r\n")
+        else:
+            prefix = data[:16].upper()
+            return prefix.startswith(b"<!DOCTYPE") or prefix.startswith(b"<!ENTITY")
+    return False
 
 
 def parse_datex2_xml(
@@ -714,8 +733,7 @@ def parse_datex2_xml(
     """
     detected_at = fetched_at or datetime.now(tz=UTC)
     telemetry_sha256 = sha256_bytes(raw_xml)
-    upper_xml = raw_xml.upper()
-    if b"<!DOCTYPE" in upper_xml or b"<!ENTITY" in upper_xml:
+    if _has_dtd_declaration(raw_xml):
         quarantine = _quarantine_record(
             record_pk="feed",
             rejection_rule="malicious_xml_declaration",
@@ -787,7 +805,7 @@ def parse_datex2_xml(
             if validity_status.lower() != "active":
                 continue
 
-            if record_id is None:
+            if not record_id:
                 quarantines.append(
                     _quarantine_record(
                         record_pk=record_pk,
@@ -923,8 +941,9 @@ def write_raw_snapshot(
     """Persist raw DGT XML bytes and their SHA-256 sidecar manifest atomically."""
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     digest = sha256_bytes(raw_xml)
+    token = f"{os.getpid()}-{uuid.uuid4().hex}"
     snapshot_path = snapshot_dir / SNAPSHOT_FILENAME
-    temp_snapshot = snapshot_path.with_suffix(".xml.tmp")
+    temp_snapshot = snapshot_path.with_name(f".{snapshot_path.name}.{token}.tmp")
     temp_snapshot.write_bytes(raw_xml)
     temp_snapshot.replace(snapshot_path)
 
@@ -936,7 +955,7 @@ def write_raw_snapshot(
         publication_time=publication_time,
     )
     manifest_path = _manifest_path(snapshot_dir)
-    temp_manifest = manifest_path.with_suffix(".json.tmp")
+    temp_manifest = manifest_path.with_name(f".{manifest_path.name}.{token}.tmp")
     rendered = json.dumps(
         manifest.model_dump(mode="json"),
         ensure_ascii=False,
