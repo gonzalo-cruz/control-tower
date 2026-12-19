@@ -17,6 +17,7 @@ from control_tower.synthetic.network import (
     Customer,
     IberianNetwork,
     NetworkEdge,
+    Sku,
     TransportMode,
     build_network,
 )
@@ -242,6 +243,15 @@ def test_graph_is_connected_and_directed_from_terminals() -> None:
         assert reachable, network_node.node_id
 
 
+def _assert_path_serves_demand(path: list[NetworkEdge], demand_t: float) -> None:
+    """Every lane on a serving path must carry the customer's daily demand."""
+    for edge in path:
+        assert edge.capacity_t_per_day >= demand_t, edge.edge_id
+        if edge.mode == "RAIL":
+            assert edge.min_lot_tonnes is not None, edge.edge_id
+            assert edge.min_lot_tonnes <= demand_t, edge.edge_id
+
+
 def test_topology_resilience_highlights() -> None:
     network = build_network()
     node_types = {node.node_id: node.node_type for node in network.nodes}
@@ -282,6 +292,7 @@ def test_every_vip_has_non_trivial_edge_disjoint_alternative_routes() -> None:
         primary = _shortest_path(network, vip.node_id)
         assert primary is not None, vip.node_id
         assert len(primary) >= 2
+        _assert_path_serves_demand(primary, vip.nominal_daily_demand_t)
 
         primary_edge_ids = frozenset(edge.edge_id for edge in primary)
         alternate = _shortest_path(network, vip.node_id, banned_edges=primary_edge_ids)
@@ -289,6 +300,7 @@ def test_every_vip_has_non_trivial_edge_disjoint_alternative_routes() -> None:
         assert len(alternate) >= 2
         assert primary_edge_ids.isdisjoint(edge.edge_id for edge in alternate)
         assert primary[-1].source_node_id != alternate[-1].source_node_id
+        _assert_path_serves_demand(alternate, vip.nominal_daily_demand_t)
 
 
 def test_every_vip_survives_any_single_hub_or_terminal_outage() -> None:
@@ -300,6 +312,7 @@ def test_every_vip_survives_any_single_hub_or_terminal_outage() -> None:
                 network, vip.node_id, banned_nodes=frozenset({hub.node_id})
             )
             assert alternate is not None, f"{vip.node_id} lost on {hub.node_id} outage"
+            _assert_path_serves_demand(alternate, vip.nominal_daily_demand_t)
 
         for terminal in network.terminals:
             alternate = _shortest_path(
@@ -310,6 +323,24 @@ def test_every_vip_survives_any_single_hub_or_terminal_outage() -> None:
             assert alternate is not None, (
                 f"{vip.node_id} isolated by {terminal.node_id} outage"
             )
+            _assert_path_serves_demand(alternate, vip.nominal_daily_demand_t)
+
+
+def test_customer_inbound_lanes_can_serve_nominal_daily_demand() -> None:
+    network = build_network()
+
+    for customer in network.customers:
+        inbound = network.incoming_edges(customer.node_id)
+        assert inbound, customer.node_id
+        for edge in inbound:
+            assert edge.capacity_t_per_day >= customer.nominal_daily_demand_t, (
+                edge.edge_id
+            )
+            if edge.mode == "RAIL":
+                assert edge.min_lot_tonnes is not None, edge.edge_id
+                assert edge.min_lot_tonnes <= customer.nominal_daily_demand_t, (
+                    edge.edge_id
+                )
 
 
 def test_models_reject_invalid_contract_and_lane_terms() -> None:
@@ -325,6 +356,11 @@ def test_models_reject_invalid_contract_and_lane_terms() -> None:
     with pytest.raises(ValidationError, match="minimum lot"):
         NetworkEdge.model_validate(rail_payload)
 
+    sku_payload = network.sku_by_id["HDPE-BLOW-10"].model_dump()
+    sku_payload["flash_point_c"] = 12.0
+    with pytest.raises(ValidationError, match="ADR fields"):
+        Sku.model_validate(sku_payload)
+
     payload = network.model_dump()
     payload["edges"] = [
         edge.model_dump()
@@ -332,4 +368,15 @@ def test_models_reject_invalid_contract_and_lane_terms() -> None:
         if edge.target_node_id != "CUST-TECNOPACK"
     ]
     with pytest.raises(ValidationError, match="no inbound lane"):
+        IberianNetwork.model_validate(payload)
+
+    payload = network.model_dump()
+    payload["edges"] = [
+        edge.model_dump()
+        for edge in network.edges
+        if not (
+            edge.source_node_id.startswith("TERM-") and edge.target_node_id == "HUB-ZAR"
+        )
+    ]
+    with pytest.raises(ValidationError, match="distinct terminals"):
         IberianNetwork.model_validate(payload)

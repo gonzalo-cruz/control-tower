@@ -159,7 +159,12 @@ class Sku(BaseModel):
                 raise ValueError(f"Hazardous SKU {self.sku_id} needs a packing group")
         elif any(
             value is not None
-            for value in (self.adr_class, self.adr_un_number, self.packing_group)
+            for value in (
+                self.adr_class,
+                self.adr_un_number,
+                self.packing_group,
+                self.flash_point_c,
+            )
         ):
             raise ValueError(f"Non-hazardous SKU {self.sku_id} carries ADR fields")
         if self.food_grade and self.hazardous:
@@ -312,6 +317,17 @@ class IberianNetwork(BaseModel):
             ):
                 raise ValueError(
                     f"Only SEA coastal cabotage may target a terminal: {edge.edge_id}"
+                )
+
+        for hub in self.hubs:
+            terminal_sources = {
+                edge.source_node_id
+                for edge in self.incoming_edges(hub.node_id)
+                if node_types[edge.source_node_id] == "terminal"
+            }
+            if len(terminal_sources) < 2:
+                raise ValueError(
+                    f"Hub {hub.node_id} needs lanes from >=2 distinct terminals"
                 )
 
         for customer in self.customers:
@@ -918,7 +934,6 @@ def _build_edges() -> tuple[NetworkEdge, ...]:
     add("HUB-VAL", "CUST-TECNOPACK", "TRUCK", 365.0, 4.1, 95.0, "A-3")
 
     add("HUB-ZAR", "CUST-ENVASENORTE", "TRUCK", 300.0, 3.2, 140.0, "AP-68/AP-1")
-    add("HUB-ZAR", "CUST-ENVASENORTE", "RAIL", 315.0, 6.4, 90.0, "FF.CC. Ebro")
     add("HUB-MAD", "CUST-ENVASENORTE", "TRUCK", 360.0, 3.9, 100.0, "A-1")
 
     add("HUB-VAL", "CUST-POLISUR", "TRUCK", 245.0, 2.8, 120.0, "AP-7/A-30")
@@ -929,7 +944,7 @@ def _build_edges() -> tuple[NetworkEdge, ...]:
     add("HUB-ZAR", "CUST-ARRABAL", "TRUCK", 75.0, 1.0, 80.0, "A-23")
     add("HUB-MAD", "CUST-LAMANCHA", "TRUCK", 95.0, 1.2, 90.0, "A-42")
     add("HUB-MAD", "CUST-DUERO", "TRUCK", 190.0, 2.2, 100.0, "A-6")
-    add("HUB-MAD", "CUST-DUERO", "RAIL", 200.0, 3.9, 100.0, "FF.CC. Castilla")
+    add("HUB-ZAR", "CUST-DUERO", "TRUCK", 360.0, 4.0, 80.0, "A-11")
     add("HUB-VAL", "CUST-ALICANTE", "TRUCK", 170.0, 1.9, 90.0, "AP-7/A-31")
     add("HUB-ZAR", "CUST-NAVARRA", "TRUCK", 185.0, 2.1, 75.0, "AP-68/AP-15")
     add("HUB-MAD", "CUST-TAJO", "TRUCK", 65.0, 0.9, 100.0, "A-2")
