@@ -423,8 +423,9 @@ class ParetoFrontierResult(BaseModel):
     plans: tuple[SolutionPlan, ...] = ()
     anchors: dict[ParetoAnchor, str] = Field(default_factory=dict)
     infeasible_reason: str | None = None
+    shortfall_by_sku_t: dict[str, float] = Field(default_factory=dict)
     total_solve_time_ms: float = Field(ge=0.0)
-    solver_backend: str = "CBC"
+    solver_backend: str = "SCIP+GLOP"
     variable_count: int = Field(default=0, ge=0)
     constraint_count: int = Field(default=0, ge=0)
     applied_waiver_ids: tuple[str, ...] = ()

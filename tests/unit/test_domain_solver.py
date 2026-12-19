@@ -149,6 +149,22 @@ def _assert_plan_invariants(problem: SolverProblem, plan: SolutionPlan) -> None:
     }
     waived_all_rail = any(w.waive_rail_min_lots for w in problem.waivers)
     waived_edges = {eid for w in problem.waivers for eid in w.waived_rail_edge_ids}
+    lifted = {cid for w in problem.waivers for cid in w.lifted_constraint_ids}
+    banned_nodes = frozenset(
+        c.target_id
+        for c in problem.operator_constraints
+        if c.kind == "ban_node" and c.constraint_id not in lifted
+    )
+    banned_edges = frozenset(
+        c.target_id
+        for c in problem.operator_constraints
+        if c.kind == "ban_edge" and c.constraint_id not in lifted
+    )
+    banned_modes = frozenset(
+        c.target_id
+        for c in problem.operator_constraints
+        if c.kind == "ban_mode" and c.constraint_id not in lifted
+    )
 
     by_edge_bucket: dict[tuple[str, int], dict[str, float]] = defaultdict(
         lambda: defaultdict(float)
@@ -165,7 +181,14 @@ def _assert_plan_invariants(problem: SolverProblem, plan: SolutionPlan) -> None:
     for (eid, bucket), sku_totals in by_edge_bucket.items():
         edge = edge_by_id[eid]
         total = sum(sku_totals.values())
-        cap = compute_edge_bucket_capacity(edge, bucket, problem)
+        cap = compute_edge_bucket_capacity(
+            edge,
+            bucket,
+            problem,
+            banned_nodes=banned_nodes,
+            banned_edges=banned_edges,
+            banned_modes=banned_modes,
+        )
         assert total <= cap + _TOL, f"Capacity breach on {(eid, bucket)}: {total}>{cap}"
         if (
             edge.mode == "RAIL"
@@ -189,6 +212,10 @@ def _assert_plan_invariants(problem: SolverProblem, plan: SolutionPlan) -> None:
     init_stock: dict[tuple[str, str], float] = defaultdict(float)
     for entry in problem.initial_inventory:
         init_stock[(entry.node_id, entry.sku_id)] += entry.quantity_t
+    for waiver in problem.waivers:
+        for nid, sku_map in waiver.extra_terminal_supply_t.items():
+            for sid, tonnes in sku_map.items():
+                init_stock[(nid, sid)] += tonnes
     ending_map = {
         (pt.node_id, pt.sku_id, pt.bucket_index): pt.ending_tonnes
         for pt in plan.inventory_trajectory
@@ -225,18 +252,23 @@ def _assert_plan_invariants(problem: SolverProblem, plan: SolutionPlan) -> None:
 def test_feasible_headline_scenarios_satisfy_milp_invariants_and_pareto(
     scenario_code: str,
 ) -> None:
-    """S1, S2, S3, S5 produce valid non-dominated 3-axis Pareto frontiers."""
+    """S1, S2, S3, S5 produce OPTIMAL non-dominated 3-axis Pareto frontiers."""
     _inc, problem = _problem_from_scenario(scenario_code)
     result = solve_pareto_frontier(problem)
 
-    assert result.status in {"OPTIMAL", "FEASIBLE"}
-    assert result.solver_backend == "CBC"
-    assert len(result.plans) >= 3
+    assert result.status == "OPTIMAL"
+    assert result.solver_backend == "SCIP+GLOP"
+    assert len(result.plans) >= 4
     assert set(result.anchors) == {"MIN_COST", "MIN_DELAY", "PROTECT_VIP", "MIN_CARBON"}
     plan_ids = {p.plan_id for p in result.plans}
     assert set(result.anchors.values()) <= plan_ids
-    # Full 7-probe multi-period Pareto should stay fast for interactive Replay forks.
-    assert result.total_solve_time_ms < 2500.0
+    # 2-layer GLOP+SCIP MPModelProto sweep finishes in ~180-270 ms locally.
+    assert result.total_solve_time_ms < 1000.0
+
+    min_delay_plan = next(
+        p for p in result.plans if p.plan_id == result.anchors["MIN_DELAY"]
+    )
+    assert min_delay_plan.solve_time_ms < 150.0
 
     for plan in result.plans:
         _assert_plan_invariants(problem, plan)
@@ -268,7 +300,7 @@ def test_feasible_headline_scenarios_satisfy_milp_invariants_and_pareto(
 
 
 def test_s4_is_honestly_infeasible_under_150ms_and_rescued_by_waiver() -> None:
-    """S4 returns INFEASIBLE fast with SKU shortfall details; waiver lifts ban."""
+    """S4 returns INFEASIBLE fast with SKU shortfalls, minimal IIS & waiver rescue."""
     _inc, problem = _problem_from_scenario("S4")
     result = solve_pareto_frontier(problem)
 
@@ -276,9 +308,27 @@ def test_s4_is_honestly_infeasible_under_150ms_and_rescued_by_waiver() -> None:
     assert result.plans == ()
     assert result.total_solve_time_ms < 150.0
     assert result.infeasible_reason is not None
-    assert "HDPE-BLOW-10" in result.infeasible_reason
-    assert "ADD-LUB-40" in result.infeasible_reason
+    assert set(result.shortfall_by_sku_t) == {
+        "ADD-LUB-40",
+        "HDPE-BLOW-10",
+        "PP-HOMO-25",
+        "SOLV-IND-90",
+    }
+    assert all(gap > 0.0 for gap in result.shortfall_by_sku_t.values())
 
+    # Lifting only OP-BAN-MODE-RAIL remains INFEASIBLE (minimal IIS = HUE + PUE).
+    _inc_r, rail_lifted = _problem_from_scenario(
+        "S4",
+        waivers=(
+            WaiverRelaxation(
+                waiver_id="LIFT-RAIL-ONLY",
+                lifted_constraint_ids=("OP-BAN-MODE-RAIL",),
+            ),
+        ),
+    )
+    assert solve_pareto_frontier(rail_lifted).status == "INFEASIBLE"
+
+    # Lifting OP-BAN-NODE-TERM-PUE rescues S4.
     rescue_waiver = WaiverRelaxation(
         waiver_id="RESCUE-LIFT-PUE",
         fee_eur=6800.0,
@@ -291,6 +341,22 @@ def test_s4_is_honestly_infeasible_under_150ms_and_rescued_by_waiver() -> None:
     assert rescued is not None
     assert rescued.metrics.waiver_fee_eur == 6800.0
     _assert_plan_invariants(rescued_problem, rescued)
+
+    # Emergency spot-charter extra supply rescues S4 while both bans remain active.
+    spot_charter = WaiverRelaxation(
+        waiver_id="UNLOCK-INC-F5-01-SPOT_CHARTER",
+        fee_eur=6800.0,
+        extra_terminal_supply_t={
+            "TERM-CAR": {k: v + 1.0 for k, v in result.shortfall_by_sku_t.items()}
+        },
+    )
+    _inc3, spot_problem = _problem_from_scenario(
+        "S4", waivers=(spot_charter,), max_solve_time_ms=1000
+    )
+    spot_plan = solve_single(spot_problem, anchor="MIN_COST")
+    assert spot_plan is not None
+    assert spot_plan.metrics.waiver_fee_eur == 6800.0
+    _assert_plan_invariants(spot_problem, spot_plan)
 
 
 def test_vip_furnace_restart_cliff_is_step_function_and_waivable() -> None:
