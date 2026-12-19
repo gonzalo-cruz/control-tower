@@ -3,7 +3,7 @@ name = "control-tower"
 version = "0.1.0"
 description = "Iberian Supply Chain Disruption Control Tower (v2.0)"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = ["psycopg[binary]>=3.2,<4.0"]
 
 [project.scripts]
 eval = "control_tower.evals.runner:main"

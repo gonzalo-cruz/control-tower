@@ -21,4 +21,5 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    HTTPServer(("0.0.0.0", 8000), HealthHandler).serve_forever()
+    # Bind all interfaces: this stub runs inside a container behind a port map.
+    HTTPServer(("0.0.0.0", 8000), HealthHandler).serve_forever()  # noqa: S104
