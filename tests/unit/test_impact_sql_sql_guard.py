@@ -45,6 +45,11 @@ from control_tower.graph.nodes.impact_sql import (
             "UNION SELECT order_id FROM gold.order_exposure"
         ),
         "```sql\nSELECT order_id FROM gold.order_exposure\n```",
+        (
+            "WITH RECURSIVE t AS ("
+            "SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 3"
+            ") SELECT * FROM t, gold.order_exposure"
+        ),
     ],
 )
 def test_sql_guard_allows_single_gold_select(sql: str) -> None:
@@ -80,6 +85,8 @@ def test_sql_guard_allows_single_gold_select(sql: str) -> None:
         "SELECT read_text('/etc/passwd') FROM gold.order_exposure",
         "SELECT current_setting('home_directory') FROM gold.order_exposure",
         "SELECT 1",
+        "DESCRIBE gold.order_exposure",
+        "SUMMARIZE gold.order_exposure",
     ],
 )
 def test_sql_guard_blocks_ddl_dml_and_non_gold(sql: str) -> None:
@@ -154,3 +161,14 @@ def test_default_proposer_is_deterministic_without_api_key() -> None:
     )
     assert deterministic_sql_proposer(request) == CANONICAL_GOLD_SQL
     assert proposer(request) == CANONICAL_GOLD_SQL
+
+
+def test_resolve_sql_proposer_respects_decision_engine() -> None:
+    api_key = SecretStr("unit-token-1234567890")
+    deterministic_settings = Settings(
+        decision_engine="deterministic",
+        llm_api_key=api_key,
+    )
+    assert resolve_sql_proposer(deterministic_settings) is deterministic_sql_proposer
+    llm_settings = Settings(decision_engine="llm", llm_api_key=api_key)
+    assert isinstance(resolve_sql_proposer(llm_settings), LlmSqlProposer)

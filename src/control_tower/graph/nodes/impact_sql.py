@@ -27,7 +27,7 @@ import logging
 import math
 import re
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -49,7 +49,10 @@ MAX_SQL_ATTEMPTS = 3
 GOLD_SCHEMA = "gold"
 
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9_]+$")
-_ALLOWED_STATEMENT_TYPES = frozenset({"SELECT_NODE", "SET_OPERATION_NODE"})
+_ALLOWED_STATEMENT_TYPES = frozenset(
+    {"SELECT_NODE", "SET_OPERATION_NODE", "RECURSIVE_CTE_NODE"}
+)
+_FORBIDDEN_SOURCE_TYPES = frozenset({"TABLE_FUNCTION", "SHOW_REF"})
 _DANGEROUS_FUNCTION_NAMES = frozenset(
     {
         "query",
@@ -420,10 +423,16 @@ class LlmSqlProposer:
 
 
 def resolve_sql_proposer(settings: Settings | None = None) -> SqlProposer:
-    """Return the configured LLM proposer, or deterministic fallback offline."""
+    """Return the LLM proposer only when the decision engine enables it.
+
+    ``DECISION_ENGINE=deterministic`` (the default offline/Replay mode) always
+    keeps SQL generation deterministic even if an API key happens to be present
+    in the environment, matching ``Settings.effective_decision_engine``.
+    """
     resolved = settings if settings is not None else Settings()
     adapter = resolved.llm_adapter
-    if adapter.api_key is not None:
+    engine_enabled = resolved.effective_decision_engine != "deterministic"
+    if engine_enabled and adapter.api_key is not None:
         return LlmSqlProposer(adapter)
     return deterministic_sql_proposer
 
@@ -556,9 +565,13 @@ def validate_gold_select(sql: str) -> str:
             raise SqlPolicyViolationError(
                 f"Statement AST node {node_type!r} is not a SELECT"
             )
-        if node_type == "TABLE_FUNCTION":
+        if isinstance(node_type, str) and node_type in _FORBIDDEN_SOURCE_TYPES:
             raise SqlPolicyViolationError(
-                "Table functions are not allowed; query gold.* only"
+                "Only plain SELECT queries over gold.* tables are allowed"
+            )
+        if node.get("show_type"):
+            raise SqlPolicyViolationError(
+                "DESCRIBE/SUMMARIZE statements are not allowed; use SELECT"
             )
         if node.get("class") == "FUNCTION":
             function_name = node.get("function_name")
@@ -1157,14 +1170,3 @@ def impact_sql_node(
         reference_time=parsed_reference,
     )
     return {"sql_impact": result.model_dump(mode="json")}
-
-
-# Backwards-friendly aliases for callers that prefer explicit validator names.
-def validate_sql_ast(sql: str) -> str:
-    """Alias for :func:`validate_gold_select` (SQL AST whitelist gate)."""
-    return validate_gold_select(sql)
-
-
-def build_default_proposer() -> Callable[[SqlGenerationRequest], str]:
-    """Return the deterministic proposer factory used when no LLM is wired."""
-    return deterministic_sql_proposer

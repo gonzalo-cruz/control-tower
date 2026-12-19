@@ -16,6 +16,7 @@ from control_tower.graph.nodes.impact_sql import (
     SqlPolicyViolationError,
     SqlRetryExhaustedError,
     SqlSyntaxError,
+    deterministic_sql_proposer,
     impact_sql_node,
     open_gold_read_only,
     run_impact_sql,
@@ -238,6 +239,7 @@ def test_impact_sql_read_only_connection_and_node_state(
     state = impact_sql_node(
         {"incident": _s1_incident(incidents).model_dump(mode="json")},
         warehouse_path=warehouse_path,
+        proposer=deterministic_sql_proposer,
     )
     payload = state["sql_impact"]
     assert payload["incident_id"] == "INC-F1-01"
