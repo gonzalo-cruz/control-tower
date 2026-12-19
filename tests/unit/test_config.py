@@ -234,6 +234,26 @@ def test_live_mode_treats_explicit_database_url_as_authoritative() -> None:
     assert settings.database_url == _DB_URL
 
 
+def test_live_mode_rejects_non_postgres_database_scheme() -> None:
+    with pytest.raises(ValidationError, match="password-protected PostgreSQL"):
+        make_settings(
+            app_mode="live",
+            admin_api_key=_ADMIN_KEY,
+            database_url="sqlite:///local.db",
+            postgres_password=_PG_STRONG_AUTH_PLAIN,
+        )
+
+
+def test_live_mode_accepts_postgres_scheme_with_embedded_password() -> None:
+    settings = make_settings(
+        app_mode="live",
+        admin_api_key=_ADMIN_KEY,
+        database_url="postgres://tower:S3curePassw0rd@db:5432/tower",
+    )
+
+    assert settings.app_mode == "live"
+
+
 def test_live_mode_requires_key_for_selected_model_engine() -> None:
     with pytest.raises(ValidationError, match="TYPESAFE_API_KEY"):
         make_settings(
