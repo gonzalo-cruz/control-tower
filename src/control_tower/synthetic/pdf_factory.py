@@ -304,6 +304,13 @@ class _TrackedClauseParagraph(Paragraph):  # type: ignore[misc]
         self._clause_id = clause_id
         self._recorder = recorder
 
+    def split(self, avail_width: float, avail_height: float) -> list[Any]:
+        """Fail fast instead of splitting a clause across PDF pages."""
+        raise ContractPdfLayoutError(
+            f"Clause {self._clause_id} overflows its declared page "
+            f"(available {avail_width:.1f} x {avail_height:.1f} pt)"
+        )
+
     def drawOn(  # noqa: N802
         self,
         canvas: Any,
@@ -539,7 +546,11 @@ def _render_contract_pdf(spec: ContractSpec, output_dir: Path) -> ContractManife
     def on_page(canvas: Any, template: SimpleDocTemplate) -> None:
         _draw_page_chrome(canvas, template, spec)
 
-    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+    try:
+        doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+    except Exception:
+        pdf_path.unlink(missing_ok=True)
+        raise
 
     entries: list[ClauseManifestEntry] = []
     with pymupdf.open(pdf_path) as pdf:  # type: ignore[no-untyped-call]
@@ -608,6 +619,19 @@ def _render_contract_pdf(spec: ContractSpec, output_dir: Path) -> ContractManife
     return entry
 
 
+def manifest_json_text(manifest: ContractManifest) -> str:
+    """Return the canonical on-disk JSON serialization of a manifest."""
+    return (
+        json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False)
+        + "\n"
+    )
+
+
+def manifest_sha256(manifest: ContractManifest) -> str:
+    """Return the SHA-256 of the canonical manifest JSON bytes."""
+    return hashlib.sha256(manifest_json_text(manifest).encode("utf-8")).hexdigest()
+
+
 def verify_manifest(
     manifest: ContractManifest,
     output_dir: Path,
@@ -647,11 +671,7 @@ def build_contract_corpus(
             )
         )
     manifest_path = output_dir / MANIFEST_FILENAME
-    manifest_path.write_text(
-        json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False)
-        + "\n",
-        encoding="utf-8",
-    )
+    manifest_path.write_text(manifest_json_text(manifest), encoding="utf-8")
     return manifest
 
 

@@ -10,8 +10,13 @@ import pytest
 from control_tower.synthetic.pdf_factory import (
     MANIFEST_FILENAME,
     ClauseManifestEntry,
+    ClauseSpec,
     ContractManifest,
+    ContractPage,
+    ContractPdfLayoutError,
+    ContractSpec,
     build_contract_corpus,
+    build_contract_pdf,
     normalize_ws,
     verify_manifest,
 )
@@ -202,6 +207,36 @@ def test_verification_rejects_bbox_that_misses_the_clause(tmp_path: Path) -> Non
         issue.pdf_id == "CTR-TRANSIBERIA" and issue.clause_id == "3.4"
         for issue in report.issues
     )
+
+
+def test_overflowing_clause_fails_cleanly_without_partial_pdf(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "overflow"
+    spec = ContractSpec(
+        pdf_id="CTR-OVERFLOW-TEST",
+        filename="CTR-OVERFLOW-TEST.pdf",
+        doc_type="MSA",
+        entity_id="CUST-TEST",
+        entity_name="Overflow Test S.L.",
+        title="Overflow Probe",
+        effective_date="2026-01-01",
+        pages=(
+            ContractPage(
+                heading="Oversized Clause Page",
+                clauses=(
+                    ClauseSpec(
+                        clause_id="1.1",
+                        section_title="Oversized Clause",
+                        text="Overflow sentence repeated to exceed one page. " * 600,
+                    ),
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(ContractPdfLayoutError, match=r"Clause 1\.1 overflows"):
+        build_contract_pdf(spec, output_dir)
+    assert not (output_dir / spec.filename).exists()
 
 
 def test_reference_models_validate_manifest_and_bbox() -> None:

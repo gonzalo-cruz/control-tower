@@ -19,7 +19,6 @@ Every contradiction and unlock anchor carries the exact manifest citation
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -36,6 +35,9 @@ from control_tower.synthetic.pdf_factory import (
     build_contract_corpus,
     citation_for,
     verify_manifest,
+)
+from control_tower.synthetic.pdf_factory import (
+    manifest_sha256 as compute_manifest_sha256,
 )
 
 ScalarValue = float | int | str
@@ -148,7 +150,7 @@ def build_dirty_injections(
     """Derive S1/S2 contradiction and unlock anchors from a manifest.
 
     When the manifest is not on disk, ``manifest_sha256`` defaults to the
-    SHA-256 of the canonical JSON serialization.
+    SHA-256 of the canonical on-disk manifest bytes so both paths agree.
     """
     msa_base = citation_for(manifest, "CTR-IBERPLAST-2026-MSA", "7.1")
     addendum_sla = citation_for(manifest, "CTR-IBERPLAST-2026-ADD", "7.2")
@@ -169,13 +171,11 @@ def build_dirty_injections(
     )
     _require_fragments(carrier_emergency, ("28%", "60 t"))
     _require_fragments(carrier_waiver, ("4,200 EUR", "60 t", "72 h"))
-    if manifest_sha256 is None:
-        canonical_manifest = json.dumps(
-            manifest.model_dump(mode="json"), sort_keys=True
-        ).encode("utf-8")
-        resolved_manifest_sha256 = hashlib.sha256(canonical_manifest).hexdigest()
-    else:
-        resolved_manifest_sha256 = manifest_sha256
+    resolved_manifest_sha256 = (
+        compute_manifest_sha256(manifest)
+        if manifest_sha256 is None
+        else manifest_sha256
+    )
 
     s1_contradiction = ContractContradiction(
         contradiction_id="S1-IBERPLAST-SLA-CLIFF",
@@ -188,7 +188,7 @@ def build_dirty_injections(
         stale_erp_values={
             "sla_penalty_eur_per_hour": S1_STALE_SLA_EUR_PER_HOUR,
             "stoppage_cliff_eur": 0.0,
-            "stoppage_threshold_hours": S1_STOCKOUT_CLIFF_HOURS,
+            "stoppage_threshold_hours": None,
         },
         contract_values={
             "sla_penalty_eur_per_hour": S1_CONTRACT_SLA_EUR_PER_HOUR,
@@ -279,9 +279,7 @@ def build_dirty_contract_artifacts(
 ) -> DirtyContractArtifacts:
     """Build PDFs + manifest + S1/S2 dirty injection report on disk."""
     manifest = build_contract_corpus(output_dir, specs)
-    manifest_path = output_dir / MANIFEST_FILENAME
-    manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    report = build_dirty_injections(manifest, manifest_sha256=manifest_sha256)
+    report = build_dirty_injections(manifest)
     (output_dir / INJECTIONS_FILENAME).write_text(
         json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",

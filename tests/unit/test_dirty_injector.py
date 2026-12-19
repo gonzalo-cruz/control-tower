@@ -18,6 +18,7 @@ from control_tower.synthetic.dirty_injector import (
     S2_STRIKE_SURCHARGE_PCT,
     DirtyContractArtifacts,
     build_dirty_contract_artifacts,
+    build_dirty_injections,
 )
 from control_tower.synthetic.pdf_factory import MANIFEST_FILENAME, normalize_ws
 
@@ -74,6 +75,8 @@ def test_s1_dirty_injection_stale_erp_vs_addendum_page_4(tmp_path: Path) -> None
     assert s1.contract_values["sla_penalty_eur_per_hour"] == 3400.0
     assert s1.contract_values["stoppage_cliff_eur"] == (S1_FURNACE_RESTART_CLIFF_EUR)
     assert s1.contract_values["stoppage_cliff_eur"] == 85_000.0
+    assert s1.stale_erp_values["stoppage_threshold_hours"] is None
+    assert s1.contract_values["stoppage_threshold_hours"] == 36
     assert s1.citation.pdf_id == "CTR-IBERPLAST-2026-ADD"
     assert s1.citation.clause_id == "7.2"
     assert s1.citation.page_number == 4
@@ -167,6 +170,8 @@ def test_dirty_artifacts_json_written_and_deterministic(tmp_path: Path) -> None:
     assert artifacts_a.manifest == artifacts_b.manifest
     manifest_sha = hashlib.sha256((dir_a / MANIFEST_FILENAME).read_bytes()).hexdigest()
     assert artifacts_a.report.manifest_sha256 == manifest_sha
+    in_memory_report = build_dirty_injections(artifacts_a.manifest)
+    assert in_memory_report == artifacts_a.report
     report_bytes_a = (dir_a / INJECTIONS_FILENAME).read_bytes()
     report_bytes_b = (dir_b / INJECTIONS_FILENAME).read_bytes()
     assert report_bytes_a == report_bytes_b
