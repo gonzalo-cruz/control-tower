@@ -39,7 +39,7 @@ select
     'dependency_row_count_mismatch',
     cast(count(*) as varchar)
 from {{ ref('dependency_graph') }}
-having count(*) <> 862
+having count(*) <> 864
 
 union all
 

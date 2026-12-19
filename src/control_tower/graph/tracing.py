@@ -125,6 +125,7 @@ def configure_mlflow_tracing(
     settings: Settings | None = None,
     *,
     force: bool = False,
+    autolog: bool = True,
 ) -> bool:
     """Configure MLflow 3 tracking/autolog for the configured tracking URI.
 
@@ -152,7 +153,10 @@ def configure_mlflow_tracing(
         try:
             mlflow.set_tracking_uri(uri)
             mlflow.set_experiment(experiment_name=EXPERIMENT_NAME)
-            mlflow.langchain.autolog(silent=True, run_tracer_inline=True)
+            if autolog:
+                mlflow.langchain.autolog(silent=True, run_tracer_inline=True)
+            else:
+                mlflow.langchain.autolog(disable=True)
         except Exception as exc:
             _TRACING_ENABLED = False
             logger.warning("MLflow tracing setup failed at %s: %s", uri, exc)
@@ -431,10 +435,18 @@ def run_traced_node(
     state: Mapping[str, Any],
     execute: Callable[[], dict[str, Any]],
 ) -> dict[str, Any]:
-    """Execute one LangGraph node while annotating its MLflow span."""
+    """Execute one LangGraph node inside its own annotated MLflow child span."""
     if not _TRACING_ENABLED:
         return execute()
-    span = _current_span()
+    span_cm: Any = None
+    span: LiveSpan | None = None
+    try:
+        span_cm = mlflow.start_span(name=node_name, span_type=SpanType.CHAIN)
+        span = span_cm.__enter__()
+    except Exception as exc:  # pragma: no cover - defensive tracing guard
+        logger.debug("Could not start MLflow node span %s: %s", node_name, exc)
+        span_cm = None
+        span = _current_span()
     invocation = _ACTIVE_INVOCATION.get()
     accumulator = _UsageAccumulator()
     usage_token = _ACTIVE_USAGE.set(accumulator)
@@ -464,9 +476,9 @@ def run_traced_node(
             )
     try:
         result = execute()
-    except BaseException as exc:
+    except BaseException:
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
-        interrupted = "interrupt" in type(exc).__name__.lower()
+        interrupted = "interrupt" in type(sys.exc_info()[1]).__name__.lower()
         status = "interrupted" if interrupted else "failed"
         attrs = {
             "latency_ms": latency_ms,
@@ -490,6 +502,14 @@ def run_traced_node(
             _refresh_invocation_root(invocation)
             _update_trace_context(invocation)
         _ACTIVE_USAGE.reset(usage_token)
+        if span_cm is not None:
+            with suppress(Exception):
+                if interrupted:
+                    # LangGraph interrupt() is normal HITL control flow; do not
+                    # attach its large payload as an MLflow exception event.
+                    span_cm.__exit__(None, None, None)
+                else:
+                    span_cm.__exit__(*sys.exc_info())
         raise
     latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
     merged: dict[str, Any] = dict(state)
@@ -546,6 +566,9 @@ def run_traced_node(
         _refresh_invocation_root(invocation)
         _update_trace_context(invocation)
     _ACTIVE_USAGE.reset(usage_token)
+    if span_cm is not None:
+        with suppress(Exception):
+            span_cm.__exit__(None, None, None)
     return result
 
 

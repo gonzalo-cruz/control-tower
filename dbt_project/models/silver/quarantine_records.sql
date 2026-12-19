@@ -86,8 +86,18 @@ inventory_quarantine as (
 shipments_ranked as (
     select
         *,
+        case
+            when mode in ('TRUCK', 'RAIL', 'SEA')
+                and eta_at >= depart_at then 1
+            else 0
+        end as base_valid,
         row_number() over (
-            partition by shipment_id
+            partition by shipment_id,
+                case
+                    when mode in ('TRUCK', 'RAIL', 'SEA')
+                        and eta_at >= depart_at then 1
+                    else 0
+                end
             order by ingested_at asc, coalesce(eta_at, depart_at)
         ) as row_num
     from {{ ref('stg_erp_shipments') }}

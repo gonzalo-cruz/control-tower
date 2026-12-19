@@ -26,6 +26,7 @@ data/raw/
 data/delta/
 data/duckdb/
 data/outputs/
+data/evals/
 data/cache/
 *.duckdb
 *.duckdb.wal

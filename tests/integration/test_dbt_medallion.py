@@ -117,7 +117,7 @@ def test_dbt_medallion_build_and_test_green(tmp_path: Path) -> None:
     try:
         assert con.execute("select count(*) from silver.orders").fetchone() == (432,)
         assert con.execute("select count(*) from silver.inventory").fetchone() == (29,)
-        assert con.execute("select count(*) from silver.shipments").fetchone() == (862,)
+        assert con.execute("select count(*) from silver.shipments").fetchone() == (864,)
         assert con.execute(
             "select count(*), count(eta_slip_minutes) from silver.telemetry_events"
         ).fetchone() == (864, 864)
@@ -193,7 +193,7 @@ def test_dbt_medallion_build_and_test_green(tmp_path: Path) -> None:
         dep_summary = con.execute(
             "select count(*), count(distinct shipment_id) from gold.dependency_graph"
         ).fetchone()
-        assert dep_summary == (862, 862)
+        assert dep_summary == (864, 864)
         expected_hours = dataset.ground_truth.baseline_reference.hub_buffer_hours
         actual_hours = {
             (hub_id, sku_id): hours
