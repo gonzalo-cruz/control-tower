@@ -240,6 +240,7 @@ class WaiverRelaxation(BaseModel):
     extra_terminal_supply_t: dict[str, dict[str, float]] = Field(default_factory=dict)
     extra_edge_capacity_pct: float = Field(default=0.0, ge=0.0)
     sla_penalty_discount_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    sla_waived_customer_ids: tuple[str, ...] = ()
     cliff_waived_customer_ids: tuple[str, ...] = ()
 
 

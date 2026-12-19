@@ -111,6 +111,8 @@ class ForceMajeureEvaluation(BaseModel):
 
     eligible: bool
     clause_id: str
+    incident_id: str | None = None
+    entity_id: str | None = None
     trigger_kind: TriggerKind | None = None
     affected_node_id: str | None = None
     trigger_started_at: datetime | None = None

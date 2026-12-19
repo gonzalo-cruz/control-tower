@@ -10,10 +10,20 @@ charging the exact contractual fee, verifies every surviving move with
 Design invariants:
 - No LLM performs fee extraction, ROI arithmetic, or eligibility math.
 - Bottlenecks come exclusively from ``SensitivityReport``; Force Majeure
-  requires an eligible ``ForceMajeureEvaluation`` with a telemetry SHA-256.
+  requires an eligible ``ForceMajeureEvaluation`` with a telemetry SHA-256
+  linked to the problem's incident/node/entity when present.
 - Base ``MSA`` documents can never produce an ``UnlockMove``.
-- Counterfactual re-solves compare apples-to-apples anchors and drop any
-  candidate with non-positive net ROI or failed verifier checks.
+- Feasible counterfactual re-solves compare apples-to-apples anchors, scope
+  Force Majeure SLA/cliff relief strictly to the signatory customer, charge
+  per-lane fees per waived rail lane, and verify ROI + plan + citation via
+  ``verify_unlock_move`` (``roi_verified=True``).
+- ``INFEASIBLE`` rescues verify the counterfactual plan and citation via
+  ``verify_plan`` + ``verify_citation`` while setting ``roi_verified=False``
+  (no feasible baseline exists for ``verify_unlock_move``); unpriced rescues
+  compare against a solver-verified ``allow_final_backlog=True`` baseline
+  (no heuristic VIP cliffs).
+- Independent PDF citation verification runs when ``clause_evidence_by_chunk``
+  or ``pdf_dir`` is supplied (``citation_verified_independently=True``).
 """
 
 from __future__ import annotations
@@ -24,9 +34,11 @@ import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 
 import psycopg
+import pymupdf
 from pydantic import BaseModel, ConfigDict, Field
 
 from control_tower.domain.force_majeure import ForceMajeureEvaluation
@@ -54,7 +66,7 @@ from control_tower.domain.verifier import (
 )
 from control_tower.rag.retriever import BBox, DocType, RetrievalHit, RetrievalResult
 from control_tower.rag.retriever import hybrid_search as default_hybrid_search
-from control_tower.synthetic.pdf_factory import ClauseCitation
+from control_tower.synthetic.pdf_factory import ClauseCitation, normalize_ws
 
 logger = logging.getLogger(__name__)
 
@@ -74,17 +86,17 @@ MoveType = Literal["APPLY_WAIVER", "INVOKE_FORCE_MAJEURE", "SPOT_CHARTER"]
 ExposureBasis = Literal[
     "solver_feasible_delta",
     "caller_infeasible_exposure",
-    "iis_vip_cliff_sla_exposure",
+    "solver_backlog_delta",
 ]
 
 _RAIL_WAIVER_FEE_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(
         r"(?:EUR\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*EUR)"
-        r"\s*(?:waiver\s+fee|fee)",
+        r"\s+waiver\s+fee",
         re.IGNORECASE,
     ),
     re.compile(
-        r"payment\s+of\s+(?:a\s+)?(?:EUR\s*([\d,]+(?:\.\d{1,2})?)|"
+        r"waiver\s+fee\s*(?:of\s+)?(?:EUR\s*([\d,]+(?:\.\d{1,2})?)|"
         r"([\d,]+(?:\.\d{1,2})?)\s*EUR)",
         re.IGNORECASE,
     ),
@@ -97,16 +109,13 @@ _SPOT_CHARTER_FEE_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     ),
     re.compile(
         r"(?:EUR\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*EUR)"
-        r"\s*(?:fee\s+for\s+(?:one\s+)?(?:dedicated\s+)?(?:road\s+)?)?"
+        r"\s+fee\s+for\s+(?:one\s+)?(?:dedicated\s+)?(?:road\s+)?"
         r"spot\s+charter",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:EUR\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*EUR)\s*fee",
         re.IGNORECASE,
     ),
 )
 _PER_LANE_RE: Final[re.Pattern[str]] = re.compile(r"\bper\s+lane\b", re.IGNORECASE)
+_BBOX_CLIP_PADDING_PT: Final[float] = 0.75
 
 
 class RetrieverFn(Protocol):
@@ -175,6 +184,8 @@ class UnlockMove(BaseModel):
     unmet_avoided_tonnes: float = Field(default=0.0, ge=0.0)
     telemetry_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     verified: bool = True
+    roi_verified: bool = True
+    citation_verified_independently: bool = False
     verification_issues: tuple[str, ...] = ()
     counterfactual_plan_id: str
     counterfactual_status: SolverStatus
@@ -286,7 +297,7 @@ def _parse_eur_amount(
             value = float(cleaned)
         except ValueError:
             continue
-        if value >= 0.0:
+        if value > 0.0:
             return round(value, 2)
     return None
 
@@ -445,7 +456,7 @@ def _build_targeted_queries(
                     f"Force Majeure Relief Trigger clause {fm_eval.clause_id} "
                     "Service Level Penalty suspended cliff"
                 ),
-                doc_types=("ADDENDUM", "ADR_ESG_CHARTER"),
+                doc_types=("ADDENDUM",),
                 source_bottleneck_ids=tuple(source_ids),
                 kind="force_majeure",
                 fm_evaluation=fm_eval,
@@ -455,21 +466,61 @@ def _build_targeted_queries(
     return tuple(queries)
 
 
-def _clause_evidence_for_hit(
+def _resolve_clause_evidence(
     hit: RetrievalHit,
     evidence_override: Mapping[str, ClauseEvidence] | None,
-) -> ClauseEvidence:
+    pdf_dir: Path | None,
+) -> tuple[ClauseEvidence, bool]:
+    """Return ``(evidence, verified_independently)`` for citation checking."""
     if evidence_override and hit.chunk_id in evidence_override:
-        return evidence_override[hit.chunk_id]
-    return ClauseEvidence(
-        pdf_id=hit.pdf_id,
-        doc_type=hit.doc_type,
-        entity_id=hit.entity_id,
-        clause_id=hit.clause_id,
-        page_number=hit.page_number,
-        bbox_json=hit.bbox_json,
-        page_text=hit.content,
-        bbox_text=hit.content,
+        return evidence_override[hit.chunk_id], True
+
+    if pdf_dir is not None:
+        base_dir = pdf_dir.resolve()
+        candidate_pdf = (base_dir / f"{hit.pdf_id}.pdf").resolve()
+        if candidate_pdf.is_relative_to(base_dir) and candidate_pdf.is_file():
+            with pymupdf.open(candidate_pdf) as doc:  # type: ignore[no-untyped-call]
+                if 1 <= hit.page_number <= doc.page_count:
+                    page = doc[hit.page_number - 1]
+                    pw = float(page.rect.width)
+                    ph = float(page.rect.height)
+                    x0, y0, x1, y1 = hit.bbox_json
+                    clip = pymupdf.Rect(  # type: ignore[no-untyped-call]
+                        max(0.0, x0 * pw - _BBOX_CLIP_PADDING_PT),
+                        max(0.0, y0 * ph - _BBOX_CLIP_PADDING_PT),
+                        min(pw, x1 * pw + _BBOX_CLIP_PADDING_PT),
+                        min(ph, y1 * ph + _BBOX_CLIP_PADDING_PT),
+                    )
+                    page_text = normalize_ws(page.get_text("text"))
+                    bbox_text = normalize_ws(
+                        page.get_text("text", clip=clip, sort=True)
+                    )
+                    return (
+                        ClauseEvidence(
+                            pdf_id=hit.pdf_id,
+                            doc_type=hit.doc_type,
+                            entity_id=hit.entity_id,
+                            clause_id=hit.clause_id,
+                            page_number=hit.page_number,
+                            bbox_json=hit.bbox_json,
+                            page_text=page_text,
+                            bbox_text=bbox_text,
+                        ),
+                        True,
+                    )
+
+    return (
+        ClauseEvidence(
+            pdf_id=hit.pdf_id,
+            doc_type=hit.doc_type,
+            entity_id=hit.entity_id,
+            clause_id=hit.clause_id,
+            page_number=hit.page_number,
+            bbox_json=hit.bbox_json,
+            page_text=hit.content,
+            bbox_text=hit.content,
+        ),
+        False,
     )
 
 
@@ -513,36 +564,36 @@ def _choose_spot_charter_terminal(
 
 def _estimate_infeasible_exposure(
     problem: SolverProblem,
-    iis: IISConflict,
     *,
     caller_exposure_eur: float | None,
-) -> tuple[float, ExposureBasis]:
-    """Compute honest baseline failure exposure for an ``INFEASIBLE`` problem."""
+) -> tuple[float, ExposureBasis, float, int]:
+    """Compute honest baseline exposure for an ``INFEASIBLE`` problem.
+
+    Returns ``(baseline_cost_eur, exposure_basis, solve_time_ms, solve_count)``.
+    Never fabricates heuristic VIP cliffs; uses either caller-supplied exposure
+    or the solver's own ``verify_plan``-checked ``allow_final_backlog=True``
+    plan cost (transport + SLA + streak-triggered cliffs).
+    """
     if caller_exposure_eur is not None:
-        return caller_exposure_eur, "caller_infeasible_exposure"
-
-    node_by_id = {n.node_id: n for n in problem.nodes}
-    deficit_buckets_by_customer: dict[str, set[int]] = defaultdict(set)
-    for entry in iis.shortfall_entries:
-        deficit_buckets_by_customer[entry.customer_id].add(entry.bucket_index)
-
-    avoided_penalty = 0.0
-    for customer_id, buckets in deficit_buckets_by_customer.items():
-        node = node_by_id.get(customer_id)
-        if node is None:
-            continue
-        avoided_penalty += node.sla_penalty_eur_per_hour * (
-            len(buckets) * problem.bucket_hours
-        )
-        if node.tier == "VIP":
-            avoided_penalty += node.stoppage_cliff_eur
+        return caller_exposure_eur, "caller_infeasible_exposure", 0.0, 0
 
     backlog_problem = problem.model_copy(update={"allow_final_backlog": True})
     backlog_plan = solve_single(backlog_problem, anchor="MIN_COST")
-    base_transport = (
-        backlog_plan.metrics.transport_cost_eur if backlog_plan is not None else 0.0
+    if backlog_plan is None:
+        return 0.0, "solver_backlog_delta", 0.0, 1
+    check = verify_plan(backlog_problem, backlog_plan)
+    if not check.valid:
+        logger.warning(
+            "Backlog exposure plan failed verifier for %s: %s",
+            problem.incident_id,
+            [issue.code for issue in check.issues],
+        )
+    return (
+        round(backlog_plan.metrics.total_cost_eur, 2),
+        "solver_backlog_delta",
+        backlog_plan.solve_time_ms,
+        1,
     )
-    return round(base_transport + avoided_penalty, 2), "iis_vip_cliff_sla_exposure"
 
 
 def _parse_candidate_from_hit(
@@ -645,6 +696,36 @@ def _parse_candidate_from_hit(
             )
             return None
         if hit.doc_type != "ADDENDUM":
+            rejected.append(
+                RejectedArbitrageCandidate(
+                    candidate_id=f"{hit.pdf_id}:{hit.clause_id}",
+                    move_type="INVOKE_FORCE_MAJEURE",
+                    reason="non_addendum_force_majeure_doc",
+                    pdf_id=hit.pdf_id,
+                    clause_id=hit.clause_id,
+                    source_bottleneck_ids=query.source_bottleneck_ids,
+                    details=(
+                        f"Force Majeure unlock requires an ADDENDUM clause, "
+                        f"got {hit.doc_type}"
+                    ),
+                )
+            )
+            return None
+        if fm_eval.entity_id is not None and hit.entity_id != fm_eval.entity_id:
+            rejected.append(
+                RejectedArbitrageCandidate(
+                    candidate_id=f"{hit.pdf_id}:{hit.clause_id}",
+                    move_type="INVOKE_FORCE_MAJEURE",
+                    reason="force_majeure_entity_mismatch",
+                    pdf_id=hit.pdf_id,
+                    clause_id=hit.clause_id,
+                    source_bottleneck_ids=query.source_bottleneck_ids,
+                    details=(
+                        f"Evaluation entity {fm_eval.entity_id!r} != "
+                        f"clause entity {hit.entity_id!r}"
+                    ),
+                )
+            )
             return None
         return _ParsedClauseCandidate(
             move_type="INVOKE_FORCE_MAJEURE",
@@ -708,6 +789,47 @@ def _build_waiver_for_candidate(
             sensitivity.iis is not None
             and "RAIL-MIN-LOTS" in sensitivity.iis.constraint_ids
         ):
+            if candidate.per_lane:
+                banned_nodes = {
+                    c.target_id
+                    for c in problem.operator_constraints
+                    if c.kind == "ban_node"
+                }
+                banned_edges = {
+                    c.target_id
+                    for c in problem.operator_constraints
+                    if c.kind == "ban_edge"
+                }
+                banned_modes = {
+                    c.target_id
+                    for c in problem.operator_constraints
+                    if c.kind == "ban_mode"
+                }
+                if "RAIL" in banned_modes:
+                    return None, ("RAIL-MIN-LOTS",), 0.0, "rail_mode_banned"
+                min_lot_rail_edges = sorted(
+                    edge.edge_id
+                    for edge in problem.edges
+                    if edge.mode == "RAIL"
+                    and edge.min_lot_tonnes is not None
+                    and edge.edge_id not in banned_edges
+                    and edge.source_node_id not in banned_nodes
+                    and edge.target_node_id not in banned_nodes
+                )
+                if not min_lot_rail_edges:
+                    return None, ("RAIL-MIN-LOTS",), 0.0, "no_rail_min_lot_edges"
+                total_fee = round(candidate.fee_eur * len(min_lot_rail_edges), 2)
+                return (
+                    WaiverRelaxation(
+                        waiver_id=f"UNLOCK-{problem.incident_id}-RAIL-{hit.clause_id}-LANES",
+                        fee_eur=total_fee,
+                        waive_rail_min_lots=False,
+                        waived_rail_edge_ids=tuple(min_lot_rail_edges),
+                    ),
+                    ("RAIL-MIN-LOTS",),
+                    0.0,
+                    None,
+                )
             return (
                 WaiverRelaxation(
                     waiver_id=f"UNLOCK-{problem.incident_id}-RAIL-{hit.clause_id}-ALL",
@@ -733,7 +855,8 @@ def _build_waiver_for_candidate(
             WaiverRelaxation(
                 waiver_id=f"UNLOCK-{problem.incident_id}-FM-{hit.clause_id}-{hit.entity_id}",
                 fee_eur=0.0,
-                sla_penalty_discount_pct=100.0,
+                sla_penalty_discount_pct=0.0,
+                sla_waived_customer_ids=(hit.entity_id,),
                 cliff_waived_customer_ids=(hit.entity_id,),
             ),
             source_ids,
@@ -808,6 +931,7 @@ def run_waiver_arbitrage(
     database_url: str | None = None,
     retriever: RetrieverFn | None = None,
     clause_evidence_by_chunk: Mapping[str, ClauseEvidence] | None = None,
+    pdf_dir: Path | None = None,
     config: WaiverArbitrageConfig | None = None,
 ) -> WaiverArbitrageResult:
     """Execute the closed-loop IIS/shadow-price -> RAG -> solver arbitrage step.
@@ -825,6 +949,8 @@ def run_waiver_arbitrage(
         retriever: Optional override matching ``hybrid_search`` signature.
         clause_evidence_by_chunk: Optional trusted page-level clause evidence
             for strict ``domain/verifier.py`` citation verification.
+        pdf_dir: Optional directory containing ``<pdf_id>.pdf`` files used for
+            independent PyMuPDF page/bbox extraction when overrides are absent.
         config: Optional arbitrage limits and tuning parameters.
 
     Returns:
@@ -861,6 +987,7 @@ def run_waiver_arbitrage(
 
     rejected: list[RejectedArbitrageCandidate] = []
     eligible_fm_evals: list[ForceMajeureEvaluation] = []
+    problem_node_ids = {n.node_id for n in problem.nodes}
     for fm_eval in force_majeure_evaluations:
         if not fm_eval.eligible:
             rejected.append(
@@ -882,6 +1009,40 @@ def run_waiver_arbitrage(
                     reason="force_majeure_missing_telemetry_hash",
                     clause_id=fm_eval.clause_id,
                     details="Eligible Force Majeure lacks SHA-256 telemetry digest",
+                )
+            )
+            continue
+        if (
+            fm_eval.incident_id is not None
+            and fm_eval.incident_id != problem.incident_id
+        ):
+            rejected.append(
+                RejectedArbitrageCandidate(
+                    candidate_id=f"FM:{fm_eval.clause_id}:{fm_eval.affected_node_id or 'UNKNOWN'}",
+                    move_type="INVOKE_FORCE_MAJEURE",
+                    reason="force_majeure_incident_mismatch",
+                    clause_id=fm_eval.clause_id,
+                    details=(
+                        f"Evaluation incident_id {fm_eval.incident_id!r} != "
+                        f"problem incident_id {problem.incident_id!r}"
+                    ),
+                )
+            )
+            continue
+        if (
+            fm_eval.affected_node_id is not None
+            and fm_eval.affected_node_id not in problem_node_ids
+        ):
+            rejected.append(
+                RejectedArbitrageCandidate(
+                    candidate_id=f"FM:{fm_eval.clause_id}:{fm_eval.affected_node_id}",
+                    move_type="INVOKE_FORCE_MAJEURE",
+                    reason="force_majeure_node_not_in_problem",
+                    clause_id=fm_eval.clause_id,
+                    details=(
+                        f"Affected node {fm_eval.affected_node_id!r} is not "
+                        f"present in problem {problem.incident_id!r}"
+                    ),
                 )
             )
             continue
@@ -950,7 +1111,20 @@ def run_waiver_arbitrage(
 
     for candidate in candidates:
         if re_solve_count >= cfg.max_re_solves:
-            break
+            rejected.append(
+                RejectedArbitrageCandidate(
+                    candidate_id=f"{candidate.hit.pdf_id}:{candidate.hit.clause_id}",
+                    move_type=candidate.move_type,
+                    reason="max_re_solves_exhausted",
+                    pdf_id=candidate.hit.pdf_id,
+                    clause_id=candidate.hit.clause_id,
+                    fee_eur=candidate.fee_eur,
+                    details=(
+                        f"Skipped because max_re_solves={cfg.max_re_solves} was reached"
+                    ),
+                )
+            )
+            continue
         waiver, source_ids, avoided_tonnes, skip_reason = _build_waiver_for_candidate(
             problem=problem,
             sensitivity=sensitivity,
@@ -998,17 +1172,19 @@ def run_waiver_arbitrage(
             base_cost = baseline_plan.metrics.total_cost_eur
             exposure_basis: ExposureBasis = "solver_feasible_delta"
         else:
-            iis = sensitivity.iis
-            if iis is None:
-                raise ValueError(
-                    "INFEASIBLE sensitivity report requires an iis conflict"
-                )
             if cached_infeasible_exposure is None:
-                cached_infeasible_exposure = _estimate_infeasible_exposure(
+                (
+                    cached_base_cost,
+                    cached_basis,
+                    backlog_ms,
+                    backlog_count,
+                ) = _estimate_infeasible_exposure(
                     problem,
-                    iis,
                     caller_exposure_eur=infeasible_exposure_eur,
                 )
+                total_solve_ms += backlog_ms
+                re_solve_count += backlog_count
+                cached_infeasible_exposure = (cached_base_cost, cached_basis)
             base_cost, exposure_basis = cached_infeasible_exposure
 
         cf_cost = cf_plan.metrics.total_cost_eur
@@ -1016,7 +1192,10 @@ def run_waiver_arbitrage(
         net_roi = round(gross_savings - fee_eur, 2)
         roi_ratio = round(gross_savings / fee_eur, 4) if fee_eur > _EPS else None
 
-        if net_roi <= _EPS:
+        # Require positive net ROI for feasible optimizations and caller-priced
+        # rescues; keep unpriced backlog-delta rescues that restore feasibility
+        # (with their real solver delta and roi_verified=False).
+        if net_roi <= _EPS and exposure_basis != "solver_backlog_delta":
             rejected.append(
                 RejectedArbitrageCandidate(
                     candidate_id=waiver.waiver_id,
@@ -1060,7 +1239,9 @@ def run_waiver_arbitrage(
             ),
             telemetry_sha256=telemetry_sha256,
         )
-        evidence = _clause_evidence_for_hit(hit, clause_evidence_by_chunk)
+        evidence, citation_independent = _resolve_clause_evidence(
+            hit, clause_evidence_by_chunk, pdf_dir
+        )
 
         if baseline_plan is not None:
             verification = verify_unlock_move(
@@ -1075,6 +1256,7 @@ def run_waiver_arbitrage(
             )
             issue_codes = tuple(issue.code for issue in verification.issues)
             is_valid = verification.valid
+            roi_verified = verification.valid
         else:
             plan_check = verify_plan(cf_problem, cf_plan)
             citation_claim = claim.citation
@@ -1085,6 +1267,7 @@ def run_waiver_arbitrage(
                 issue.code for issue in (*plan_check.issues, *cite_check.issues)
             )
             is_valid = plan_check.valid and cite_check.valid
+            roi_verified = False
 
         if not is_valid:
             rejected.append(
@@ -1127,6 +1310,8 @@ def run_waiver_arbitrage(
                 unmet_avoided_tonnes=avoided_tonnes,
                 telemetry_sha256=telemetry_sha256,
                 verified=True,
+                roi_verified=roi_verified,
+                citation_verified_independently=citation_independent,
                 verification_issues=(),
                 counterfactual_plan_id=cf_plan.plan_id,
                 counterfactual_status=cf_plan.status,
@@ -1134,7 +1319,14 @@ def run_waiver_arbitrage(
             )
         )
 
-    unlock_moves.sort(key=lambda m: (-m.net_roi_eur, m.fee_eur, m.unlock_id))
+    unlock_moves.sort(
+        key=lambda m: (
+            not (m.net_roi_eur > _EPS),
+            -m.net_roi_eur,
+            m.fee_eur,
+            m.unlock_id,
+        )
+    )
 
     baseline_cost_out: float | None = None
     if baseline_plan is not None:
@@ -1175,6 +1367,8 @@ def waiver_arbitrage_node(
     conn: psycopg.Connection[Any] | None = None,
     database_url: str | None = None,
     retriever: RetrieverFn | None = None,
+    clause_evidence_by_chunk: Mapping[str, ClauseEvidence] | None = None,
+    pdf_dir: Path | None = None,
     config: WaiverArbitrageConfig | None = None,
 ) -> dict[str, Any]:
     """LangGraph-compatible node wrapper emitting JSON-serializable state updates.
@@ -1207,6 +1401,8 @@ def waiver_arbitrage_node(
         conn=conn,
         database_url=database_url,
         retriever=retriever,
+        clause_evidence_by_chunk=clause_evidence_by_chunk,
+        pdf_dir=pdf_dir,
         config=config,
     )
     return {

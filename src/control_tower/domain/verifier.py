@@ -277,6 +277,7 @@ def _active_waiver_state(
     float,
     float,
     frozenset[str],
+    frozenset[str],
 ]:
     """Recompute aggregated waiver effects exactly as defined by the contract."""
     fee = 0.0
@@ -286,6 +287,7 @@ def _active_waiver_state(
     extra_supply: dict[tuple[str, str], float] = defaultdict(float)
     extra_cap_pct = 0.0
     sla_discount = 0.0
+    sla_waived: set[str] = set()
     cliff_waived: set[str] = set()
     for waiver in problem.waivers:
         fee += waiver.fee_eur
@@ -299,6 +301,7 @@ def _active_waiver_state(
                     extra_supply[(node_id, sku_id)] += tonnes
         extra_cap_pct = max(extra_cap_pct, waiver.extra_edge_capacity_pct)
         sla_discount = max(sla_discount, waiver.sla_penalty_discount_pct)
+        sla_waived.update(waiver.sla_waived_customer_ids)
         cliff_waived.update(waiver.cliff_waived_customer_ids)
     return (
         fee,
@@ -308,6 +311,7 @@ def _active_waiver_state(
         dict(extra_supply),
         extra_cap_pct,
         max(0.0, 1.0 - sla_discount / 100.0),
+        frozenset(sla_waived),
         frozenset(cliff_waived),
     )
 
@@ -583,6 +587,7 @@ def verify_plan(problem: SolverProblem, plan: SolutionPlan) -> VerificationRepor
         extra_supply,
         extra_cap_pct,
         sla_factor,
+        sla_waived,
         cliff_waived,
     ) = _active_waiver_state(problem)
     banned_nodes, banned_edges, banned_modes = _active_bans(problem, lifted)
@@ -1132,7 +1137,12 @@ def verify_plan(problem: SolverProblem, plan: SolutionPlan) -> VerificationRepor
             late_flags.append(is_late)
             if is_late:
                 total_delay_hours += bucket_hours
-                sla_penalty += node.sla_penalty_eur_per_hour * sla_factor * bucket_hours
+                eff_sla = (
+                    0.0
+                    if customer_id in sla_waived
+                    else node.sla_penalty_eur_per_hour * sla_factor
+                )
+                sla_penalty += eff_sla * bucket_hours
                 if node.tier == "VIP":
                     vip_late_hours += bucket_hours
         cliff_eur = 0.0 if customer_id in cliff_waived else node.stoppage_cliff_eur

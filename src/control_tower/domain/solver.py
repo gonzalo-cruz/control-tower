@@ -200,6 +200,7 @@ class _ActiveWaiverState:
     extra_terminal_supply_t: dict[tuple[str, str], float]
     extra_edge_capacity_pct: float
     sla_discount_factor: float
+    sla_waived_customer_ids: frozenset[str]
     cliff_waived_customer_ids: frozenset[str]
 
 
@@ -255,6 +256,7 @@ def _aggregate_waivers(problem: SolverProblem) -> _ActiveWaiverState:
     extra_supply: dict[tuple[str, str], float] = defaultdict(float)
     extra_cap_pct = 0.0
     sla_discount = 0.0
+    sla_waived: set[str] = set()
     cliff_waived: set[str] = set()
     for waiver in problem.waivers:
         fee += waiver.fee_eur
@@ -268,6 +270,7 @@ def _aggregate_waivers(problem: SolverProblem) -> _ActiveWaiverState:
                     extra_supply[(node_id, sku_id)] += tonnes
         extra_cap_pct = max(extra_cap_pct, waiver.extra_edge_capacity_pct)
         sla_discount = max(sla_discount, waiver.sla_penalty_discount_pct)
+        sla_waived.update(waiver.sla_waived_customer_ids)
         cliff_waived.update(waiver.cliff_waived_customer_ids)
     return _ActiveWaiverState(
         fee_eur=fee,
@@ -277,6 +280,7 @@ def _aggregate_waivers(problem: SolverProblem) -> _ActiveWaiverState:
         extra_terminal_supply_t=dict(extra_supply),
         extra_edge_capacity_pct=extra_cap_pct,
         sla_discount_factor=max(0.0, 1.0 - sla_discount / 100.0),
+        sla_waived_customer_ids=frozenset(sla_waived),
         cliff_waived_customer_ids=frozenset(cliff_waived),
     )
 
@@ -1276,7 +1280,11 @@ def _apply_coupled_objective(
 
     for (cid, _t), u_var in model.u_late_vars.items():
         node = ctx.node_by_id[cid]
-        eff_sla = node.sla_penalty_eur_per_hour * ctx.waiver_state.sla_discount_factor
+        eff_sla = (
+            0.0
+            if cid in ctx.waiver_state.sla_waived_customer_ids
+            else node.sla_penalty_eur_per_hour * ctx.waiver_state.sla_discount_factor
+        )
         coeff = (
             weights.cost * eff_sla * bucket_h
             + weights.delay_eur_per_hour * bucket_h
@@ -1386,7 +1394,11 @@ def _solve_coupled_profile(
 
     for cid, skus in sorted(ctx.customer_demanded_skus.items()):
         node = ctx.node_by_id[cid]
-        eff_sla = node.sla_penalty_eur_per_hour * ctx.waiver_state.sla_discount_factor
+        eff_sla = (
+            0.0
+            if cid in ctx.waiver_state.sla_waived_customer_ids
+            else node.sla_penalty_eur_per_hour * ctx.waiver_state.sla_discount_factor
+        )
         late_flags: list[bool] = []
         for t in range(bucket_count):
             bucket_backlog = 0.0
