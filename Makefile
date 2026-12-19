@@ -1,8 +1,9 @@
-.PHONY: help verify test lint format format-check type-check check clean
+.PHONY: help verify doctor test lint format format-check type-check check clean
 
 help:
 	@echo "Available commands:"
 	@echo "  make verify       - Run the canonical verification gate (ruff, format, mypy, tests)"
+	@echo "  make doctor       - Smoke-check toolchain, Postgres+pgvector, MLflow 3, Delta"
 	@echo "  make test         - Run pytest"
 	@echo "  make lint         - Run ruff check"
 	@echo "  make format       - Format with ruff"
@@ -13,6 +14,9 @@ help:
 
 verify:
 	bash scripts/verify.sh
+
+doctor:
+	uv run python -m control_tower.doctor
 
 test:
 	uv run pytest -v

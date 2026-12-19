@@ -4,8 +4,11 @@ version = "0.1.0"
 description = "Iberian Supply Chain Disruption Control Tower (v2.0)"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "deltalake>=1.0,<2.0",
+    "httpx>=0.28,<1.0",
     "psycopg[binary]>=3.2,<4.0",
     "pydantic-settings>=2.16.4",
+    "pyarrow>=18.0,<24.0",
 ]
 
 [project.scripts]
@@ -90,3 +93,7 @@ warn_unused_configs = true
 # Add per-module [[tool.mypy.overrides]] only for genuinely untyped third-party
 # dependencies when they are introduced; a global ignore hides typo'd imports.
 exclude = ["^\\.venv/", "^\\.agents/", "^\\.claude/", "^web/", "^data/"]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
