@@ -54,7 +54,7 @@ ignore = [
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 # Ban whole classes of mistake instead of reviewing for them.
-"requests".msg = "Use httpx (already a dependency); requests is not installed."
+"requests".msg = "Use httpx for HTTP calls; requests is not installed."
 "urllib.request".msg = "Use httpx for HTTP calls instead of urllib.request."
 "pickle".msg = "Avoid raw pickle for artifacts; use joblib, safetensors, or MLflow."
 
@@ -84,5 +84,6 @@ python_version = "3.12"
 mypy_path = "src"
 strict = true
 warn_unused_configs = true
-ignore_missing_imports = true
+# Add per-module [[tool.mypy.overrides]] only for genuinely untyped third-party
+# dependencies when they are introduced; a global ignore hides typo'd imports.
 exclude = ["^\\.venv/", "^\\.agents/", "^\\.claude/", "^web/", "^data/"]
