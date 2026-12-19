@@ -43,34 +43,47 @@ def test_seed_erp_postgres_is_idempotent_and_matches_generator() -> None:
         pytest.skip(f"PostgreSQL unavailable at {settings.database_url}: {exc}")
 
     dataset = generate_dataset()
-    first = seed_erp_postgres(dataset=dataset)
-    second = seed_erp_postgres(dataset=dataset)
-    assert second.applied_migrations == ()
-    assert first.customers == len(dataset.erp_baseline.customers) == 18
-    assert first.orders == len(dataset.erp_baseline.orders) == 432
-    assert first.shipments == len(dataset.erp_baseline.shipments) == 864
-    assert first.allocations == len(dataset.erp_baseline.allocations) == 864
-    assert first.inventory == len(dataset.erp_baseline.inventory) == 31
+    try:
+        first = seed_erp_postgres(dataset=dataset)
+        second = seed_erp_postgres(dataset=dataset)
+        assert second.applied_migrations == ()
+        assert first.customers == len(dataset.erp_baseline.customers) == 18
+        assert first.orders == len(dataset.erp_baseline.orders) == 432
+        assert first.shipments == len(dataset.erp_baseline.shipments) == 864
+        assert first.allocations == len(dataset.erp_baseline.allocations) == 864
+        assert first.inventory == len(dataset.erp_baseline.inventory) == 31
 
-    with psycopg.connect(settings.database_url) as conn:
-        counts: dict[str, int] = {}
-        for table in ("customers", "orders", "shipments", "allocations", "inventory"):
-            row = conn.execute(f"SELECT count(*) FROM erp.{table}").fetchone()  # noqa: S608
-            assert row is not None
-            counts[table] = int(row[0])
-        vip = conn.execute(
-            "SELECT tier, sla_penalty_eur_per_hour, stoppage_cliff_eur, "
-            "stoppage_threshold_hours "
-            "FROM erp.customers WHERE customer_id = 'CUST-IBERPLAST'"
-        ).fetchone()
-    assert counts == {
-        "customers": 18,
-        "orders": 432,
-        "shipments": 864,
-        "allocations": 864,
-        "inventory": 31,
-    }
-    assert vip == ("VIP", Decimal("1200.00"), Decimal("0.00"), 36)
+        with psycopg.connect(settings.database_url) as conn:
+            counts: dict[str, int] = {}
+            for table in (
+                "customers",
+                "orders",
+                "shipments",
+                "allocations",
+                "inventory",
+            ):
+                row = conn.execute(f"SELECT count(*) FROM erp.{table}").fetchone()  # noqa: S608
+                assert row is not None
+                counts[table] = int(row[0])
+            vip = conn.execute(
+                "SELECT tier, sla_penalty_eur_per_hour, stoppage_cliff_eur, "
+                "stoppage_threshold_hours "
+                "FROM erp.customers WHERE customer_id = 'CUST-IBERPLAST'"
+            ).fetchone()
+        assert counts == {
+            "customers": 18,
+            "orders": 432,
+            "shipments": 864,
+            "allocations": 864,
+            "inventory": 31,
+        }
+        assert vip == ("VIP", Decimal("1200.00"), Decimal("0.00"), 36)
+    finally:
+        with psycopg.connect(settings.database_url) as conn:
+            conn.execute(
+                "TRUNCATE TABLE erp.allocations, erp.shipments, erp.orders, "
+                "erp.inventory, erp.customers"
+            )
 
 
 def test_snapshot_pipeline_e2e_under_15s(tmp_path: Path) -> None:
