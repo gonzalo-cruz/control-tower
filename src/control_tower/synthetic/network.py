@@ -129,8 +129,15 @@ class Customer(BaseModel):
                 raise ValueError(f"{self.node_id} VIP cliff outside 55k-95k EUR")
             if not 24 <= self.stoppage_threshold_hours <= 36:
                 raise ValueError(f"{self.node_id} VIP cliff threshold outside 24-36 h")
-        elif self.stoppage_cliff_eur != 0.0:
-            raise ValueError(f"Non-VIP customer {self.node_id} must not carry a cliff")
+        else:
+            if self.stoppage_cliff_eur != 0.0:
+                raise ValueError(
+                    f"Non-VIP customer {self.node_id} must not carry a cliff"
+                )
+            if self.tier == "SPOT" and self.sla_penalty_eur_per_hour != 0.0:
+                raise ValueError(
+                    f"SPOT customer {self.node_id} must have zero committed SLA"
+                )
         return self
 
 
@@ -291,9 +298,17 @@ class IberianNetwork(BaseModel):
                 raise ValueError(f"SKU {sku.sku_id} cannot be self-incompatible")
 
         for customer in self.customers:
-            unknown = set(customer.served_sku_ids) - sku_id_set
+            served = set(customer.served_sku_ids)
+            unknown = served - sku_id_set
             if unknown:
                 raise ValueError(f"{customer.node_id} serves unknown SKUs {unknown}")
+            for sku_id in served:
+                conflict = served & set(self.sku_by_id[sku_id].incompatible_sku_ids)
+                if conflict:
+                    raise ValueError(
+                        f"{customer.node_id} serves incompatible SKUs "
+                        f"{sku_id}/{sorted(conflict)}"
+                    )
 
         edge_ids = [edge.edge_id for edge in self.edges]
         if len(set(edge_ids)) != len(edge_ids):
@@ -310,10 +325,17 @@ class IberianNetwork(BaseModel):
                 raise ValueError(f"{edge.edge_id} has unknown source")
             if edge.target_node_id not in node_id_set:
                 raise ValueError(f"{edge.edge_id} has unknown target")
-            if node_types[edge.source_node_id] == "customer":
+            source_type = node_types[edge.source_node_id]
+            target_type = node_types[edge.target_node_id]
+            if source_type == "customer":
                 raise ValueError(f"Customer cannot be a source: {edge.edge_id}")
-            if node_types[edge.target_node_id] == "terminal" and not (
-                node_types[edge.source_node_id] == "terminal" and edge.mode == "SEA"
+            if source_type == "terminal" and target_type == "customer":
+                raise ValueError(
+                    "Two-echelon network forbids a terminal->customer lane: "
+                    f"{edge.edge_id}"
+                )
+            if target_type == "terminal" and not (
+                source_type == "terminal" and edge.mode == "SEA"
             ):
                 raise ValueError(
                     f"Only SEA coastal cabotage may target a terminal: {edge.edge_id}"
@@ -349,6 +371,24 @@ class IberianNetwork(BaseModel):
         return self
 
     def _assert_directed_reachability(self) -> None:
+        for terminal in self.terminals:
+            if not self.outgoing_edges(terminal.node_id):
+                raise ValueError(f"Terminal {terminal.node_id} has no outbound lanes")
+
+        adjacency = self.undirected_neighbors()
+        start = self.nodes[0].node_id
+        connected = {start}
+        stack = [start]
+        while stack:
+            current = stack.pop()
+            for peer in adjacency[current]:
+                if peer not in connected:
+                    connected.add(peer)
+                    stack.append(peer)
+        disconnected = set(self.node_by_id) - connected
+        if disconnected:
+            raise ValueError(f"Network graph is disconnected: {sorted(disconnected)}")
+
         terminal_ids = {terminal.node_id for terminal in self.terminals}
         visited = set(terminal_ids)
         frontier = list(terminal_ids)

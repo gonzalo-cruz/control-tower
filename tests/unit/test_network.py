@@ -380,3 +380,44 @@ def test_models_reject_invalid_contract_and_lane_terms() -> None:
     ]
     with pytest.raises(ValidationError, match="distinct terminals"):
         IberianNetwork.model_validate(payload)
+
+    direct_lane = {
+        "edge_id": "EDGE-TERM-CAR-CUST-IBERPLAST-TRUCK",
+        "source_node_id": "TERM-CAR",
+        "target_node_id": "CUST-IBERPLAST",
+        "mode": "TRUCK",
+        "corridor": "A-7",
+        "distance_km": 420.0,
+        "transit_hours": 4.6,
+        "capacity_t_per_day": 80.0,
+        "cost_eur_per_tonne": 74.9,
+        "co2_kg_per_tonne": 44.1,
+        "min_lot_tonnes": None,
+    }
+    payload = network.model_dump()
+    payload["edges"] = [edge.model_dump() for edge in network.edges] + [direct_lane]
+    with pytest.raises(ValidationError, match="terminal->customer"):
+        IberianNetwork.model_validate(payload)
+
+    payload = network.model_dump()
+    for customer in payload["customers"]:
+        if customer["node_id"] == "CUST-IBERPLAST":
+            customer["served_sku_ids"] = ["PP-HOMO-25", "SOLV-IND-90"]
+    with pytest.raises(ValidationError, match="incompatible SKUs"):
+        IberianNetwork.model_validate(payload)
+
+    payload = network.model_dump()
+    payload["edges"] = [
+        edge.model_dump()
+        for edge in network.edges
+        if "TERM-HUE" not in {edge.source_node_id, edge.target_node_id}
+    ]
+    with pytest.raises(ValidationError, match="TERM-HUE"):
+        IberianNetwork.model_validate(payload)
+
+    spot_payload = next(
+        customer for customer in network.customers if customer.tier == "SPOT"
+    ).model_dump()
+    spot_payload["sla_penalty_eur_per_hour"] = 9999.0
+    with pytest.raises(ValidationError, match="SPOT"):
+        Customer.model_validate(spot_payload)
