@@ -1,0 +1,10 @@
+{
+  "bytes": 3370291,
+  "feed": "dgt_datex2",
+  "fetched_at": "2026-12-19T10:13:53.970000Z",
+  "filename": "dgt_datex2.xml",
+  "publication_time": "2026-12-19T10:13:53.970000Z",
+  "sha256": "8add1f49bce5c20a8ecedd2d419c0decaf42033ed5c09097c9b175d31e42e03d",
+  "source_url": "https://nap.dgt.es/datex2/v3/dgt/SituationPublication/datex2_v37.xml",
+  "version": 1
+}
