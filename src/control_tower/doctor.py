@@ -140,7 +140,8 @@ def check_schema(settings: Settings) -> CheckResult:
         with connect(settings.database_url, autocommit=True, connect_timeout=3) as conn:
             rows = conn.execute(
                 "SELECT table_schema, table_name FROM information_schema.tables "
-                "WHERE table_schema IN ('erp', 'rag')"
+                "WHERE table_schema IN ('erp', 'rag') "
+                "AND table_type = 'BASE TABLE'"
             ).fetchall()
     except (RuntimeError, psycopg.Error) as exc:
         return CheckResult(
@@ -177,7 +178,9 @@ def check_mlflow(settings: Settings) -> CheckResult:
             detail=f"tracking URI must be http(s): {base_url}",
         )
     try:
-        with httpx.Client(timeout=_HTTP_TIMEOUT_SECONDS) as client:
+        with httpx.Client(
+            timeout=_HTTP_TIMEOUT_SECONDS, follow_redirects=True
+        ) as client:
             health = client.get(f"{base_url}/health")
             health.raise_for_status()
             version_response = client.get(f"{base_url}/version")
