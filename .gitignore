@@ -26,6 +26,7 @@ data/raw/
 data/delta/
 data/duckdb/
 data/outputs/
+data/cache/
 *.duckdb
 *.duckdb.wal
 dbt_project/target/
