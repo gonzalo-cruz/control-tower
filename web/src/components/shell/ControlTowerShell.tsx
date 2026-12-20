@@ -6,24 +6,31 @@ import {
   GRAPH_PIPELINE_NODES,
   HEADLINE_SCENARIOS,
   type AppRuntimeMode,
-  type ContradictionRecord,
   type ControlTowerSseEvent,
   type ControlTowerView,
   type DataRegionState,
   type InspectorTab,
   type LakehouseHealthResponse,
-  type NodeRunStatus,
-  type ParetoPointSummary,
   type ScenarioId,
   type StreamConnectionState,
-  type UnlockMoveSummary,
 } from "@/types/control-tower";
 import {
+  fetchIncidentBranches,
   fetchLakehouseHealth,
   getApiBaseUrl,
   openScenarioSseStream,
   openTimeTravelForkStream,
 } from "@/lib/api";
+import {
+  applySseEventToGraphStore,
+  createInitialGraphStore,
+  formatDurationBadge,
+  getActiveBranch,
+  getBranchNodeStatuses,
+  mergeBackendBranches,
+  selectBranch,
+  type GraphStoreState,
+} from "@/lib/graph-state";
 import { buildFeedTickers } from "@/lib/feeds";
 import { CommandRail } from "@/components/shell/CommandRail";
 import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
@@ -49,14 +56,6 @@ function parseTabParam(raw: string | null): InspectorTab {
   return "graph";
 }
 
-function initialNodeStatuses(): Record<string, NodeRunStatus> {
-  const map: Record<string, NodeRunStatus> = {};
-  for (const node of GRAPH_PIPELINE_NODES) {
-    map[node.id] = "pending";
-  }
-  return map;
-}
-
 export function ControlTowerShell() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -80,26 +79,27 @@ export function ControlTowerShell() {
   const [lakehouseState, setLakehouseState] = useState<DataRegionState>("loading");
   const [lakehouseError, setLakehouseError] = useState<string | null>(null);
 
-  /* Live SSE execution state */
+  /* Live SSE multi-branch execution store (v1 -> fork-1 -> fork-2) */
   const streamHandleRef = useRef<{ cancel: () => void } | null>(null);
   const [streamState, setStreamState] = useState<StreamConnectionState>("idle");
   const [streamError, setStreamError] = useState<string | null>(null);
-  const [activeBranchId, setActiveBranchId] = useState<string>("v1");
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [nodeStatuses, setNodeStatuses] = useState<Record<string, NodeRunStatus>>(
-    initialNodeStatuses,
+  const [graphStore, setGraphStore] = useState<GraphStoreState>(() =>
+    createInitialGraphStore(HEADLINE_SCENARIOS[0]!.incidentId),
   );
-  const [contradictions, setContradictions] = useState<ContradictionRecord[]>([]);
-  const [paretoPoints, setParetoPoints] = useState<ParetoPointSummary[]>([]);
-  const [unlockMoves, setUnlockMoves] = useState<UnlockMoveSummary[]>([]);
-  const [exposureEur, setExposureEur] = useState<number | null>(null);
-  const [hitlReceipt, setHitlReceipt] = useState<{
-    idempotencyKey: string;
-    diffSha256: string | null;
-    legalNoticeSha256: string | null;
-    committed: boolean;
-  } | null>(null);
-  const [eventCount, setEventCount] = useState(0);
+
+  const activeBranch = useMemo(() => getActiveBranch(graphStore), [graphStore]);
+  const activeBranchId = activeBranch.branchId;
+  const activeThreadId = graphStore.threadId;
+  const nodeStatuses = useMemo(
+    () => getBranchNodeStatuses(activeBranch),
+    [activeBranch],
+  );
+  const contradictions = activeBranch.contradictions;
+  const paretoPoints = activeBranch.paretoPoints;
+  const unlockMoves = activeBranch.unlockMoves;
+  const exposureEur = activeBranch.exposureEur;
+  const hitlReceipt = activeBranch.hitlReceipt;
+  const eventCount = activeBranch.eventCount;
 
   /* NL Time-Travel command state */
   const [nlInput, setNlInput] = useState("");
@@ -200,98 +200,75 @@ export function ControlTowerShell() {
     };
   }, []);
 
-  const handleSseEvent = useCallback((event: ControlTowerSseEvent) => {
-    setEventCount((count) => count + 1);
-    if (event.thread_id) {
-      setActiveThreadId(event.thread_id);
-    }
-    if (event.branch_id) {
-      setActiveBranchId(event.branch_id);
-    }
-
-    switch (event.event) {
-      case "node_started":
-        setNodeStatuses((prev) => ({
-          ...prev,
-          [event.node]: event.cached ? "cached" : "running",
-        }));
-        break;
-      case "node_completed":
-        setNodeStatuses((prev) => ({
-          ...prev,
-          [event.node]: event.cached ? "cached" : "completed",
-        }));
-        break;
-      case "contradiction_detected":
-        setContradictions((prev) => [...prev, event.contradiction]);
-        break;
-      case "pareto_ready":
-        setParetoPoints(event.points);
-        if (typeof event.exposure_at_risk_eur === "number") {
-          setExposureEur(event.exposure_at_risk_eur);
-        }
-        break;
-      case "unlock_moves_ready":
-        setUnlockMoves(event.unlock_moves);
-        break;
-      case "interrupt_waiting":
-        setStreamState("interrupted");
-        setNodeStatuses((prev) => ({ ...prev, hitl_approval: "interrupted" }));
-        setHitlReceipt({
-          idempotencyKey: event.idempotency_key,
-          diffSha256: event.diff_sha256,
-          legalNoticeSha256: event.legal_notice_sha256,
-          committed: false,
-        });
-        break;
-      case "fork_created":
-        setActiveBranchId(event.branch_id);
-        setNodeStatuses((prev) => ({
-          ...prev,
-          impact_sql_agent: "cached",
-          contracts_rag_agent: "cached",
-          evidence_join: "cached",
-          constraint_parser: "running",
-          optimizer_node: "pending",
-          waiver_arbitrage_node: "pending",
-          verifier_guardrail: "pending",
-          dry_run_diff: "pending",
-          hitl_approval: "pending",
-          erp_executor: "pending",
-        }));
-        break;
-      case "erp_committed":
-        setStreamState("completed");
-        setNodeStatuses((prev) => ({ ...prev, erp_executor: "completed" }));
-        setHitlReceipt({
-          idempotencyKey: event.idempotency_key,
-          diffSha256: event.diff_sha256,
-          legalNoticeSha256: event.legal_notice_sha256,
-          committed: true,
-        });
-        break;
-      case "error":
-        setStreamState("error");
-        setStreamError(`${event.code}: ${event.message}`);
-        break;
-      default:
-        break;
-    }
+  const handleSelectBranch = useCallback((branchId: string) => {
+    setGraphStore((prev) => selectBranch(prev, branchId));
   }, []);
+
+  const hydrateBranchesFromBackend = useCallback(
+    async (incidentId: string, threadId: string) => {
+      try {
+        const response = await fetchIncidentBranches(
+          incidentId,
+          threadId,
+          runtimeMode === "live" ? adminApiKey : undefined,
+        );
+        setGraphStore((prev) =>
+          prev.threadId === threadId
+            ? mergeBackendBranches(prev, response.branches)
+            : prev,
+        );
+      } catch {
+        /* Keep live SSE branch state if optional lineage hydration fails */
+      }
+    },
+    [adminApiKey, runtimeMode],
+  );
+
+  const handleSseEvent = useCallback(
+    (event: ControlTowerSseEvent) => {
+      setGraphStore((prev) => applySseEventToGraphStore(prev, event));
+
+      switch (event.event) {
+        case "interrupt_waiting":
+          setStreamState("interrupted");
+          if (event.thread_id && event.incident_id) {
+            void hydrateBranchesFromBackend(event.incident_id, event.thread_id);
+          }
+          break;
+        case "erp_committed":
+          setStreamState("completed");
+          break;
+        case "run_completed":
+          if (event.outcome === "error") {
+            setStreamState("error");
+          } else if (event.interrupt || event.outcome === "interrupted") {
+            setStreamState("interrupted");
+          } else {
+            setStreamState("completed");
+          }
+          if (event.thread_id && event.incident_id) {
+            void hydrateBranchesFromBackend(event.incident_id, event.thread_id);
+          }
+          break;
+        case "error":
+          setStreamState("error");
+          setStreamError(
+            `${event.code ?? event.error_type ?? "ERROR"}: ${event.message}`,
+          );
+          break;
+        default:
+          break;
+      }
+    },
+    [hydrateBranchesFromBackend],
+  );
 
   const launchScenarioStream = useCallback(() => {
     setDisruptionsOpen(false);
     streamHandleRef.current?.cancel();
     setStreamState("connecting");
     setStreamError(null);
-    setActiveBranchId("v1");
-    setNodeStatuses(initialNodeStatuses());
-    setContradictions([]);
-    setParetoPoints([]);
-    setUnlockMoves([]);
-    setExposureEur(null);
-    setHitlReceipt(null);
-    setEventCount(0);
+    setGraphStore(createInitialGraphStore(selectedScenario.incidentId));
 
     const handle = openScenarioSseStream({
       scenarioId: selectedScenario.id,
@@ -332,6 +309,7 @@ export function ControlTowerShell() {
       const handle = openTimeTravelForkStream({
         incidentId: selectedScenario.incidentId,
         threadId: activeThreadId,
+        parentBranchId: activeBranchId,
         nlConstraint: trimmed,
         mode: runtimeMode,
         adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
@@ -341,10 +319,14 @@ export function ControlTowerShell() {
           setStreamState("error");
           setStreamError(err.message);
         },
+        onComplete: () => {
+          setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
+        },
       });
       streamHandleRef.current = handle;
     },
     [
+      activeBranchId,
       activeThreadId,
       adminApiKey,
       handleSseEvent,
@@ -609,7 +591,8 @@ export function ControlTowerShell() {
               {pipelineExpanded ? (
                 <ol className="border-t border-rule divide-y divide-rule-2 bg-paper-3 px-md py-2xs">
                   {GRAPH_PIPELINE_NODES.map((node) => {
-                    const status = nodeStatuses[node.id] ?? "pending";
+                    const exec = activeBranch.nodes[node.id];
+                    const status = exec?.status ?? "pending";
                     const color =
                       status === "running"
                         ? "text-ink"
@@ -625,11 +608,15 @@ export function ControlTowerShell() {
                     return (
                       <li
                         key={node.id}
-                        className="py-2xs flex items-center justify-between text-xs"
+                        className="py-2xs flex items-center justify-between gap-xs text-xs"
                       >
                         <span className="text-ink-2">{node.label}</span>
                         <span className={`ct-measure ${color}`}>
-                          {status === "cached" ? "0 ms cached" : status}
+                          {exec?.cached
+                            ? "0 ms · CACHED"
+                            : status === "pending"
+                              ? "pending"
+                              : `${status} · ${formatDurationBadge(exec?.durationMs ?? null, false)}`}
                         </span>
                       </li>
                     );
@@ -682,9 +669,9 @@ export function ControlTowerShell() {
             <div className="flex-1 min-h-0 overflow-y-auto">
               {activeTab === "graph" ? (
                 <AgentGraphPanel
-                  nodeStatuses={nodeStatuses}
-                  activeBranchId={activeBranchId}
-                  eventCount={eventCount}
+                  graphStore={graphStore}
+                  onSelectBranch={handleSelectBranch}
+                  onJumpToTab={(tab) => updateUrlParams({ tab })}
                 />
               ) : null}
 

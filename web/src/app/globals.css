@@ -302,6 +302,55 @@ textarea {
       );
     background-size: 48px 48px;
   }
+  /* Technical-Brutalist Obsidian overrides for React Flow (@xyflow/react) */
+  .ct-flow .react-flow__pane {
+    cursor: grab;
+  }
+
+  .ct-flow .react-flow__pane:active {
+    cursor: grabbing;
+  }
+
+  .ct-flow .react-flow__controls {
+    box-shadow: none;
+    border: var(--rule-hair) solid var(--color-rule-2);
+    border-radius: 0px;
+    background: var(--color-paper);
+  }
+
+  .ct-flow .react-flow__controls-button {
+    width: 24px;
+    height: 24px;
+    padding: 4px;
+    border: 0;
+    border-bottom: var(--rule-hair) solid var(--color-rule);
+    border-radius: 0px;
+    background: var(--color-paper);
+    color: var(--color-ink-2);
+  }
+
+  .ct-flow .react-flow__controls-button:last-child {
+    border-bottom: 0;
+  }
+
+  .ct-flow .react-flow__controls-button:hover {
+    background: var(--color-paper-2);
+    color: var(--color-ink);
+  }
+
+  .ct-flow .react-flow__controls-button svg {
+    fill: currentColor;
+  }
+
+  .ct-flow .react-flow__minimap {
+    border: var(--rule-hair) solid var(--color-rule-2);
+    border-radius: 0px;
+    background: var(--color-paper-3);
+  }
+
+  .ct-flow .react-flow__attribution {
+    display: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

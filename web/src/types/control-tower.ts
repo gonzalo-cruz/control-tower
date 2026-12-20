@@ -166,7 +166,7 @@ export interface ScenarioDescriptor {
 export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   {
     id: "S1",
-    incidentId: "INC-CAR-OUTAGE",
+    incidentId: "INC-F1-01",
     code: "TERM-CAR",
     shortTitle: "Cartagena",
     title: "Cartagena 72 h outage + Mediterranean storm",
@@ -175,7 +175,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S2",
-    incidentId: "INC-TAR-STRIKE",
+    incidentId: "INC-F2-01",
     code: "TERM-TAR",
     shortTitle: "Tarragona",
     title: "Tarragona port strike + ADR Class 3 segregation",
@@ -184,7 +184,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S3",
-    incidentId: "INC-MAD-DRIFT",
+    incidentId: "INC-F4-01",
     code: "HUB-MAD",
     shortTitle: "Madrid",
     title: "Madrid bottleneck + Bronze schema drift & quarantine",
@@ -193,7 +193,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S4",
-    incidentId: "INC-HUE-IIS",
+    incidentId: "INC-F5-01",
     code: "TERM-HUE",
     shortTitle: "Huelva",
     title: "Huelva outage + dual-constraint IIS conflict",
@@ -202,7 +202,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S5",
-    incidentId: "INC-BIL-CARBON",
+    incidentId: "INC-F3-01",
     code: "TERM-BIL",
     shortTitle: "Bilbao",
     title: "Bilbao delay + Scope 3 REData vs MITECO trade-off",
@@ -212,27 +212,51 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
 ] as const;
 
 export const GRAPH_PIPELINE_NODES = [
-  { id: "intake_node", label: "Intake", parallelGroup: null },
-  { id: "impact_sql_agent", label: "Impact SQL", parallelGroup: "evidence" },
-  { id: "contracts_rag_agent", label: "Contracts RAG", parallelGroup: "evidence" },
-  { id: "evidence_join", label: "Evidence Join", parallelGroup: null },
-  { id: "constraint_parser", label: "Constraint Parser", parallelGroup: null },
-  { id: "optimizer_node", label: "MILP Optimizer", parallelGroup: null },
-  { id: "waiver_arbitrage_node", label: "Waiver Arbitrage", parallelGroup: null },
-  { id: "verifier_guardrail", label: "Verifier Guardrail", parallelGroup: null },
-  { id: "dry_run_diff", label: "Dry-Run Diff", parallelGroup: null },
-  { id: "hitl_approval", label: "HITL Gate", parallelGroup: null },
-  { id: "erp_executor", label: "ACID Commit", parallelGroup: null },
+  { id: "intake", label: "Intake", sublabel: "Telemetry hash", parallelGroup: null },
+  { id: "impact_sql_agent", label: "Impact SQL", sublabel: "DuckDB Gold", parallelGroup: "evidence" },
+  { id: "contracts_rag_agent", label: "Contracts RAG", sublabel: "pgvector + bbox", parallelGroup: "evidence" },
+  { id: "evidence_join", label: "Evidence Join", sublabel: "Checkpoint anchor", parallelGroup: null },
+  { id: "constraint_parser", label: "Constraint Parser", sublabel: "System 1 / NL", parallelGroup: null },
+  { id: "optimizer", label: "MILP Optimizer", sublabel: "72 h Pareto + IIS", parallelGroup: null },
+  { id: "waiver_arbitrage", label: "Waiver Arbitrage", sublabel: "Shadow price -> RAG", parallelGroup: null },
+  { id: "verifier_guardrail", label: "Verifier Guardrail", sublabel: "Physics + System 1", parallelGroup: null },
+  { id: "dry_run_diff", label: "Dry-Run Diff", sublabel: "SQL + Legal Packet", parallelGroup: null },
+  { id: "hitl_approval", label: "HITL Gate", sublabel: "interrupt() gate", parallelGroup: null },
+  { id: "erp_executor", label: "ACID Commit", sublabel: "idempotency_key", parallelGroup: null },
 ] as const;
 
 export type GraphNodeId = (typeof GRAPH_PIPELINE_NODES)[number]["id"];
+export type BranchKind = "baseline" | "nl_constraint" | "unlock_move";
 export type NodeRunStatus =
   | "pending"
   | "running"
   | "completed"
   | "cached"
+  | "skipped"
   | "interrupted"
   | "failed";
+
+export interface BranchRecordApi {
+  thread_id: string;
+  branch_id: string;
+  parent_branch_id: string | null;
+  branch_kind: BranchKind;
+  checkpoint_id: string;
+  parent_checkpoint_id: string | null;
+  next_nodes: string[];
+  fork_reason: string | null;
+  status: string | null;
+  total_cost_eur: number | null;
+  total_delay_hours: number | null;
+  total_co2_t: number | null;
+  sql_executions: number;
+  rag_executions: number;
+}
+
+export interface BranchListResponseApi {
+  thread_id: string;
+  branches: BranchRecordApi[];
+}
 
 export interface PdfBboxCitation {
   pdf_id: string;
@@ -279,14 +303,24 @@ export interface UnlockMoveSummary {
   citation?: PdfBboxCitation;
 }
 
-/* --- Canonical Typed SSE Event Union (9 event types per docs/01-project-spec.md) --- */
+/* --- Canonical Typed SSE Event Union (11 event types matching api/events.py) --- */
 
 export interface SseEventBase {
   incident_id: string;
   thread_id?: string;
   branch_id: string;
-  timestamp_utc: string;
+  stream_id?: string;
+  seq?: number;
   sequence?: number;
+  timestamp?: string;
+  timestamp_utc: string;
+}
+
+export interface RunStartedEvent extends SseEventBase {
+  event: "run_started";
+  mode?: "run" | "resume" | "fork";
+  parent_branch_id?: string | null;
+  branch_kind?: BranchKind | null;
 }
 
 export interface NodeStartedEvent extends SseEventBase {
@@ -298,65 +332,114 @@ export interface NodeStartedEvent extends SseEventBase {
 export interface NodeCompletedEvent extends SseEventBase {
   event: "node_completed";
   node: GraphNodeId | string;
+  status?: "completed" | "skipped" | "interrupted" | "failed";
   duration_ms: number;
+  output_keys?: string[];
   cached?: boolean;
   summary?: string;
+  tokens?: number | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  total_tokens?: number | null;
   payload?: Record<string, unknown>;
 }
 
 export interface ContradictionDetectedEvent extends SseEventBase {
   event: "contradiction_detected";
-  contradiction: ContradictionRecord;
+  contradiction: ContradictionRecord | Record<string, unknown>;
 }
 
 export interface ParetoReadyEvent extends SseEventBase {
   event: "pareto_ready";
-  status: SolverStatus;
-  points: ParetoPointSummary[];
-  recommended_plan_id: string | null;
+  status?: SolverStatus;
+  points?: ParetoPointSummary[];
+  recommended_plan_id?: string | null;
   exposure_at_risk_eur?: number | null;
+  /* Canonical backend wire fields (api/events.py) */
+  pareto_frontier?: {
+    status?: SolverStatus;
+    plans?: Array<{
+      plan_id: string;
+      anchor: ParetoAnchor;
+      status?: SolverStatus;
+      metrics?: {
+        total_cost_eur?: number;
+        total_delay_hours?: number;
+        total_co2_t?: number;
+        total_scope3_tco2e?: number;
+        vip_cliffs_triggered?: number;
+      };
+    }>;
+  };
+  sensitivity_report?: Record<string, unknown> | null;
+  selected_plan_id?: string | null;
+  plan_status?: SolverStatus | string | null;
 }
 
 export interface UnlockMovesReadyEvent extends SseEventBase {
   event: "unlock_moves_ready";
-  unlock_moves: UnlockMoveSummary[];
+  unlock_moves: Array<UnlockMoveSummary | Record<string, unknown>>;
 }
 
 export interface InterruptWaitingEvent extends SseEventBase {
   event: "interrupt_waiting";
-  checkpoint_id: string;
-  diff_sha256: string | null;
-  legal_notice_sha256: string | null;
-  idempotency_key: string;
+  checkpoint_id?: string;
+  diff_sha256?: string | null;
+  legal_notice_sha256?: string | null;
+  idempotency_key?: string;
   payload?: Record<string, unknown>;
 }
 
 export interface ForkCreatedEvent extends SseEventBase {
   event: "fork_created";
   parent_branch_id: string;
-  branch_kind: "nl_constraint" | "unlock_move";
-  fork_reason: string;
-  recomputed_evidence_calls: number;
+  branch_kind: BranchKind;
+  fork_reason: string | null;
+  source_checkpoint_id?: string;
+  fork_checkpoint_id?: string;
+  zero_recompute?: boolean;
+  sql_executions?: number;
+  rag_executions?: number;
+  recomputed_evidence_calls?: number;
   latency_ms?: number;
 }
 
 export interface ErpCommittedEvent extends SseEventBase {
   event: "erp_committed";
-  idempotency_key: string;
-  diff_sha256: string;
-  legal_notice_sha256: string | null;
-  rows_affected: number;
+  idempotency_key?: string;
+  diff_sha256?: string;
+  legal_notice_sha256?: string | null;
+  rows_affected?: number;
   duplicate_prevented?: boolean;
+  receipt?: Record<string, unknown>;
+}
+
+export interface RunCompletedEvent extends SseEventBase {
+  event: "run_completed";
+  outcome:
+    | "interrupted"
+    | "completed"
+    | "rejected"
+    | "committed"
+    | "approved_no_commit"
+    | "error";
+  interrupt?: boolean;
+  plan_status?: string | null;
+  selected_plan_id?: string | null;
+  checkpoint_id?: string | null;
 }
 
 export interface StreamErrorEvent extends SseEventBase {
   event: "error";
-  code: string;
+  code?: string;
+  error_type?: string;
+  stage?: string | null;
   message: string;
   recoverable: boolean;
 }
 
 export type ControlTowerSseEvent =
+  | RunStartedEvent
   | NodeStartedEvent
   | NodeCompletedEvent
   | ContradictionDetectedEvent
@@ -365,6 +448,7 @@ export type ControlTowerSseEvent =
   | InterruptWaitingEvent
   | ForkCreatedEvent
   | ErpCommittedEvent
+  | RunCompletedEvent
   | StreamErrorEvent;
 
 export type ControlTowerSseEventName = ControlTowerSseEvent["event"];
