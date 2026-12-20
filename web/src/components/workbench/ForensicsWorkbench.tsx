@@ -42,6 +42,18 @@ const SECTION_LINKS = [
   { id: "wb-chaos", label: "Chaos" },
 ] as const;
 
+type ResourceKey =
+  | "medallion"
+  | "delta"
+  | "quarantine"
+  | "feeds"
+  | "ablation"
+  | "chaos";
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
 function errorText(err: unknown, endpoint: string): string {
   if (err instanceof Error) {
     return `${err.message} (${getApiBaseUrl()}${endpoint})`;
@@ -81,44 +93,68 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
 
   const [refreshing, setRefreshing] = useState(false);
   const mountedRef = useRef(true);
+  const controllersRef = useRef<Partial<Record<ResourceKey, AbortController>>>({});
+  const requestSeqRef = useRef<Record<ResourceKey, number>>({
+    medallion: 0,
+    delta: 0,
+    quarantine: 0,
+    feeds: 0,
+    ablation: 0,
+    chaos: 0,
+  });
+  const refreshSeqRef = useRef(0);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+  const startRequest = useCallback((key: ResourceKey) => {
+    controllersRef.current[key]?.abort();
+    const controller = new AbortController();
+    controllersRef.current[key] = controller;
+    const seq = requestSeqRef.current[key] + 1;
+    requestSeqRef.current[key] = seq;
+    return {
+      signal: controller.signal,
+      isCurrent: () => mountedRef.current && requestSeqRef.current[key] === seq,
     };
   }, []);
 
-  const loadMedallion = useCallback(async (signal?: AbortSignal) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    const controllers = controllersRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const controller of Object.values(controllers)) {
+        controller?.abort();
+      }
+    };
+  }, []);
+
+  const loadMedallion = useCallback(async () => {
+    const req = startRequest("medallion");
     setMedallionState("loading");
     setMedallionError(null);
     try {
-      const payload = await fetchMedallionFlow(signal);
-      if (!mountedRef.current) return;
+      const payload = await fetchMedallionFlow(req.signal);
+      if (!req.isCurrent()) return;
       setMedallion(payload);
       setMedallionState(payload.available ? "ready" : "empty");
     } catch (err) {
-      if (!mountedRef.current || (err instanceof DOMException && err.name === "AbortError")) {
-        return;
-      }
+      if (!req.isCurrent() || isAbortError(err)) return;
       setMedallion(null);
       setMedallionState("error");
       setMedallionError(errorText(err, "/lakehouse/medallion"));
     }
-  }, []);
+  }, [startRequest]);
 
-  const loadDeltaDiff = useCallback(async (signal?: AbortSignal) => {
+  const loadDeltaDiff = useCallback(async () => {
+    const req = startRequest("delta");
     setDeltaState("loading");
     setDeltaError(null);
     try {
-      const payload = await fetchDeltaDiff(signal);
-      if (!mountedRef.current) return;
+      const payload = await fetchDeltaDiff(req.signal);
+      if (!req.isCurrent()) return;
       setDeltaDiff(payload);
       setDeltaState(payload.versions.length > 0 ? "ready" : "empty");
     } catch (err) {
-      if (!mountedRef.current || (err instanceof DOMException && err.name === "AbortError")) {
-        return;
-      }
+      if (!req.isCurrent() || isAbortError(err)) return;
       setDeltaDiff(null);
       if (err instanceof ApiClientError && err.status === 404) {
         setDeltaState("empty");
@@ -127,10 +163,11 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
         setDeltaError(errorText(err, "/lakehouse/delta-diff"));
       }
     }
-  }, []);
+  }, [startRequest]);
 
   const loadQuarantineRecords = useCallback(
-    async (src: string, rule: string, signal?: AbortSignal) => {
+    async (src: string, rule: string) => {
+      const req = startRequest("quarantine");
       setQuarantineState("loading");
       setQuarantineError(null);
       try {
@@ -138,9 +175,9 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
           limit: 100,
           sourceTable: src || undefined,
           rejectionRule: rule || undefined,
-          signal,
+          signal: req.signal,
         });
-        if (!mountedRef.current) return;
+        if (!req.isCurrent()) return;
         setQuarantineRecords(payload);
         if (!payload.available || payload.records.length === 0) {
           setQuarantineState("empty");
@@ -148,76 +185,65 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
           setQuarantineState("ready");
         }
       } catch (err) {
-        if (
-          !mountedRef.current ||
-          (err instanceof DOMException && err.name === "AbortError")
-        ) {
-          return;
-        }
+        if (!req.isCurrent() || isAbortError(err)) return;
         setQuarantineRecords(null);
         setQuarantineState("error");
         setQuarantineError(errorText(err, "/lakehouse/quarantine/records"));
       }
     },
-    [],
+    [startRequest],
   );
 
-  const loadFeeds = useCallback(async (signal?: AbortSignal) => {
+  const loadFeeds = useCallback(async () => {
+    const req = startRequest("feeds");
     setFeedsState("loading");
     setFeedsError(null);
     try {
-      const payload = await fetchLakehouseFeeds(signal);
-      if (!mountedRef.current) return;
+      const payload = await fetchLakehouseFeeds(req.signal);
+      if (!req.isCurrent()) return;
       setFeeds(payload);
       setFeedsState(payload.feeds.length > 0 ? "ready" : "empty");
     } catch (err) {
-      if (!mountedRef.current || (err instanceof DOMException && err.name === "AbortError")) {
-        return;
-      }
+      if (!req.isCurrent() || isAbortError(err)) return;
       setFeeds(null);
       setFeedsState("error");
       setFeedsError(errorText(err, "/lakehouse/feeds"));
     }
-  }, []);
+  }, [startRequest]);
 
   const loadAblation = useCallback(
-    async (split: "dev" | "golden", signal?: AbortSignal) => {
+    async (split: "dev" | "golden") => {
+      const req = startRequest("ablation");
       setAblationState("loading");
       setAblationError(null);
       try {
-        const payload = await fetchAblation(split, signal);
-        if (!mountedRef.current) return;
+        const payload = await fetchAblation(split, req.signal);
+        if (!req.isCurrent()) return;
         setAblation(payload);
         setAblationState(
           payload.available && payload.rows.length > 0 ? "ready" : "empty",
         );
       } catch (err) {
-        if (
-          !mountedRef.current ||
-          (err instanceof DOMException && err.name === "AbortError")
-        ) {
-          return;
-        }
+        if (!req.isCurrent() || isAbortError(err)) return;
         setAblation(null);
         setAblationState("error");
         setAblationError(errorText(err, `/ablation?split=${split}`));
       }
     },
-    [],
+    [startRequest],
   );
 
-  const loadChaos = useCallback(async (signal?: AbortSignal) => {
+  const loadChaos = useCallback(async () => {
+    const req = startRequest("chaos");
     setChaosState("loading");
     setChaosError(null);
     try {
-      const payload = await fetchChaosReport(signal);
-      if (!mountedRef.current) return;
+      const payload = await fetchChaosReport(req.signal);
+      if (!req.isCurrent()) return;
       setChaos(payload);
       setChaosState(payload.scenarios.length > 0 ? "ready" : "empty");
     } catch (err) {
-      if (!mountedRef.current || (err instanceof DOMException && err.name === "AbortError")) {
-        return;
-      }
+      if (!req.isCurrent() || isAbortError(err)) return;
       setChaos(null);
       if (err instanceof ApiClientError && err.status === 404) {
         setChaosState("empty");
@@ -226,9 +252,11 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
         setChaosError(errorText(err, "/chaos"));
       }
     }
-  }, []);
+  }, [startRequest]);
 
   const reloadAll = useCallback(async () => {
+    const refreshId = refreshSeqRef.current + 1;
+    refreshSeqRef.current = refreshId;
     setRefreshing(true);
     try {
       await Promise.allSettled([
@@ -241,7 +269,7 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
         onReloadHealth ? Promise.resolve(onReloadHealth()) : Promise.resolve(),
       ]);
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && refreshSeqRef.current === refreshId) {
         setRefreshing(false);
       }
     }
@@ -260,26 +288,20 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
 
   // Initial parallel fetch across all real workbench API endpoints
   useEffect(() => {
-    const controller = new AbortController();
-    void loadMedallion(controller.signal);
-    void loadDeltaDiff(controller.signal);
-    void loadFeeds(controller.signal);
-    void loadChaos(controller.signal);
-    return () => controller.abort();
+    void loadMedallion();
+    void loadDeltaDiff();
+    void loadFeeds();
+    void loadChaos();
   }, [loadChaos, loadDeltaDiff, loadFeeds, loadMedallion]);
 
   // Reload quarantine slice when operator adjusts table/rule filter
   useEffect(() => {
-    const controller = new AbortController();
-    void loadQuarantineRecords(sourceFilter, ruleFilter, controller.signal);
-    return () => controller.abort();
+    void loadQuarantineRecords(sourceFilter, ruleFilter);
   }, [loadQuarantineRecords, ruleFilter, sourceFilter]);
 
   // Reload ablation artifact when switching dev/golden split
   useEffect(() => {
-    const controller = new AbortController();
-    void loadAblation(ablationSplit, controller.signal);
-    return () => controller.abort();
+    void loadAblation(ablationSplit);
   }, [ablationSplit, loadAblation]);
 
   const jumpToSection = useCallback((id: string) => {

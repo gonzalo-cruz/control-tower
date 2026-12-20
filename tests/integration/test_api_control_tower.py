@@ -725,3 +725,28 @@ def test_empty_delta_log_does_not_fabricate_versions(tmp_path: Path) -> None:
     assert payload["latest_version"] is None
     assert payload["healthy"] is False
     assert payload["quarantine"]["available"] is False
+
+
+def test_cors_origins_come_from_settings(tmp_path: Path) -> None:
+    settings = Settings(
+        delta_root=tmp_path / "delta",
+        cors_allowed_origins="https://tower.example.com/, https://staging.example.com",
+    )
+    runtime = ApiRuntime(
+        settings,
+        warehouse_path=tmp_path / "missing.duckdb",
+        eval_output_dir=tmp_path / "evals",
+        chaos_report_path=tmp_path / "chaos.json",
+    )
+    client = TestClient(create_app(settings, runtime=runtime))
+
+    allowed = client.get("/health", headers={"Origin": "https://tower.example.com"})
+    assert allowed.status_code == 200
+    assert (
+        allowed.headers.get("access-control-allow-origin")
+        == "https://tower.example.com"
+    )
+
+    blocked = client.get("/health", headers={"Origin": "https://evil.example.com"})
+    assert blocked.status_code == 200
+    assert "access-control-allow-origin" not in blocked.headers
