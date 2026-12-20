@@ -57,6 +57,9 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
   points: ParetoPointSummary[];
   recommendedPlanId: string | null;
   exposureEur: number | null;
+  appliedConstraintIds: string[];
+  appliedWaiverIds: string[];
+  infeasibleReason: string | null;
 } {
   if (Array.isArray(record.points)) {
     const normalizedPoints = record.points
@@ -84,6 +87,12 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
       exposureEur:
         typeof record.exposure_at_risk_eur === "number"
           ? record.exposure_at_risk_eur
+          : null,
+      appliedConstraintIds: asStringArray(record.applied_constraint_ids),
+      appliedWaiverIds: asStringArray(record.applied_waiver_ids),
+      infeasibleReason:
+        typeof record.infeasible_reason === "string"
+          ? record.infeasible_reason
           : null,
     };
   }
@@ -151,6 +160,12 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
     points,
     recommendedPlanId: selectedPlanId,
     exposureEur: selected ? selected.total_cost_eur : maxCost,
+    appliedConstraintIds: asStringArray(frontier?.applied_constraint_ids),
+    appliedWaiverIds: asStringArray(frontier?.applied_waiver_ids),
+    infeasibleReason:
+      typeof frontier?.infeasible_reason === "string"
+        ? frontier.infeasible_reason
+        : null,
   };
 }
 
@@ -440,6 +455,9 @@ export function decodeControlTowerEvent(
       points: normalizedPareto.points,
       recommended_plan_id: normalizedPareto.recommendedPlanId,
       exposure_at_risk_eur: normalizedPareto.exposureEur,
+      applied_constraint_ids: normalizedPareto.appliedConstraintIds,
+      applied_waiver_ids: normalizedPareto.appliedWaiverIds,
+      infeasible_reason: normalizedPareto.infeasibleReason,
     } as unknown as ControlTowerSseEvent;
   }
 

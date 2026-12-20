@@ -353,7 +353,7 @@ export function IberianMapCanvas({
   }
 
   return (
-    <div className="absolute inset-0 bg-paper-3">
+    <div className="absolute inset-0 z-0 isolate bg-paper-3">
       <div
         ref={containerRef}
         className="w-full h-full"
@@ -374,7 +374,7 @@ export function IberianMapCanvas({
 
       {/* Live node hover readout (appears only when inspecting a node) */}
       {hoveredNode ? (
-        <div className="ct-ticks absolute bottom-[52px] left-md z-[25] bg-paper/92 border border-rule px-sm py-xs pointer-events-none">
+        <div className="ct-ticks absolute bottom-[92px] left-md z-[25] bg-paper/92 border border-rule px-sm py-xs pointer-events-none">
           <div className="flex items-center gap-sm">
             <span className="ct-measure text-xs font-medium text-ink">
               {hoveredNode.id}
@@ -391,7 +391,7 @@ export function IberianMapCanvas({
         </div>
       ) : null}
 
-      <div className="pointer-events-none absolute bottom-[48px] right-sm z-[10]">
+      <div className="pointer-events-none absolute bottom-[84px] right-sm z-[10]">
         <span className="ct-measure text-[10px] text-muted-2">
           Carto Dark GL / OpenStreetMap
         </span>

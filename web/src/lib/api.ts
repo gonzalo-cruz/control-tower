@@ -150,6 +150,7 @@ export function openTimeTravelForkStream(params: {
   parentBranchId?: string;
   nlConstraint?: string;
   unlockWaiverId?: string;
+  unlockMoveType?: string;
   mode: "replay" | "live";
   adminApiKey?: string;
   signal?: AbortSignal;
@@ -167,7 +168,7 @@ export function openTimeTravelForkStream(params: {
   }
   if (params.unlockWaiverId) {
     body.structured_unlock_action = {
-      move_type: "APPLY_WAIVER",
+      move_type: params.unlockMoveType ?? "APPLY_WAIVER",
       unlock_id: params.unlockWaiverId,
     };
   }

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type * as maplibregl from "maplibre-gl";
 import type { MapboxOverlay } from "@deck.gl/mapbox";
 import type {
+  CascadeCompareMode,
   ContradictionRecord,
   DataRegionState,
   NetworkTelemetryResponse,
@@ -34,6 +35,9 @@ export interface IberianDeckOverlayProps {
   activePlan: ParetoPointSummary | null;
   contradictions: readonly ContradictionRecord[];
   activeBucketIndex?: number;
+  cascadeMode?: CascadeCompareMode;
+  v1BaselinePlan?: ParetoPointSummary | null;
+  bannedNodeIds?: readonly string[];
 }
 
 const DEFAULT_VISIBILITY: DeckLayerVisibility = {
@@ -41,15 +45,17 @@ const DEFAULT_VISIBILITY: DeckLayerVisibility = {
   arcs: true,
   columns: true,
   dgt: true,
+  ghostDiff: true,
 };
 
 const ANIMATION_UNITS_PER_SECOND = 18;
 
 /**
  * WebGL Deck.gl overlay mounted onto IberianMapCanvas via MapboxOverlay.
- * Renders animated OSRM TripsLayer convoys, 3D Open-Meteo cabotage ArcLayer,
- * extruded 3D inventory ColumnLayer, and SSE-reactive DGT DATEX II pins at 60 fps
- * with zero React re-renders per animation frame.
+ * Renders animated OSRM TripsLayer convoys, Counterfactual Ghost v1 dashed silver
+ * spatial diff trails underneath live fork-N corridors, 3D Open-Meteo cabotage
+ * ArcLayer, draining 3D inventory ColumnLayer + cliff rings, and SSE-reactive DGT
+ * DATEX II pins at 60 fps with zero React re-renders per animation frame.
  */
 export function IberianDeckOverlay({
   map,
@@ -64,6 +70,9 @@ export function IberianDeckOverlay({
   activePlan,
   contradictions,
   activeBucketIndex,
+  cascadeMode,
+  v1BaselinePlan,
+  bannedNodeIds,
 }: IberianDeckOverlayProps) {
   const [visibility, setVisibility] = useState<DeckLayerVisibility>(DEFAULT_VISIBILITY);
   const [hoverInfo, setHoverInfo] = useState<DeckHoverInfo | null>(null);
@@ -86,6 +95,9 @@ export function IberianDeckOverlay({
         activePlan,
         contradictions,
         activeBucketIndex,
+        cascadeMode,
+        v1BaselinePlan,
+        bannedNodeIds,
       }),
     [
       telemetry,
@@ -96,6 +108,9 @@ export function IberianDeckOverlay({
       activePlan,
       contradictions,
       activeBucketIndex,
+      cascadeMode,
+      v1BaselinePlan,
+      bannedNodeIds,
     ],
   );
 
@@ -273,8 +288,11 @@ export function IberianDeckOverlay({
   }, [overlayReady]);
 
   const toggleLayer = (key: keyof DeckLayerVisibility) => {
-    setVisibility((prev) => ({ ...prev, [key]: !prev[key] }));
+    setVisibility((prev) => ({ ...prev, [key]: !(prev[key] ?? true) }));
   };
+
+  const spatialDiff = preparedScene.spatialDiffSummary;
+  const ghostDiffActive = Boolean(spatialDiff && visibility.ghostDiff !== false);
 
   return (
     <>
@@ -282,7 +300,7 @@ export function IberianDeckOverlay({
       <div
         role="group"
         aria-label="Deck.gl WebGL layers"
-        className="absolute top-sm right-[160px] z-[20] hidden md:flex items-stretch h-[34px] bg-paper/90 border border-rule-2"
+        className="absolute top-sm right-[160px] z-[30] hidden md:flex items-stretch h-[34px] bg-paper border border-rule-2"
       >
         {(
           [
@@ -290,9 +308,14 @@ export function IberianDeckOverlay({
             { key: "arcs", label: "Arcs", count: preparedScene.stormFracturedCount },
             { key: "columns", label: "Stock", count: preparedScene.columns.length },
             { key: "dgt", label: "DGT", count: preparedScene.dgtPins.length },
+            {
+              key: "ghostDiff",
+              label: "Diff",
+              count: spatialDiff?.ghostCorridorCount ?? 0,
+            },
           ] as const
         ).map((item, idx) => {
-          const active = visibility[item.key];
+          const active = visibility[item.key] !== false;
           return (
             <button
               key={item.key}
@@ -312,9 +335,11 @@ export function IberianDeckOverlay({
                 className={`ct-measure text-[11px] ${
                   item.key === "arcs" && item.count > 0 && active
                     ? "text-error"
-                    : active
-                      ? "text-accent-2"
-                      : "text-muted-2"
+                    : item.key === "ghostDiff" && item.count > 0 && active
+                      ? "text-success"
+                      : active
+                        ? "text-accent-2"
+                        : "text-muted-2"
                 }`}
               >
                 {item.count}
@@ -324,11 +349,52 @@ export function IberianDeckOverlay({
         })}
       </div>
 
+      {/* Counterfactual Spatial Diff legend strip (visible only when comparing Ghost v1 vs live fork-N) */}
+      {ghostDiffActive && spatialDiff ? (
+        <div
+          id="spatial-diff-legend"
+          role="status"
+          aria-live="polite"
+          className="ct-ticks absolute top-[54px] right-sm z-[30] bg-paper border border-rule-2 px-sm py-xs flex flex-col gap-3xs min-w-[272px]"
+        >
+          <div className="flex items-center justify-between gap-md whitespace-nowrap">
+            <span className="ct-measure text-[10px] tracking-[0.06em] uppercase text-ink">
+              Spatial diff · v1 -&gt; {spatialDiff.activeBranchId}
+            </span>
+            {spatialDiff.bannedNodeIds.length > 0 ? (
+              <span className="ct-measure text-[10px] font-medium text-error shrink-0">
+                BAN {spatialDiff.bannedNodeIds.join(",")}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex items-center justify-between gap-md pt-3xs border-t border-rule whitespace-nowrap">
+            <span className="flex items-center gap-2xs text-[11px] text-ink-2">
+              <span
+                aria-hidden="true"
+                className="inline-block w-4 border-t-2 border-dashed border-ink-2"
+              />
+              <span className="ct-measure">
+                v1 ghost ({spatialDiff.removedCorridorCount} drop)
+              </span>
+            </span>
+            <span className="flex items-center gap-2xs text-[11px] text-success">
+              <span
+                aria-hidden="true"
+                className="inline-block w-4 border-t-2 border-solid border-success"
+              />
+              <span className="ct-measure">
+                live ({spatialDiff.liveForkCorridorCount})
+              </span>
+            </span>
+          </div>
+        </div>
+      ) : null}
+
       {/* Visible WebGL telemetry error / auth prompt with explicit Retry */}
       {telemetryState === "error" && !hoverInfo ? (
         <div
           role="alert"
-          className="ct-ticks absolute bottom-[52px] left-md z-[26] bg-paper/94 border border-error px-sm py-xs max-w-[360px] flex items-center justify-between gap-sm"
+          className="ct-ticks absolute bottom-[92px] left-md z-[30] bg-paper border border-error px-sm py-xs max-w-[360px] flex items-center justify-between gap-sm"
         >
           <div className="min-w-0">
             <p className="text-xs font-medium text-ink">
@@ -351,7 +417,7 @@ export function IberianDeckOverlay({
         <div
           role="status"
           aria-live="polite"
-          className="ct-ticks absolute bottom-[52px] left-md z-[26] bg-paper/94 border border-rule-2 px-sm py-xs min-w-[238px] pointer-events-none"
+          className="ct-ticks absolute bottom-[92px] left-md z-[30] bg-paper border border-rule-2 px-sm py-xs min-w-[238px] pointer-events-none"
         >
           <p className="ct-measure text-xs font-medium text-ink">
             {hoverInfo.title}

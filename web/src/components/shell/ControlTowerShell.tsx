@@ -7,6 +7,8 @@ import {
   GRAPH_PIPELINE_NODES,
   HEADLINE_SCENARIOS,
   type AppRuntimeMode,
+  type BranchSnapshot,
+  type CascadeCompareMode,
   type ContradictionRecord,
   type ControlTowerSseEvent,
   type ControlTowerView,
@@ -15,7 +17,6 @@ import {
   type LakehouseHealthResponse,
   type NetworkTelemetryResponse,
   type NodeRunStatus,
-  type ParetoPointSummary,
   type ScenarioId,
   type StreamConnectionState,
   type UnlockMoveSummary,
@@ -29,9 +30,17 @@ import {
   openTimeTravelForkStream,
 } from "@/lib/api";
 import { buildFeedTickers } from "@/lib/feeds";
+import {
+  CASCADE_BUCKET_COUNT,
+  clampBucketIndex,
+  computeCascadeTelemetry,
+  extractBannedNodeIds,
+} from "@/lib/cascade-model";
 import { CommandRail } from "@/components/shell/CommandRail";
 import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
 import { IberianDeckOverlay } from "@/components/map/IberianDeckOverlay";
+import { BleedHud } from "@/components/map/BleedHud";
+import { CascadeScrubber } from "@/components/map/CascadeScrubber";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
@@ -41,7 +50,17 @@ const EUR_FORMATTER = new Intl.NumberFormat("en-IE", {
   maximumFractionDigits: 0,
 });
 
-const HORIZON_TICKS = [0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72] as const;
+const DEFAULT_VALENCIA_FORK_CMD = "No uses el almacén de Valencia";
+
+interface PendingForkMeta {
+  startedAtMs: number;
+  label: string;
+  branchKind: "nl_constraint" | "unlock_move";
+  nlHint: string | null;
+  expectedWaiverSavingsEur: number;
+  parentBranchId: string;
+  recomputedEvidenceCalls: number;
+}
 
 function parseViewParam(raw: string | null): ControlTowerView {
   return raw === "workbench" ? "workbench" : "theatre";
@@ -91,8 +110,9 @@ export function ControlTowerShell() {
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [mapInstance, setMapInstance] = useState<maplibregl.Map | null>(null);
 
-  /* Live SSE execution state */
+  /* Live SSE execution state + immutable multi-branch snapshot registry */
   const streamHandleRef = useRef<{ cancel: () => void } | null>(null);
+  const pendingForkMetaRef = useRef<PendingForkMeta | null>(null);
   const [streamState, setStreamState] = useState<StreamConnectionState>("idle");
   const [streamError, setStreamError] = useState<string | null>(null);
   const [activeBranchId, setActiveBranchId] = useState<string>("v1");
@@ -101,10 +121,13 @@ export function ControlTowerShell() {
     initialNodeStatuses,
   );
   const [contradictions, setContradictions] = useState<ContradictionRecord[]>([]);
-  const [paretoPoints, setParetoPoints] = useState<ParetoPointSummary[]>([]);
-  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
+  const [branchSnapshots, setBranchSnapshots] = useState<
+    Record<string, BranchSnapshot>
+  >({});
+  const [selectedPlanByBranch, setSelectedPlanByBranch] = useState<
+    Record<string, string | null>
+  >({});
   const [unlockMoves, setUnlockMoves] = useState<UnlockMoveSummary[]>([]);
-  const [exposureEur, setExposureEur] = useState<number | null>(null);
   const [hitlReceipt, setHitlReceipt] = useState<{
     idempotencyKey: string;
     diffSha256: string | null;
@@ -112,6 +135,11 @@ export function ControlTowerShell() {
     committed: boolean;
   } | null>(null);
   const [eventCount, setEventCount] = useState(0);
+
+  /* 72-hour Cascade Scrubber & Counterfactual comparison state */
+  const [cascadeMode, setCascadeMode] = useState<CascadeCompareMode>("no_action");
+  const [activeBucketIndex, setActiveBucketIndex] = useState<number>(0);
+  const [isPlayingCascade, setIsPlayingCascade] = useState<boolean>(false);
 
   /* NL Time-Travel command state */
   const [nlInput, setNlInput] = useState("");
@@ -129,13 +157,75 @@ export function ControlTowerShell() {
     [lakehouseHealth],
   );
 
-  const activePlan = useMemo(
-    () =>
-      paretoPoints.find((point) => point.plan_id === selectedPlanId) ??
-      paretoPoints[0] ??
-      null,
-    [paretoPoints, selectedPlanId],
+  const displayedBranchSnapshot = useMemo(() => {
+    if (cascadeMode === "no_action") {
+      return null;
+    }
+    return branchSnapshots[cascadeMode] ?? branchSnapshots[activeBranchId] ?? null;
+  }, [activeBranchId, branchSnapshots, cascadeMode]);
+
+  const v1BranchSnapshot = branchSnapshots["v1"] ?? null;
+
+  const v1BaselinePlan = useMemo(() => {
+    if (!v1BranchSnapshot) {
+      return null;
+    }
+    const chosenId = selectedPlanByBranch["v1"] ?? v1BranchSnapshot.selectedPlanId;
+    return (
+      v1BranchSnapshot.paretoPoints.find((pt) => pt.plan_id === chosenId) ??
+      v1BranchSnapshot.paretoPoints[0] ??
+      null
+    );
+  }, [selectedPlanByBranch, v1BranchSnapshot]);
+
+  const paretoPoints = useMemo(
+    () => displayedBranchSnapshot?.paretoPoints ?? v1BranchSnapshot?.paretoPoints ?? [],
+    [displayedBranchSnapshot, v1BranchSnapshot],
   );
+
+  const activePlan = useMemo(() => {
+    if (!displayedBranchSnapshot) {
+      return null;
+    }
+    const chosenId =
+      selectedPlanByBranch[displayedBranchSnapshot.branchId] ??
+      displayedBranchSnapshot.selectedPlanId;
+    return (
+      displayedBranchSnapshot.paretoPoints.find((pt) => pt.plan_id === chosenId) ??
+      displayedBranchSnapshot.paretoPoints[0] ??
+      null
+    );
+  }, [displayedBranchSnapshot, selectedPlanByBranch]);
+
+  const cascadeTelemetry = useMemo(
+    () =>
+      computeCascadeTelemetry({
+        mode: cascadeMode,
+        bucketIndex: activeBucketIndex,
+        scenarioId: selectedScenario.id,
+        disruptedNodeId: selectedScenario.code,
+        telemetry: networkTelemetry,
+        branches: branchSnapshots,
+        selectedPlanByBranch,
+      }),
+    [
+      activeBucketIndex,
+      branchSnapshots,
+      cascadeMode,
+      networkTelemetry,
+      selectedPlanByBranch,
+      selectedScenario.code,
+      selectedScenario.id,
+    ],
+  );
+
+  const handleBucketChange = useCallback((nextBucket: number) => {
+    setActiveBucketIndex(clampBucketIndex(nextBucket));
+  }, []);
+
+  const handleTogglePlayCascade = useCallback(() => {
+    setIsPlayingCascade((playing) => !playing);
+  }, []);
 
   const handleMapReady = useCallback((map: maplibregl.Map) => {
     setMapInstance(map);
@@ -164,7 +254,7 @@ export function ControlTowerShell() {
     [router, searchParams],
   );
 
-  /* Console keyboard shortcuts (Esc closes drawer, 1/2 switch views, d toggles disruptions) */
+  /* Console keyboard shortcuts (Esc, 1/2 views, d disruptions, Space play/pause, Arrows scrub) */
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
@@ -186,6 +276,19 @@ export function ControlTowerShell() {
         updateUrlParams({ view: "workbench" });
       } else if (event.key.toLowerCase() === "d" && activeView === "theatre") {
         setDisruptionsOpen((open) => !open);
+      } else if (event.key === " " && activeView === "theatre") {
+        event.preventDefault();
+        setIsPlayingCascade((playing) => !playing);
+      } else if (event.key === "ArrowRight" && activeView === "theatre") {
+        event.preventDefault();
+        setIsPlayingCascade(false);
+        setActiveBucketIndex((prev) =>
+          Math.min(CASCADE_BUCKET_COUNT - 1, prev + 1),
+        );
+      } else if (event.key === "ArrowLeft" && activeView === "theatre") {
+        event.preventDefault();
+        setIsPlayingCascade(false);
+        setActiveBucketIndex((prev) => Math.max(0, prev - 1));
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -324,18 +427,102 @@ export function ControlTowerShell() {
       case "contradiction_detected":
         setContradictions((prev) => [...prev, event.contradiction]);
         break;
-      case "pareto_ready":
-        setParetoPoints(event.points);
-        setSelectedPlanId(
-          event.recommended_plan_id ?? event.points[0]?.plan_id ?? null,
+      case "pareto_ready": {
+        const branchId = event.branch_id || "v1";
+        const pending = pendingForkMetaRef.current;
+        const isForkBranch = branchId !== "v1";
+        const measuredLatencyMs =
+          isForkBranch && pending
+            ? Math.max(1, Math.round(performance.now() - pending.startedAtMs))
+            : null;
+        const appliedConstraints = event.applied_constraint_ids ?? [];
+        const appliedWaivers = event.applied_waiver_ids ?? [];
+        const bannedNodeIds = extractBannedNodeIds(
+          appliedConstraints,
+          isForkBranch ? pending?.nlHint : null,
         );
-        if (typeof event.exposure_at_risk_eur === "number") {
-          setExposureEur(event.exposure_at_risk_eur);
+        const recPlanId =
+          event.recommended_plan_id ?? event.points[0]?.plan_id ?? null;
+
+        setBranchSnapshots((prev) => {
+          const existing = prev[branchId];
+          const nextSnapshot: BranchSnapshot = {
+            branchId,
+            parentBranchId: isForkBranch
+              ? (pending?.parentBranchId ?? existing?.parentBranchId ?? "v1")
+              : null,
+            label: isForkBranch
+              ? (pending?.label ??
+                existing?.label ??
+                (bannedNodeIds.length > 0
+                  ? `${branchId} · Ban ${bannedNodeIds.join(",")}`
+                  : `${branchId} · Counterfactual`))
+              : "v1 · Baseline MILP",
+            branchKind: isForkBranch
+              ? (pending?.branchKind ?? existing?.branchKind ?? "nl_constraint")
+              : "baseline",
+            status: event.status,
+            paretoPoints: event.points,
+            selectedPlanId: recPlanId,
+            exposureEur:
+              typeof event.exposure_at_risk_eur === "number"
+                ? event.exposure_at_risk_eur
+                : null,
+            appliedWaiverSavingsEur:
+              isForkBranch && (appliedWaivers.length > 0 || pending?.branchKind === "unlock_move")
+                ? (pending?.expectedWaiverSavingsEur ??
+                  existing?.appliedWaiverSavingsEur ??
+                  0)
+                : 0,
+            appliedConstraintIds: appliedConstraints,
+            appliedWaiverIds: appliedWaivers,
+            bannedNodeIds,
+            infeasibleReason: event.infeasible_reason ?? null,
+            unlockMoves: existing?.unlockMoves ?? [],
+            latencyMs: measuredLatencyMs ?? existing?.latencyMs ?? null,
+            recomputedEvidenceCalls: isForkBranch
+              ? (pending?.recomputedEvidenceCalls ??
+                existing?.recomputedEvidenceCalls ??
+                0)
+              : 0,
+          };
+          return {
+            ...prev,
+            [branchId]: nextSnapshot,
+          };
+        });
+
+        setSelectedPlanByBranch((prev) => ({
+          ...prev,
+          [branchId]: recPlanId,
+        }));
+
+        if (branchId === "v1" || branchId === "fork-1" || branchId === "fork-2") {
+          setCascadeMode(branchId);
+        }
+        if (isForkBranch) {
+          pendingForkMetaRef.current = null;
         }
         break;
-      case "unlock_moves_ready":
+      }
+      case "unlock_moves_ready": {
+        const branchId = event.branch_id || "v1";
         setUnlockMoves(event.unlock_moves);
+        setBranchSnapshots((prev) => {
+          const existing = prev[branchId];
+          if (!existing) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [branchId]: {
+              ...existing,
+              unlockMoves: event.unlock_moves,
+            },
+          };
+        });
         break;
+      }
       case "interrupt_waiting":
         setStreamState("interrupted");
         setNodeStatuses((prev) => ({ ...prev, hitl_approval: "interrupted" }));
@@ -348,6 +535,16 @@ export function ControlTowerShell() {
         break;
       case "fork_created":
         setActiveBranchId(event.branch_id);
+        if (pendingForkMetaRef.current) {
+          pendingForkMetaRef.current = {
+            ...pendingForkMetaRef.current,
+            parentBranchId: event.parent_branch_id || "v1",
+            recomputedEvidenceCalls:
+              typeof event.recomputed_evidence_calls === "number"
+                ? event.recomputed_evidence_calls
+                : 0,
+          };
+        }
         setNodeStatuses((prev) => ({
           ...prev,
           impact_sql_agent: "cached",
@@ -396,17 +593,18 @@ export function ControlTowerShell() {
   const launchScenarioStream = useCallback(() => {
     setDisruptionsOpen(false);
     streamHandleRef.current?.cancel();
+    pendingForkMetaRef.current = null;
     setStreamState("connecting");
     setStreamError(null);
     setActiveBranchId("v1");
     setNodeStatuses(initialNodeStatuses());
     setContradictions([]);
-    setParetoPoints([]);
-    setSelectedPlanId(null);
+    setBranchSnapshots({});
+    setSelectedPlanByBranch({});
     setUnlockMoves([]);
-    setExposureEur(null);
     setHitlReceipt(null);
     setEventCount(0);
+    setIsPlayingCascade(false);
 
     const handle = openScenarioSseStream({
       scenarioId: selectedScenario.id,
@@ -427,14 +625,13 @@ export function ControlTowerShell() {
     streamHandleRef.current = handle;
   }, [adminApiKey, handleSseEvent, runtimeMode, selectedScenario]);
 
-  const submitTimeTravel = useCallback(
-    (event: React.FormEvent) => {
-      event.preventDefault();
-      const trimmed = nlInput.trim();
-      if (!trimmed) {
-        setNlError("Enter a constraint instruction before forking.");
-        return;
-      }
+  const triggerForkStream = useCallback(
+    (options: {
+      nlConstraint?: string;
+      unlockMove?: UnlockMoveSummary;
+      label: string;
+      parentBranchId?: string;
+    }) => {
       if (!activeThreadId) {
         setNlError("Inject a disruption first to anchor evidence_join.");
         return;
@@ -443,17 +640,32 @@ export function ControlTowerShell() {
       streamHandleRef.current?.cancel();
       setStreamState("connecting");
       setStreamError(null);
+      setIsPlayingCascade(false);
+
+      const parentId = options.parentBranchId ?? "v1";
+      pendingForkMetaRef.current = {
+        startedAtMs: performance.now(),
+        label: options.label,
+        branchKind: options.unlockMove ? "unlock_move" : "nl_constraint",
+        nlHint: options.nlConstraint ?? null,
+        expectedWaiverSavingsEur: options.unlockMove?.net_roi_eur ?? 0,
+        parentBranchId: parentId,
+        recomputedEvidenceCalls: 0,
+      };
 
       const handle = openTimeTravelForkStream({
         incidentId: selectedScenario.incidentId,
         threadId: activeThreadId,
-        parentBranchId: activeBranchId,
-        nlConstraint: trimmed,
+        parentBranchId: parentId,
+        nlConstraint: options.nlConstraint,
+        unlockWaiverId: options.unlockMove?.waiver_id,
+        unlockMoveType: options.unlockMove?.mechanism,
         mode: runtimeMode,
         adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
         onOpen: () => setStreamState("streaming"),
         onEvent: handleSseEvent,
         onError: (err) => {
+          pendingForkMetaRef.current = null;
           setStreamState("error");
           setStreamError(err.message);
         },
@@ -464,14 +676,65 @@ export function ControlTowerShell() {
       streamHandleRef.current = handle;
     },
     [
-      activeBranchId,
       activeThreadId,
       adminApiKey,
       handleSseEvent,
-      nlInput,
       runtimeMode,
       selectedScenario.incidentId,
     ],
+  );
+
+  const submitTimeTravel = useCallback(
+    (event: React.FormEvent) => {
+      event.preventDefault();
+      const trimmed = nlInput.trim();
+      if (!trimmed) {
+        setNlError("Enter a constraint instruction before forking.");
+        return;
+      }
+      triggerForkStream({
+        nlConstraint: trimmed,
+        label: `NL fork · ${trimmed.slice(0, 28)}`,
+        parentBranchId: "v1",
+      });
+    },
+    [nlInput, triggerForkStream],
+  );
+
+  const handleSelectCascadeMode = useCallback(
+    (nextMode: CascadeCompareMode) => {
+      if (nextMode === "no_action") {
+        setCascadeMode("no_action");
+        return;
+      }
+      if (branchSnapshots[nextMode]) {
+        setCascadeMode(nextMode);
+        setActiveBranchId(nextMode);
+        return;
+      }
+      if (nextMode === "v1") {
+        launchScenarioStream();
+        return;
+      }
+      if (nextMode === "fork-1" && branchSnapshots["v1"]) {
+        setNlInput(DEFAULT_VALENCIA_FORK_CMD);
+        triggerForkStream({
+          nlConstraint: DEFAULT_VALENCIA_FORK_CMD,
+          label: "fork-1 · Ban Valencia (HUB-VAL)",
+          parentBranchId: "v1",
+        });
+        return;
+      }
+      if (nextMode === "fork-2" && branchSnapshots["v1"] && unlockMoves[0]) {
+        const move = unlockMoves[0];
+        triggerForkStream({
+          unlockMove: move,
+          label: `fork-2 · Clause ${move.clause_id} Unlock`,
+          parentBranchId: "v1",
+        });
+      }
+    },
+    [branchSnapshots, launchScenarioStream, triggerForkStream, unlockMoves],
   );
 
   const inspectorDataState: DataRegionState =
@@ -528,46 +791,34 @@ export function ControlTowerShell() {
               selectedScenarioId={selectedScenario.id}
               disruptedNodeId={selectedScenario.code}
               streamState={streamState}
-              activeBranchId={activeBranchId}
+              activeBranchId={
+                cascadeMode === "no_action" ? "v1" : displayedBranchSnapshot?.branchId ?? activeBranchId
+              }
               activePlan={activePlan}
               contradictions={contradictions}
+              activeBucketIndex={activeBucketIndex}
+              cascadeMode={cascadeMode}
+              v1BaselinePlan={v1BaselinePlan}
+              bannedNodeIds={displayedBranchSnapshot?.bannedNodeIds ?? []}
             />
 
             {/* Top-Left Perimeter Overlay: Heroic Scale-Jump Financial Bleed HUD (Rim L-ticks) */}
-            <div
-              id="bleed-hud-slot"
-              className="ct-ticks absolute top-md left-md z-[20] bg-paper/90 border border-rule px-md py-sm min-w-[232px]"
-            >
-              <div className="flex items-center justify-between gap-md">
-                <span className="text-xs text-muted">72 h exposure</span>
-                <span className="ct-measure text-xs text-error">
-                  {selectedScenario.code}
-                </span>
-              </div>
-              <div className="flex items-baseline gap-xs mt-2xs">
-                <span
-                  className={`ct-measure text-hud-hero font-medium ${
-                    exposureEur !== null && exposureEur > 0
-                      ? "text-error"
-                      : "text-ink"
-                  }`}
-                >
-                  {exposureEur !== null
-                    ? EUR_FORMATTER.format(exposureEur)
-                    : "€ —"}
-                </span>
-              </div>
-              <p className="text-xs text-muted mt-2xs">
-                {selectedScenario.corridor}
-              </p>
-            </div>
+            <BleedHud
+              telemetry={cascadeTelemetry}
+              scenarioCode={selectedScenario.code}
+              scenarioCorridor={selectedScenario.corridor}
+              onJumpToBucket={(targetBucket) => {
+                setIsPlayingCascade(false);
+                handleBucketChange(targetBucket);
+              }}
+            />
 
             {/* Expandable Disruption & Simulation Drawer */}
             {disruptionsOpen ? (
               <div
                 role="region"
                 aria-label="Disruption scenario drawer"
-                className="ct-ticks absolute bottom-[52px] left-md right-md sm:right-auto sm:w-[460px] z-[30] bg-paper/95 border border-rule-2"
+                className="ct-ticks absolute bottom-[92px] left-md right-md sm:right-auto sm:w-[460px] z-[30] bg-paper/95 border border-rule-2"
               >
                 <div className="flex items-center justify-between px-md py-xs border-b border-rule">
                   <div>
@@ -593,7 +844,14 @@ export function ControlTowerShell() {
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => setSelectedScenarioId(item.id)}
+                        onClick={() => {
+                          setSelectedScenarioId(item.id);
+                          setCascadeMode("no_action");
+                          setActiveBucketIndex(0);
+                          setIsPlayingCascade(false);
+                          setBranchSnapshots({});
+                          setSelectedPlanByBranch({});
+                        }}
                         className={`w-full text-left px-md py-sm flex items-start justify-between gap-sm transition-colors duration-micro ease-ct-out cursor-pointer ${
                           isSelected
                             ? "bg-paper-2 border-l-2 border-l-accent"
@@ -639,56 +897,24 @@ export function ControlTowerShell() {
               </div>
             ) : null}
 
-            {/* Bottom Ultra-Slim 42px Horizon Dock + Expandable Disruption Trigger */}
-            <div
-              id="cascade-scrubber-slot"
-              className="absolute bottom-0 inset-x-0 z-[20] h-[42px] bg-paper/92 border-t border-rule px-md flex items-center justify-between gap-md"
-            >
-              <div className="flex items-center gap-sm flex-1 min-w-0">
-                <span className="ct-measure text-xs text-ink shrink-0">
-                  T+0h
-                </span>
-                <div
-                  className="hidden sm:flex items-center justify-between flex-1 max-w-[260px] h-3 border-b border-rule-2"
-                  aria-hidden="true"
-                >
-                  {HORIZON_TICKS.map((hour) => (
-                    <span
-                      key={hour}
-                      className={`w-px ${
-                        hour % 24 === 0
-                          ? "h-2.5 bg-muted"
-                          : "h-1.5 bg-rule-2"
-                      }`}
-                    />
-                  ))}
-                </div>
-                <span className="ct-measure text-xs text-muted shrink-0">
-                  T+72h
-                </span>
-                <span className="ct-measure text-xs text-accent-2 hidden xl:inline whitespace-nowrap">
-                  Branch {activeBranchId}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-xs shrink-0">
-                <CtButton
-                  onClick={() => setDisruptionsOpen((open) => !open)}
-                  aria-expanded={disruptionsOpen}
-                >
-                  Disruptions: {selectedScenario.shortTitle}
-                </CtButton>
-                {!disruptionsOpen ? (
-                  <CtButton
-                    variant="primary"
-                    onClick={launchScenarioStream}
-                    loading={streamState === "connecting"}
-                  >
-                    Inject
-                  </CtButton>
-                ) : null}
-              </div>
-            </div>
+            {/* Bottom Interactive 12-Step Cascade Scrubber + Counterfactual Branch Switcher */}
+            <CascadeScrubber
+              bucketIndex={activeBucketIndex}
+              onBucketChange={handleBucketChange}
+              isPlaying={isPlayingCascade}
+              onTogglePlay={handleTogglePlayCascade}
+              cascadeMode={cascadeMode}
+              onSelectMode={handleSelectCascadeMode}
+              telemetry={cascadeTelemetry}
+              branches={branchSnapshots}
+              hasV1Baseline={Boolean(branchSnapshots["v1"])}
+              hasUnlockMove={unlockMoves.length > 0}
+              streamState={streamState}
+              selectedScenarioShortTitle={selectedScenario.shortTitle}
+              disruptionsOpen={disruptionsOpen}
+              onToggleDisruptions={() => setDisruptionsOpen((open) => !open)}
+              onInjectDisruption={launchScenarioStream}
+            />
           </section>
 
           {/* RIGHT 32%: Silent, Minimal Control Inspector */}
@@ -846,7 +1072,14 @@ export function ControlTowerShell() {
                               <button
                                 key={pt.plan_id}
                                 type="button"
-                                onClick={() => setSelectedPlanId(pt.plan_id)}
+                                onClick={() => {
+                                  const targetBranchId =
+                                    displayedBranchSnapshot?.branchId ?? "v1";
+                                  setSelectedPlanByBranch((prev) => ({
+                                    ...prev,
+                                    [targetBranchId]: pt.plan_id,
+                                  }));
+                                }}
                                 className={`w-full flex items-center justify-between py-xs px-xs text-left transition-colors duration-micro ease-ct-out cursor-pointer ${
                                   isSelectedPlan
                                     ? "bg-paper-2 border-l-2 border-l-accent-2"
@@ -887,7 +1120,18 @@ export function ControlTowerShell() {
                                     {EUR_FORMATTER.format(move.net_roi_eur)}
                                   </p>
                                 </div>
-                                <CtButton variant="default">Apply fork</CtButton>
+                                <CtButton
+                                  variant="default"
+                                  onClick={() =>
+                                    triggerForkStream({
+                                      unlockMove: move,
+                                      label: `fork-2 · Clause ${move.clause_id} Unlock`,
+                                      parentBranchId: "v1",
+                                    })
+                                  }
+                                >
+                                  Apply fork
+                                </CtButton>
                               </div>
                             ))}
                           </div>
