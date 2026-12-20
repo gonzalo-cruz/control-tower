@@ -244,14 +244,20 @@ function ForensicSplitViewer({
     setImageFailed(false);
   }, [pageAsset.imageSrc]);
 
-  const effectiveBbox = useMemo(() => {
-    if (pageAsset.metadata?.clauses) {
-      const override = pageAsset.metadata.clauses.find(
+  const effectiveMetadataClause = useMemo(() => {
+    if (!pageAsset.metadata?.clauses) {
+      return null;
+    }
+    return (
+      pageAsset.metadata.clauses.find(
         (c) => c.clause_id === selectedOverlayClauseId,
-      );
-      if (override) {
-        return override.bbox_json;
-      }
+      ) ?? null
+    );
+  }, [pageAsset.metadata?.clauses, selectedOverlayClauseId]);
+
+  const effectiveBbox = useMemo(() => {
+    if (effectiveMetadataClause) {
+      return effectiveMetadataClause.bbox_json;
     }
     return resolveActiveClauseBox(
       { ...active, clauseId: activeView.clauseId, bbox: activeView.bbox },
@@ -261,9 +267,16 @@ function ForensicSplitViewer({
     active,
     activeView.bbox,
     activeView.clauseId,
+    effectiveMetadataClause,
     pageAsset.metadata?.clauses,
-    selectedOverlayClauseId,
   ]);
+
+  const isInspectingSecondaryClause =
+    effectiveMetadataClause !== null &&
+    effectiveMetadataClause.clause_id !== activeView.clauseId;
+  const displayedQuote = isInspectingSecondaryClause
+    ? effectiveMetadataClause.verbatim_quote
+    : activeView.verbatimQuote;
 
   const overlayStyle = useMemo(
     () => computeBboxOverlayStyle(effectiveBbox),
@@ -614,16 +627,37 @@ function ForensicSplitViewer({
             <div className="flex items-center justify-between gap-sm">
               <span className="ct-measure text-xs text-muted">
                 Verbatim quote · {activeView.pdfId} p.{activeView.pageNumber} §{" "}
-                {activeView.clauseId}
+                {selectedOverlayClauseId}
               </span>
-              {activeView.showingSuperseded ? (
+              {isInspectingSecondaryClause ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSelectPageClause({
+                      clause_id: activeView.clauseId,
+                      section_title: active.sectionTitle ?? "",
+                      bbox_json: [
+                        activeView.bbox[0],
+                        activeView.bbox[1],
+                        activeView.bbox[2],
+                        activeView.bbox[3],
+                      ],
+                      pixel_bbox: [0, 0, 0, 0],
+                      verbatim_quote: activeView.verbatimQuote,
+                    })
+                  }
+                  className="ct-measure text-[10px] text-accent-2 hover:underline cursor-pointer"
+                >
+                  Back to § {activeView.clauseId}
+                </button>
+              ) : activeView.showingSuperseded ? (
                 <span className="ct-measure text-[10px] text-warn border border-warn px-1">
                   SUPERSEDED
                 </span>
               ) : null}
             </div>
             <p className="text-xs text-ink leading-relaxed">
-              “{activeView.verbatimQuote}”
+              “{displayedQuote}”
             </p>
           </blockquote>
 
@@ -787,29 +821,30 @@ export function ForensicEvidencePanel({
           { adminApiKey, signal: controller.signal },
         );
 
+        let metadata: ContractPageMetadataApi;
         let imageSrc = getContractPageImageUrl(activePdfId, activePageNumber);
         let isBlobUrl = false;
 
         if (adminApiKey) {
-          const { blob } = await fetchContractPageBlob(
-            activePdfId,
-            activePageNumber,
-            { adminApiKey, signal: controller.signal },
-          );
+          const [loadedMetadata, imageResult] = await Promise.all([
+            metadataPromise,
+            fetchContractPageBlob(activePdfId, activePageNumber, {
+              adminApiKey,
+              signal: controller.signal,
+            }),
+          ]);
           if (cancelled) {
             return;
           }
-          createdBlobUrl = URL.createObjectURL(blob);
+          metadata = loadedMetadata;
+          createdBlobUrl = URL.createObjectURL(imageResult.blob);
           imageSrc = createdBlobUrl;
           isBlobUrl = true;
-        }
-
-        const metadata = await metadataPromise;
-        if (cancelled) {
-          if (createdBlobUrl) {
-            URL.revokeObjectURL(createdBlobUrl);
+        } else {
+          metadata = await metadataPromise;
+          if (cancelled) {
+            return;
           }
-          return;
         }
         setPageAsset({
           key: assetKey,
