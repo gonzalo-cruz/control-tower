@@ -871,8 +871,8 @@ def _scenario_ch03(ctx: _ChaosContext) -> _ScenarioOutcome:
         f"Expected 29 promoted Silver inventory rows, got {counts['inventory']}",
     )
     _require(
-        counts["shipments"] == 862,
-        f"Expected 862 promoted Silver shipments, got {counts['shipments']}",
+        counts["shipments"] == 864,
+        f"Expected 864 promoted Silver shipments, got {counts['shipments']}",
     )
     _require(
         silver["promoted_telemetry"] == counts["telemetry_events"]

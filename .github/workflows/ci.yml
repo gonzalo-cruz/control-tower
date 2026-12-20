@@ -48,3 +48,51 @@ jobs:
 
       - name: Run canonical verification gate
         run: make verify
+
+  eval-gate:
+    name: eval gate (10 dev metrics + chaos 6/6 + proven-red)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: control_tower
+          POSTGRES_PASSWORD: control_tower
+          POSTGRES_DB: control_tower
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U control_tower -d control_tower"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://control_tower:control_tower@localhost:5432/control_tower
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run proven-red eval gate regressions
+        run: uv run pytest -q tests/evals/test_gate_proven_red.py
+
+      - name: Run dev eval harness (30 incidents)
+        run: uv run eval --split dev --no-mlflow
+
+      - name: Run chaos harness (CH-01..CH-06)
+        run: uv run chaos --output data/outputs/chaos_report.json > /dev/null
+
+      - name: Enforce docs/08 thresholds
+        run: >-
+          uv run gate
+          --eval-report data/evals/eval_dev.json
+          --chaos-report data/outputs/chaos_report.json

@@ -22,5 +22,8 @@ uv run ruff format --check .
 echo "== verify: mypy =="
 uv run mypy .
 
+echo "== verify: eval gate (proven-red) =="
+uv run pytest -q tests/evals/test_gate_proven_red.py
+
 echo "== verify: tests (e2e-first) =="
 uv run pytest -q

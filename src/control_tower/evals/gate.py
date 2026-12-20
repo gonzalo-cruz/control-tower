@@ -1,0 +1,539 @@
+"""Deterministic CI eval gate for the Control Tower (F3-04).
+
+Evaluates saved ``uv run eval`` and ``uv run chaos`` JSON reports against the
+thresholds in ``docs/08-evaluation-design.md``. Eval metrics are recomputed
+from per-incident outcomes instead of trusting serialized ``passed`` flags, so
+an upstream regression (a bypassed CRITICAL contradiction, a relaxed ADR or
+capacity check, or an unverified waiver ROI) always exits non-zero in CI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from control_tower.evals.metrics import (
+    EvalReport,
+    MetricResult,
+    compute_metrics,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_EVAL_REPORT = Path("data/evals/eval_dev.json")
+DEFAULT_CHAOS_REPORT = Path("data/outputs/chaos_report.json")
+DEV_INCIDENT_COUNT = 30
+CHAOS_SCENARIO_COUNT = 6
+CHAOS_SCENARIO_IDS: tuple[str, ...] = (
+    "CH-01",
+    "CH-02",
+    "CH-03",
+    "CH-04",
+    "CH-05",
+    "CH-06",
+)
+
+# Canonical thresholds from docs/08-evaluation-design.md §3.
+GATE_THRESHOLDS: dict[str, str] = {
+    "sql_impact_exact_match": ">= 95%",
+    "sql_recovery_rate": ">= 90%",
+    "citation_faithfulness": ">= 98%",
+    "bbox_citation_validity": "== 100%",
+    "contradiction_detection_f1": "F1 >= 0.92 & 0 FN on CRITICAL",
+    "plan_mathematical_validity": "== 100%",
+    "optimality_gap_pct": "<= 2.0%",
+    "waiver_arbitrage_precision_and_roi": (
+        "precision >= 95% & 100% solver-verified ROI"
+    ),
+    "time_travel_zero_recompute": "== 100%",
+    "cost_and_latency": ("< 0.03 EUR/incident & E2E p95 < 12 s & fork < 300 ms"),
+}
+
+_FROZEN = ConfigDict(frozen=True, extra="forbid")
+
+
+class GateCheck(BaseModel):
+    """One deterministic threshold check with observed value and threshold."""
+
+    model_config = _FROZEN
+
+    name: str
+    passed: bool
+    observed: str
+    threshold: str
+    detail: str = ""
+
+
+class GateReport(BaseModel):
+    """Aggregated eval/chaos gate result rendered by the CLI and tests."""
+
+    model_config = _FROZEN
+
+    passed: bool
+    checks: tuple[GateCheck, ...]
+    failures: tuple[str, ...] = ()
+
+    def render(self) -> str:
+        """Render a compact human-readable PASS/FAIL table."""
+        header = "GATE PASS" if self.passed else "GATE FAIL"
+        lines = [header]
+        for check in self.checks:
+            status = "PASS" if check.passed else "FAIL"
+            line = (
+                f"[{status}] {check.name}: observed={check.observed} "
+                f"threshold={check.threshold}"
+            )
+            if check.detail:
+                line = f"{line} ({check.detail})"
+            lines.append(line)
+        return "\n".join(lines)
+
+
+class _ChaosScenario(BaseModel):
+    """Minimal projection of a chaos scenario result from the JSON report."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scenario_id: str
+    status: str
+    passed: bool | None = None
+    error: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class _ChaosReportPayload(BaseModel):
+    """Minimal projection of the chaos report payload consumed by the API."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    schema_version: str
+    total: int
+    passed: int
+    failed: int
+    all_passed: bool
+    scenarios: tuple[_ChaosScenario, ...] = ()
+
+
+def _build_report(checks: Sequence[GateCheck]) -> GateReport:
+    failures = tuple(
+        f"{check.name}: observed={check.observed} threshold={check.threshold}"
+        for check in checks
+        if not check.passed
+    )
+    return GateReport(
+        passed=not failures,
+        checks=tuple(checks),
+        failures=failures,
+    )
+
+
+def _invalid_check(name: str, detail: str) -> GateReport:
+    return _build_report(
+        (
+            GateCheck(
+                name=name,
+                passed=False,
+                observed="invalid payload",
+                threshold="valid report schema",
+                detail=detail,
+            ),
+        )
+    )
+
+
+def _metric_check(
+    metrics: Mapping[str, MetricResult],
+    name: str,
+    *,
+    passed: bool,
+    observed: str,
+    detail: str = "",
+) -> GateCheck:
+    if name not in metrics:
+        return GateCheck(
+            name=name,
+            passed=False,
+            observed="missing metric",
+            threshold=GATE_THRESHOLDS[name],
+            detail="compute_metrics did not emit this metric",
+        )
+    return GateCheck(
+        name=name,
+        passed=passed,
+        observed=observed,
+        threshold=GATE_THRESHOLDS[name],
+        detail=detail,
+    )
+
+
+def _detail_float(metric: MetricResult, key: str) -> float:
+    raw: Any = metric.details.get(key, 0.0)
+    return float(raw) if isinstance(raw, int | float) else 0.0
+
+
+def _detail_int(metric: MetricResult, key: str) -> int:
+    raw: Any = metric.details.get(key, 0)
+    return int(raw) if isinstance(raw, int) else 0
+
+
+def _missing_check(name: str) -> GateCheck:
+    return GateCheck(
+        name=name,
+        passed=False,
+        observed="missing metric",
+        threshold=GATE_THRESHOLDS[name],
+        detail="compute_metrics did not emit this metric",
+    )
+
+
+def _eval_metric_checks(
+    metrics: Mapping[str, MetricResult],
+) -> list[GateCheck]:
+    checks: list[GateCheck] = []
+
+    sql_exact = metrics.get("sql_impact_exact_match")
+    checks.append(
+        _metric_check(
+            metrics,
+            "sql_impact_exact_match",
+            passed=sql_exact is not None and sql_exact.value >= 95.0,
+            observed=(
+                f"{sql_exact.value:.4f}%" if sql_exact is not None else "missing"
+            ),
+        )
+    )
+
+    sql_recovery = metrics.get("sql_recovery_rate")
+    checks.append(
+        _metric_check(
+            metrics,
+            "sql_recovery_rate",
+            passed=sql_recovery is not None and sql_recovery.value >= 90.0,
+            observed=(
+                f"{sql_recovery.value:.4f}%" if sql_recovery is not None else "missing"
+            ),
+        )
+    )
+
+    citation = metrics.get("citation_faithfulness")
+    checks.append(
+        _metric_check(
+            metrics,
+            "citation_faithfulness",
+            passed=citation is not None and citation.value >= 98.0,
+            observed=(f"{citation.value:.4f}%" if citation is not None else "missing"),
+        )
+    )
+
+    bbox = metrics.get("bbox_citation_validity")
+    checks.append(
+        _metric_check(
+            metrics,
+            "bbox_citation_validity",
+            passed=bbox is not None and math.isclose(bbox.value, 100.0, abs_tol=1e-9),
+            observed=f"{bbox.value:.4f}%" if bbox is not None else "missing",
+        )
+    )
+
+    contradiction = metrics.get("contradiction_detection_f1")
+    if contradiction is None:
+        checks.append(_missing_check("contradiction_detection_f1"))
+    else:
+        critical_fn = _detail_int(contradiction, "critical_fn")
+        critical_gt = _detail_int(contradiction, "critical_gt")
+        checks.append(
+            _metric_check(
+                metrics,
+                "contradiction_detection_f1",
+                passed=contradiction.value >= 0.92 and critical_fn == 0,
+                observed=f"F1={contradiction.value:.4f}, critical_fn={critical_fn}",
+                detail=f"critical_gt={critical_gt}",
+            )
+        )
+
+    plan = metrics.get("plan_mathematical_validity")
+    if plan is None:
+        checks.append(_missing_check("plan_mathematical_validity"))
+    else:
+        checks.append(
+            _metric_check(
+                metrics,
+                "plan_mathematical_validity",
+                passed=math.isclose(plan.value, 100.0, abs_tol=1e-9),
+                observed=f"{plan.value:.4f}%",
+                detail=(
+                    f"valid={_detail_int(plan, 'valid')}/{_detail_int(plan, 'total')}"
+                ),
+            )
+        )
+
+    gap = metrics.get("optimality_gap_pct")
+    if gap is None:
+        checks.append(_missing_check("optimality_gap_pct"))
+    else:
+        checks.append(
+            _metric_check(
+                metrics,
+                "optimality_gap_pct",
+                passed=gap.value <= 2.0,
+                observed=f"{gap.value:.4f}%",
+                detail=f"max_gap_pct={_detail_float(gap, 'max_gap_pct'):.4f}",
+            )
+        )
+
+    waiver = metrics.get("waiver_arbitrage_precision_and_roi")
+    if waiver is None:
+        checks.append(_missing_check("waiver_arbitrage_precision_and_roi"))
+    else:
+        precision = _detail_float(waiver, "precision_pct")
+        roi = _detail_float(waiver, "solver_verified_roi_pct")
+        checks.append(
+            _metric_check(
+                metrics,
+                "waiver_arbitrage_precision_and_roi",
+                passed=precision >= 95.0 and math.isclose(roi, 100.0, abs_tol=1e-9),
+                observed=f"precision={precision:.4f}%, solver_verified_roi={roi:.4f}%",
+                detail=(
+                    f"proposals={_detail_int(waiver, 'proposals')}, "
+                    f"valid={_detail_int(waiver, 'valid')}"
+                ),
+            )
+        )
+
+    time_travel = metrics.get("time_travel_zero_recompute")
+    if time_travel is None:
+        checks.append(_missing_check("time_travel_zero_recompute"))
+    else:
+        checks.append(
+            _metric_check(
+                metrics,
+                "time_travel_zero_recompute",
+                passed=math.isclose(time_travel.value, 100.0, abs_tol=1e-9),
+                observed=f"{time_travel.value:.4f}%",
+                detail=(
+                    "zero_recompute_incidents="
+                    f"{_detail_int(time_travel, 'zero_recompute_incidents')}/"
+                    f"{_detail_int(time_travel, 'total')}"
+                ),
+            )
+        )
+
+    cost = metrics.get("cost_and_latency")
+    if cost is None:
+        checks.append(_missing_check("cost_and_latency"))
+    else:
+        mean_cost = _detail_float(cost, "mean_cost_eur_per_incident")
+        e2e_p95 = _detail_float(cost, "e2e_p95_latency_ms")
+        fork_mean = _detail_float(cost, "fork_mean_latency_ms")
+        checks.append(
+            _metric_check(
+                metrics,
+                "cost_and_latency",
+                passed=(mean_cost < 0.03 and e2e_p95 < 12_000.0 and fork_mean < 300.0),
+                observed=(
+                    f"cost={mean_cost:.6f}EUR/incident, "
+                    f"e2e_p95={e2e_p95:.1f}ms, fork_mean={fork_mean:.1f}ms"
+                ),
+            )
+        )
+
+    return checks
+
+
+def evaluate_eval_report(
+    payload: Mapping[str, Any] | EvalReport,
+) -> GateReport:
+    """Evaluate a dev eval report against docs/08 metric thresholds.
+
+    Metrics are recomputed from ``incident_outcomes`` so stale or tampered
+    ``metrics[*].passed`` flags cannot mask a regression.
+    """
+    try:
+        report = (
+            payload
+            if isinstance(payload, EvalReport)
+            else EvalReport.model_validate(payload)
+        )
+    except ValidationError as exc:
+        return _invalid_check("eval:report_schema", str(exc))
+
+    checks: list[GateCheck] = [
+        GateCheck(
+            name="eval:split",
+            passed=report.split == "dev",
+            observed=report.split,
+            threshold="dev (golden is never gated in CI)",
+        ),
+        GateCheck(
+            name="eval:dev_incident_count",
+            passed=(
+                report.incidents_total == DEV_INCIDENT_COUNT
+                and report.incidents_evaluated == DEV_INCIDENT_COUNT
+                and len(report.incident_outcomes) == DEV_INCIDENT_COUNT
+            ),
+            observed=(
+                f"total={report.incidents_total}, "
+                f"evaluated={report.incidents_evaluated}, "
+                f"outcomes={len(report.incident_outcomes)}"
+            ),
+            threshold=f"== {DEV_INCIDENT_COUNT} dev incidents",
+        ),
+    ]
+
+    if not report.incident_outcomes:
+        checks.append(
+            GateCheck(
+                name="eval:incident_outcomes",
+                passed=False,
+                observed="0 outcomes",
+                threshold="> 0 outcomes",
+            )
+        )
+        return _build_report(checks)
+
+    computed = compute_metrics(report.incident_outcomes)
+    metrics = {metric.name: metric for metric in computed}
+    checks.extend(_eval_metric_checks(metrics))
+    return _build_report(checks)
+
+
+def evaluate_chaos_report(payload: Mapping[str, Any]) -> GateReport:
+    """Evaluate a chaos report against the docs/08 6/6 PASS criterion."""
+    try:
+        report = _ChaosReportPayload.model_validate(payload)
+    except ValidationError as exc:
+        return _invalid_check("chaos:report_schema", str(exc))
+
+    checks: list[GateCheck] = [
+        GateCheck(
+            name="chaos:schema_version",
+            passed=report.schema_version == "1.0",
+            observed=report.schema_version,
+            threshold="== 1.0",
+        ),
+        GateCheck(
+            name="chaos:all_passed",
+            passed=(
+                report.total == CHAOS_SCENARIO_COUNT
+                and report.passed == CHAOS_SCENARIO_COUNT
+                and report.failed == 0
+                and report.all_passed
+            ),
+            observed=(
+                f"passed={report.passed}/{report.total}, "
+                f"failed={report.failed}, all_passed={report.all_passed}"
+            ),
+            threshold=f"== {CHAOS_SCENARIO_COUNT}/{CHAOS_SCENARIO_COUNT} PASS",
+        ),
+    ]
+
+    observed_ids = tuple(scenario.scenario_id for scenario in report.scenarios)
+    checks.append(
+        GateCheck(
+            name="chaos:scenario_ids",
+            passed=(
+                len(observed_ids) == CHAOS_SCENARIO_COUNT
+                and set(observed_ids) == set(CHAOS_SCENARIO_IDS)
+            ),
+            observed=",".join(observed_ids) or "none",
+            threshold=",".join(CHAOS_SCENARIO_IDS),
+        )
+    )
+    for scenario in report.scenarios:
+        checks.append(
+            GateCheck(
+                name=f"chaos:{scenario.scenario_id}",
+                passed=(
+                    scenario.status == "PASS"
+                    and scenario.passed is True
+                    and scenario.error is None
+                ),
+                observed=(
+                    f"status={scenario.status}, passed={scenario.passed}, "
+                    f"error={scenario.error!r}"
+                ),
+                threshold="status=PASS, passed=True, error=None",
+            )
+        )
+    return _build_report(checks)
+
+
+def combine_gate_reports(reports: Sequence[GateReport]) -> GateReport:
+    """Merge eval and chaos gate reports into one CI verdict."""
+    checks = tuple(check for report in reports for check in report.checks)
+    return _build_report(checks)
+
+
+def _load_json_report(path: Path) -> Mapping[str, Any]:
+    raw: Any = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Report {path} must be a JSON object")
+    return raw
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Enforce docs/08 eval metric thresholds (and optional chaos 6/6) "
+            "from saved JSON reports; exits 1 on any failure."
+        )
+    )
+    parser.add_argument(
+        "--eval-report",
+        type=Path,
+        default=DEFAULT_EVAL_REPORT,
+        help=f"Path to eval_<split>.json (default: {DEFAULT_EVAL_REPORT}).",
+    )
+    parser.add_argument(
+        "--chaos-report",
+        type=Path,
+        default=None,
+        help=(
+            "Optional chaos_report.json path; when given, enforces CH-01..CH-06 "
+            f"all PASS (example: {DEFAULT_CHAOS_REPORT})."
+        ),
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint returning 0 only when every gate check passes."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    reports: list[GateReport] = []
+    try:
+        eval_payload = _load_json_report(args.eval_report)
+    except (OSError, ValueError) as exc:
+        logger.error("Could not read eval report %s: %s", args.eval_report, exc)
+        return 1
+    reports.append(evaluate_eval_report(eval_payload))
+    if args.chaos_report is not None:
+        try:
+            chaos_payload = _load_json_report(args.chaos_report)
+        except (OSError, ValueError) as exc:
+            logger.error(
+                "Could not read chaos report %s: %s",
+                args.chaos_report,
+                exc,
+            )
+            return 1
+        reports.append(evaluate_chaos_report(chaos_payload))
+    combined = combine_gate_reports(reports)
+    sys.stdout.write(combined.render() + "\n")
+    return 0 if combined.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
