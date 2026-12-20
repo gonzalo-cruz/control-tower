@@ -73,6 +73,8 @@ def test_compute_metrics_emits_ten_thresholded_metrics() -> None:
         bbox_valid=2,
         predicted_contradiction_classes=("stale_erp_vs_addendum_cliff",),
         expected_contradiction_classes=("stale_erp_vs_addendum_cliff",),
+        predicted_contradiction_keys=("CTR-TEST-ADD:7.2:stale_erp_vs_addendum_cliff",),
+        expected_contradiction_keys=("CTR-TEST-ADD:7.2:stale_erp_vs_addendum_cliff",),
         critical_gt_count=1,
         critical_fn_count=0,
         plan_valid=True,

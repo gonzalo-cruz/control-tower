@@ -249,6 +249,9 @@ class DecisionResult(BaseModel):
     fallback_used: bool = False
     fallback_reason: str | None = None
     latency_ms: float = Field(ge=0.0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    cost_eur: float = Field(default=0.0, ge=0.0)
     choices: dict[str, ChoiceAnswer] = Field(default_factory=dict)
     nouls: dict[str, NoulAnswer] = Field(default_factory=dict)
     scores: dict[str, ScoreAnswer] = Field(default_factory=dict)
@@ -993,11 +996,22 @@ class JevDecisionEngine:
             response = client.system_one(state, sdk_questions)
             choices, nouls, scores = _parse_jev_response(response, questions)
             model = getattr(response, "model", self._model)
+            raw_cost: Any = getattr(response, "cost_eur", None)
+            if raw_cost is None:
+                raw_cost = getattr(response, "total_cost", 0.0)
+            cost_eur = (
+                float(raw_cost)
+                if isinstance(raw_cost, int | float)
+                and not isinstance(raw_cost, bool)
+                and raw_cost >= 0.0
+                else 0.0
+            )
             return DecisionResult(
                 requested_engine=self._NAME,
                 engine=self._NAME,
                 model=str(model) if model is not None else None,
                 latency_ms=_elapsed_ms(start),
+                cost_eur=round(cost_eur, 8),
                 choices=choices,
                 nouls=nouls,
                 scores=scores,
@@ -1280,6 +1294,9 @@ class LLMDecisionEngine:
                     engine=self._NAME,
                     model=self._config.model,
                     latency_ms=_elapsed_ms(start),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_eur=total_cost,
                     choices=choices,
                     nouls=nouls,
                     scores=scores,

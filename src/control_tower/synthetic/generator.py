@@ -2530,6 +2530,100 @@ def _build_incident_bundle(
             )
         )
 
+    # Labels-from-Source: enumerate every applicable contradiction between the
+    # full contract corpus and ERP/telemetry facts, not only the family headline.
+    exposed_vip_customers: list[Customer] = []
+    for vip_id in vip_ids:
+        candidate = index.network.node_by_id[vip_id]
+        if isinstance(candidate, Customer):
+            exposed_vip_customers.append(candidate)
+    for customer in exposed_vip_customers:
+        contradictions.append(_addendum_contradiction(incident_id, customer, documents))
+    affected_route_modes = {
+        shipment.mode
+        for order_id in affected_orders
+        for shipment in index.routes[order_id]
+    }
+    if affected_orders and affected_route_modes & {"TRUCK", "RAIL"}:
+        contradictions.append(
+            _carrier_contradiction(
+                incident_id, "TRANSIBERIA", affected_orders[0], documents
+            )
+        )
+        contradictions.append(
+            _carrier_contradiction(
+                incident_id, "IBERICARGO", affected_orders[0], documents
+            )
+        )
+    if adr_order_ids:
+        contradictions.append(
+            _adr_contradiction(incident_id, adr_order_ids[0], documents)
+        )
+    if affected_orders:
+        contradictions.append(
+            _scope3_contradiction(incident_id, affected_orders[0], documents)
+        )
+    matching_telemetry = next(
+        (
+            observation
+            for observation in telemetry_observations
+            if duration_hours >= 6
+            and (
+                (
+                    "wave" in observation.metric.lower()
+                    and observation.observed_value > 3.5
+                )
+                or (
+                    (
+                        "gust" in observation.metric.lower()
+                        or "wind" in observation.metric.lower()
+                    )
+                    and observation.observed_value > 90.0
+                )
+            )
+        ),
+        None,
+    )
+    if matching_telemetry is not None:
+        for customer in exposed_vip_customers:
+            addendum_pdf = _addendum_pdf_id(customer)
+            fm_clause = _find_clause(documents, addendum_pdf, "11.3")
+            existing_check = next(
+                (
+                    item
+                    for item in fm_checks
+                    if item.pdf_id == addendum_pdf
+                    and item.clause_id == fm_clause.clause_id
+                ),
+                None,
+            )
+            resolved_check = (
+                existing_check
+                if existing_check is not None
+                else _fm_check(
+                    incident_id,
+                    customer,
+                    fm_clause,
+                    matching_telemetry,
+                    eligible=True,
+                )
+            )
+            contradictions.append(
+                _fm_contradiction(incident_id, customer, fm_clause, resolved_check)
+            )
+    deduped_contradictions: dict[tuple[str, str, str, str], ContractContradiction] = {}
+    for item in contradictions:
+        key = (
+            item.contradiction_class,
+            item.entity_id,
+            item.pdf_id,
+            item.clause_id,
+        )
+        deduped_contradictions.setdefault(key, item)
+    contradictions = [
+        deduped_contradictions[key] for key in sorted(deduped_contradictions)
+    ]
+
     valid_unlock_ids = tuple(
         sorted(move.unlock_id for move in unlock_moves if move.expected_positive_roi)
     )

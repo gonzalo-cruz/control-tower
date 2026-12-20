@@ -412,6 +412,8 @@ class IncidentOutcome(BaseModel):
     citation_failure_count: int = Field(default=0, ge=0)
     predicted_contradiction_classes: tuple[str, ...] = ()
     expected_contradiction_classes: tuple[str, ...] = ()
+    predicted_contradiction_keys: tuple[str, ...] = ()
+    expected_contradiction_keys: tuple[str, ...] = ()
     critical_gt_count: int = Field(default=0, ge=0)
     critical_fn_count: int = Field(default=0, ge=0)
     plan_valid: bool = False
@@ -491,8 +493,12 @@ def compute_metrics(outcomes: Sequence[IncidentOutcome]) -> tuple[MetricResult, 
 
     tp = fp = fn = 0
     for outcome in outcomes:
-        expected = set(outcome.expected_contradiction_classes)
-        predicted = set(outcome.predicted_contradiction_classes)
+        if outcome.predicted_contradiction_keys or outcome.expected_contradiction_keys:
+            expected = set(outcome.expected_contradiction_keys)
+            predicted = set(outcome.predicted_contradiction_keys)
+        else:
+            expected = set(outcome.expected_contradiction_classes)
+            predicted = set(outcome.predicted_contradiction_classes)
         tp += len(expected & predicted)
         fp += len(predicted - expected)
         fn += len(expected - predicted)

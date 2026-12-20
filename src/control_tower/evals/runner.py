@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import mlflow
+import psycopg
 
 from control_tower.config import Settings
 from control_tower.db.postgres import apply_migrations, connect
@@ -540,25 +541,18 @@ def _collect_citations(state: Mapping[str, Any]) -> list[dict[str, Any]]:
     return citations
 
 
-def _expected_contradiction_classes(
-    gt: IncidentGroundTruth,
-    dataset: SyntheticDataset,
-    force_majeure_evaluations: Sequence[ForceMajeureEvaluation],
-) -> tuple[str, ...]:
-    """Build the exhaustive applicable contradiction class set for an incident."""
-    expected = {item.contradiction_class for item in gt.contradictions}
-    if gt.affected_vip_ids:
-        expected.add("stale_erp_vs_addendum_cliff")
-    affected_orders = set(gt.affected_order_ids)
-    if any(
-        shipment.order_id in affected_orders
-        for shipment in dataset.erp_baseline.shipments
-    ):
-        expected.add("hidden_carrier_surcharge_min_lot_adr")
-        expected.add("scope3_carbon_excess_penalty")
-    if any(evaluation.eligible for evaluation in force_majeure_evaluations):
-        expected.add("force_majeure_eligibility")
-    return tuple(sorted(expected))
+def _contradiction_key(
+    *,
+    pdf_id: object,
+    clause_id: object,
+    contradiction_class: object,
+) -> str:
+    return f"{normalize_pdf_id(str(pdf_id))}:{clause_id!s}:{contradiction_class!s}"
+
+
+def _expected_contradiction_classes(gt: IncidentGroundTruth) -> tuple[str, ...]:
+    """Return contradiction classes from the Labels-from-Source GT only."""
+    return tuple(sorted({item.contradiction_class for item in gt.contradictions}))
 
 
 def _critical_detection_counts(
@@ -825,11 +819,13 @@ def _run_ablation_for_engine(
     engine: Any,
     constraint_cases: Sequence[_ConstraintCase],
     guardrail_cases: Sequence[_GuardrailCase],
+    incident_count: int,
 ) -> AblationRow:
     latencies: list[float] = []
     effective_engines: set[str] = set()
     fallback_decisions = 0
     decisions = 0
+    total_cost_eur = 0.0
     parse_correct = 0
     calibration_samples: list[tuple[float, bool]] = []
     tier_correct = 0
@@ -856,6 +852,7 @@ def _run_ablation_for_engine(
             parse_correct += 1
         latencies.append(latency_ms)
         decisions += 1
+        total_cost_eur += float(parse_result.decision.cost_eur)
         effective_engines.add(parse_result.engine)
         if parse_result.fallback_used:
             fallback_decisions += 1
@@ -913,6 +910,7 @@ def _run_ablation_for_engine(
             tier_correct += 1
         latencies.append(latency_ms)
         decisions += 1
+        total_cost_eur += float(decision.cost_eur)
         effective_engines.add(decision.engine)
         if decision.fallback_used:
             fallback_decisions += 1
@@ -928,7 +926,9 @@ def _run_ablation_for_engine(
         fallback_decisions=fallback_decisions,
         gate_latency_p50_ms=percentile(latencies, 50.0),
         gate_latency_p95_ms=percentile(latencies, 95.0),
-        cost_eur_per_100_incidents=0.0,
+        cost_eur_per_100_incidents=(
+            round(total_cost_eur / incident_count * 100.0, 6) if incident_count else 0.0
+        ),
         contradiction_f1=round(f1, 6),
         contradiction_precision=round(precision, 6),
         contradiction_recall=round(recall, 6),
@@ -975,6 +975,7 @@ def run_ablation(
             engine=jev_engine,
             constraint_cases=constraint_cases,
             guardrail_cases=guardrail_cases,
+            incident_count=len(incidents),
         ),
         _run_ablation_for_engine(
             engine_key="deepseek",
@@ -982,6 +983,7 @@ def run_ablation(
             engine=llm_engine,
             constraint_cases=constraint_cases,
             guardrail_cases=guardrail_cases,
+            incident_count=len(incidents),
         ),
     ]
     return tuple(rows)
@@ -1043,11 +1045,25 @@ def _log_to_mlflow(
                         f"{prefix}_escalation_tier_accuracy",
                         row.escalation_tier_accuracy,
                     )
+                    mlflow.log_metric(
+                        f"{prefix}_fallback_decisions", row.fallback_decisions
+                    )
+                    mlflow.log_metric(f"{prefix}_decisions", row.decisions)
                 table_rows = [row.model_dump(mode="json") for row in report.ablation]
                 mlflow.log_table(
                     data={
                         "engine": [row["engine"] for row in table_rows],
                         "display_name": [row["display_name"] for row in table_rows],
+                        "requested_engine": [
+                            row["requested_engine"] for row in table_rows
+                        ],
+                        "effective_engines": [
+                            ",".join(row["effective_engines"]) for row in table_rows
+                        ],
+                        "decisions": [row["decisions"] for row in table_rows],
+                        "fallback_decisions": [
+                            row["fallback_decisions"] for row in table_rows
+                        ],
                         "p50_latency_ms": [
                             row["gate_latency_p50_ms"] for row in table_rows
                         ],
@@ -1108,19 +1124,47 @@ def _write_outputs(report: EvalReport, markdown: str, output_dir: Path) -> None:
         )
 
 
-def _cleanup_eval_rag_rows(database_url: str, pdf_ids: Sequence[str]) -> None:
-    """Remove eval-only contract chunks so shared Postgres state stays clean."""
-    if not pdf_ids:
-        return
+_RAG_BACKUP_SELECT = """
+SELECT chunk_id, pdf_id, doc_type, entity_id, page_number, clause_id,
+       section_title, content, char_start, char_end, bbox_json::text,
+       embedding::text
+FROM rag.contract_chunks
+ORDER BY chunk_id
+"""
+
+_RAG_RESTORE_INSERT = """
+INSERT INTO rag.contract_chunks (
+    chunk_id, pdf_id, doc_type, entity_id, page_number, clause_id,
+    section_title, content, char_start, char_end, bbox_json, embedding
+) VALUES (
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector
+)
+"""
+
+
+def _snapshot_rag_rows(
+    conn: psycopg.Connection[Any],
+) -> list[tuple[Any, ...]]:
+    """Capture the shared RAG corpus before the eval overwrites it."""
+    return [tuple(row) for row in conn.execute(_RAG_BACKUP_SELECT).fetchall()]
+
+
+def _restore_rag_rows(
+    database_url: str,
+    rows: Sequence[tuple[Any, ...]],
+) -> None:
+    """Restore the pre-eval shared RAG corpus (even after a failed run)."""
     try:
         with connect(database_url) as cleanup_conn:
             cleanup_conn.execute(
-                "DELETE FROM rag.contract_chunks WHERE pdf_id = ANY(%s::text[])",
-                (list(pdf_ids),),
+                "DELETE FROM rag.contract_chunks WHERE chunk_id IS NOT NULL"
             )
+            if rows:
+                with cleanup_conn.cursor() as cursor:
+                    cursor.executemany(_RAG_RESTORE_INSERT, rows)
             cleanup_conn.commit()
     except Exception as exc:  # pragma: no cover - defensive cleanup guard
-        logger.warning("Could not clean eval RAG rows: %s", exc)
+        logger.warning("Could not restore pre-eval RAG rows: %s", exc)
 
 
 @contextlib.contextmanager
@@ -1194,8 +1238,10 @@ def run_eval(
             raise RuntimeError("Lakehouse pipeline is not healthy")
         _release_memory()
         database_url = eval_settings.database_url
+        rag_snapshot: list[tuple[Any, ...]] = []
         with connect(database_url) as setup_conn:
             apply_migrations(setup_conn)
+            rag_snapshot = _snapshot_rag_rows(setup_conn)
             seed_erp_postgres(
                 dataset=full_dataset,
                 connection=setup_conn,
@@ -1203,377 +1249,419 @@ def run_eval(
             )
             ingest_directory(corpus_dir, conn=setup_conn)
             setup_conn.commit()
-        _release_memory()
-        # Keep explicit compact node spans (LLM/incident/node attrs) without
-        # autolog's full-state payloads; 30 incidents would otherwise blow up
-        # trace memory and evaluation latency.
-        configure_mlflow_tracing(graph_settings, autolog=False)
-        run_tag = uuid.uuid4().hex[:8]
-        auditor = CitationAuditor(corpus_dir)
-        raw_records: list[dict[str, Any]] = []
-        problems: dict[str, SolverProblem] = {}
-        frontiers: dict[str, ParetoFrontierResult] = {}
-        with connect(database_url, autocommit=True) as rag_conn:
-            spy_calls: list[str] = []
-            deps = GraphDependencies(
-                warehouse_path=warehouse_path,
-                sql_proposer=deterministic_sql_proposer,
-                llm=None,
-                decision_engine=DeterministicDecisionEngine(),
-                rag_conn=rag_conn,
-                pdf_dir=corpus_dir,
-                arbitrage_config=WaiverArbitrageConfig(max_re_solves=3),
-                database_url=database_url,
-                snapshot_dir=SNAPSHOT_DIR,
-                settings=graph_settings,
-                on_node_enter=lambda name, _state: spy_calls.append(name),
-            )
-            with open_postgres_checkpointer(database_url) as saver:
-                graph = build_control_tower_graph(deps, checkpointer=saver)
-                for incident in incidents:
-                    gt = gt_by_id[incident.incident_id]
-                    thread_id = f"eval-{split}-{incident.incident_id.lower()}-{run_tag}"
-                    problem = build_incident_problem(full_dataset, incident)
-                    problems[incident.incident_id] = problem
-                    fm_evals = build_force_majeure_evaluations(full_dataset, incident)
-                    initial_state: dict[str, Any] = {
-                        "incident": incident.model_dump(mode="json"),
-                        "incident_id": incident.incident_id,
-                        "thread_id": thread_id,
-                        "branch_id": "v1",
-                        "reference_time": BASE_TIME.isoformat(),
-                        "pdf_dir": str(corpus_dir),
-                        "base_solver_problem": problem.model_dump(mode="json"),
-                        "force_majeure_evaluations": [
-                            item.model_dump(mode="json") for item in fm_evals
-                        ],
-                    }
-                    v1_started = time.perf_counter()
-                    v1_out = graph.invoke(initial_state, make_thread_config(thread_id))
-                    e2e_ms = round((time.perf_counter() - v1_started) * 1000.0, 3)
-                    state = dict(v1_out)
-                    del v1_out
-                    _release_memory()
-                    citations = _collect_citations(state)
-                    citation_audit = auditor.audit(citations)
-                    sql_impact = state.get("sql_impact") or {}
-                    sql_exact = _sql_impact_matches(sql_impact, gt)
-                    retry_proposer = _RetryProposer()
-                    try:
-                        retry_result = run_impact_sql(
-                            incident,
-                            warehouse_path=warehouse_path,
-                            proposer=retry_proposer,
-                            max_attempts=3,
+        try:
+            _release_memory()
+            # Keep explicit compact node spans (LLM/incident/node attrs) without
+            # autolog's full-state payloads; 30 incidents would otherwise blow up
+            # trace memory and evaluation latency.
+            configure_mlflow_tracing(graph_settings, autolog=False)
+            run_tag = uuid.uuid4().hex[:8]
+            auditor = CitationAuditor(corpus_dir)
+            raw_records: list[dict[str, Any]] = []
+            problems: dict[str, SolverProblem] = {}
+            frontiers: dict[str, ParetoFrontierResult] = {}
+            with connect(database_url, autocommit=True) as rag_conn:
+                spy_calls: list[str] = []
+                deps = GraphDependencies(
+                    warehouse_path=warehouse_path,
+                    sql_proposer=deterministic_sql_proposer,
+                    llm=None,
+                    decision_engine=DeterministicDecisionEngine(),
+                    rag_conn=rag_conn,
+                    pdf_dir=corpus_dir,
+                    arbitrage_config=WaiverArbitrageConfig(max_re_solves=3),
+                    database_url=database_url,
+                    snapshot_dir=SNAPSHOT_DIR,
+                    settings=graph_settings,
+                    on_node_enter=lambda name, _state: spy_calls.append(name),
+                )
+                with open_postgres_checkpointer(database_url) as saver:
+                    graph = build_control_tower_graph(deps, checkpointer=saver)
+                    for incident in incidents:
+                        gt = gt_by_id[incident.incident_id]
+                        thread_id = (
+                            f"eval-{split}-{incident.incident_id.lower()}-{run_tag}"
                         )
-                        retry_recovered = (
-                            retry_result.attempts <= 3
-                            and retry_result.rows_returned > 0
+                        problem = build_incident_problem(full_dataset, incident)
+                        problems[incident.incident_id] = problem
+                        fm_evals = build_force_majeure_evaluations(
+                            full_dataset, incident
                         )
-                        retry_attempts = retry_result.attempts
-                    except Exception as exc:
-                        logger.warning(
-                            "SQL retry recovery failed for %s: %s",
-                            incident.incident_id,
-                            exc,
+                        initial_state: dict[str, Any] = {
+                            "incident": incident.model_dump(mode="json"),
+                            "incident_id": incident.incident_id,
+                            "thread_id": thread_id,
+                            "branch_id": "v1",
+                            "reference_time": BASE_TIME.isoformat(),
+                            "pdf_dir": str(corpus_dir),
+                            "base_solver_problem": problem.model_dump(mode="json"),
+                            "force_majeure_evaluations": [
+                                item.model_dump(mode="json") for item in fm_evals
+                            ],
+                        }
+                        v1_started = time.perf_counter()
+                        v1_out = graph.invoke(
+                            initial_state, make_thread_config(thread_id)
                         )
-                        retry_recovered = False
-                        retry_attempts = 3
-                    _release_memory()
-                    contracts = state.get("contracts_rag") or {}
-                    predicted_contradictions = [
-                        dict(item)
-                        for item in (contracts.get("contradictions") or ())
-                        if isinstance(item, Mapping)
-                    ]
-                    predicted_classes = tuple(
-                        sorted(
+                        e2e_ms = round((time.perf_counter() - v1_started) * 1000.0, 3)
+                        state = dict(v1_out)
+                        del v1_out
+                        _release_memory()
+                        citations = _collect_citations(state)
+                        citation_audit = auditor.audit(citations)
+                        sql_impact = state.get("sql_impact") or {}
+                        sql_exact = _sql_impact_matches(sql_impact, gt)
+                        retry_proposer = _RetryProposer()
+                        try:
+                            retry_result = run_impact_sql(
+                                incident,
+                                warehouse_path=warehouse_path,
+                                proposer=retry_proposer,
+                                max_attempts=3,
+                            )
+                            retry_recovered = (
+                                retry_result.attempts <= 3
+                                and retry_result.rows_returned > 0
+                            )
+                            retry_attempts = retry_result.attempts
+                        except Exception as exc:
+                            logger.warning(
+                                "SQL retry recovery failed for %s: %s",
+                                incident.incident_id,
+                                exc,
+                            )
+                            retry_recovered = False
+                            retry_attempts = 3
+                        _release_memory()
+                        contracts = state.get("contracts_rag") or {}
+                        predicted_contradictions = [
+                            dict(item)
+                            for item in (contracts.get("contradictions") or ())
+                            if isinstance(item, Mapping)
+                        ]
+                        predicted_classes = tuple(
+                            sorted(
+                                {
+                                    str(item.get("contradiction_class", ""))
+                                    for item in predicted_contradictions
+                                }
+                            )
+                        )
+                        expected_classes = _expected_contradiction_classes(gt)
+                        predicted_contradiction_keys = tuple(
+                            sorted(
+                                {
+                                    _contradiction_key(
+                                        pdf_id=item.get("pdf_id"),
+                                        clause_id=item.get("clause_id"),
+                                        contradiction_class=item.get(
+                                            "contradiction_class"
+                                        ),
+                                    )
+                                    for item in predicted_contradictions
+                                }
+                            )
+                        )
+                        expected_contradiction_keys = tuple(
+                            sorted(
+                                {
+                                    _contradiction_key(
+                                        pdf_id=item.pdf_id,
+                                        clause_id=item.clause_id,
+                                        contradiction_class=item.contradiction_class,
+                                    )
+                                    for item in gt.contradictions
+                                }
+                            )
+                        )
+                        critical_gt_count, critical_fn_count = (
+                            _critical_detection_counts(predicted_contradictions, gt)
+                        )
+                        frontier = ParetoFrontierResult.model_validate(
+                            state.get("pareto_frontier")
+                        )
+                        frontiers[incident.incident_id] = frontier
+                        verify_report = verify_pareto_frontier(problem, frontier)
+                        plan_valid = verify_report.valid
+                        if gt.expected_infeasible is not None:
+                            expected_infeasible = gt.expected_infeasible
+                            plan_valid = plan_valid and (
+                                (frontier.status == "INFEASIBLE") == expected_infeasible
+                            )
+                        selected_plan = state.get("selected_plan")
+                        if (
+                            plan_valid
+                            and isinstance(selected_plan, Mapping)
+                            and frontier.status in {"OPTIMAL", "FEASIBLE"}
+                        ):
+                            plan_valid = verify_plan(
+                                problem, SolutionPlan.model_validate(selected_plan)
+                            ).valid
+                        gaps = _optimality_gaps(problem, frontier)
+                        _release_memory()
+                        moves = [
+                            dict(item)
+                            for item in (state.get("unlock_moves") or ())
+                            if isinstance(item, Mapping)
+                        ]
+                        (
+                            waiver_total,
+                            waiver_valid,
+                            waiver_roi,
+                            waiver_reasons,
+                        ) = _validate_unlock_moves(moves, state, auditor)
+                        fork_latencies: list[float] = []
+                        spy_calls.clear()
+                        fork1_started = time.perf_counter()
+                        fork_from_evidence_join(
+                            graph,
+                            thread_id,
+                            branch_id="fork-1",
+                            parent_branch_id="v1",
+                            pending_nl_constraints=["No uses el almacen de Valencia"],
+                        )
+                        fork_latencies.append(
+                            round((time.perf_counter() - fork1_started) * 1000.0, 3)
+                        )
+                        _release_memory()
+                        fork2_action: dict[str, Any]
+                        if moves:
+                            first_move = moves[0]
+                            fork2_action = {
+                                "move_type": first_move.get(
+                                    "move_type", "APPLY_WAIVER"
+                                ),
+                                "unlock_id": first_move.get("unlock_id"),
+                                "clause_id": first_move.get("clause_id"),
+                            }
+                        else:
+                            fork2_action = {
+                                "move_type": "APPLY_WAIVER",
+                                "clause_id": "4.1",
+                            }
+                        fork2_started = time.perf_counter()
+                        fork_from_evidence_join(
+                            graph,
+                            thread_id,
+                            branch_id="fork-2",
+                            parent_branch_id="v1",
+                            structured_unlock_action=fork2_action,
+                        )
+                        fork_latencies.append(
+                            round((time.perf_counter() - fork2_started) * 1000.0, 3)
+                        )
+                        fork_spy_zero = (
+                            spy_calls.count("impact_sql_agent") == 0
+                            and spy_calls.count("contracts_rag_agent") == 0
+                        )
+                        raw_records.append(
                             {
-                                str(item.get("contradiction_class", ""))
-                                for item in predicted_contradictions
+                                "incident_id": incident.incident_id,
+                                "family": incident.family.value,
+                                "thread_id": thread_id,
+                                "sql_exact": sql_exact,
+                                "retry_recovered": retry_recovered,
+                                "retry_attempts": retry_attempts,
+                                "citation_total": citation_audit.total,
+                                "citation_faithful": citation_audit.faithful,
+                                "bbox_valid": citation_audit.bbox_valid,
+                                "citation_failures": len(citation_audit.failures),
+                                "predicted_classes": predicted_classes,
+                                "expected_classes": expected_classes,
+                                "predicted_keys": predicted_contradiction_keys,
+                                "expected_keys": expected_contradiction_keys,
+                                "critical_gt_count": critical_gt_count,
+                                "critical_fn_count": critical_fn_count,
+                                "plan_valid": plan_valid,
+                                "gaps": gaps,
+                                "waiver_total": waiver_total,
+                                "waiver_valid": waiver_valid,
+                                "waiver_roi": waiver_roi,
+                                "waiver_reasons": tuple(waiver_reasons),
+                                "fork_spy_zero": fork_spy_zero,
+                                "e2e_ms": e2e_ms,
+                                "fork_latencies": tuple(fork_latencies),
+                                "plan_status": frontier.status,
                             }
                         )
-                    )
-                    expected_classes = _expected_contradiction_classes(
-                        gt, full_dataset, fm_evals
-                    )
-                    critical_gt_count, critical_fn_count = _critical_detection_counts(
-                        predicted_contradictions, gt
-                    )
-                    frontier = ParetoFrontierResult.model_validate(
-                        state.get("pareto_frontier")
-                    )
-                    frontiers[incident.incident_id] = frontier
-                    verify_report = verify_pareto_frontier(problem, frontier)
-                    plan_valid = verify_report.valid
-                    if gt.expected_infeasible is not None:
-                        expected_infeasible = gt.expected_infeasible
-                        plan_valid = plan_valid and (
-                            (frontier.status == "INFEASIBLE") == expected_infeasible
+                        if is_mlflow_tracing_active():
+                            with contextlib.suppress(Exception):
+                                mlflow.flush_trace_async_logging()
+                        _release_memory()
+            trace_active = is_mlflow_tracing_active()
+            experiment = None
+            if trace_active:
+                mlflow.flush_trace_async_logging()
+                experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
+            outcomes: list[IncidentOutcome] = []
+            for record in raw_records:
+                thread_id = str(record["thread_id"])
+                traces: list[Any] = []
+                if trace_active and experiment is not None:
+                    try:
+                        traces = list(
+                            mlflow.search_traces(
+                                locations=[experiment.experiment_id],
+                                filter_string=f"tags.thread_id = '{thread_id}'",
+                                return_type="list",
+                                include_spans=True,
+                                max_results=10,
+                            )
                         )
-                    selected_plan = state.get("selected_plan")
-                    if (
-                        plan_valid
-                        and isinstance(selected_plan, Mapping)
-                        and frontier.status in {"OPTIMAL", "FEASIBLE"}
-                    ):
-                        plan_valid = verify_plan(
-                            problem, SolutionPlan.model_validate(selected_plan)
-                        ).valid
-                    gaps = _optimality_gaps(problem, frontier)
-                    _release_memory()
-                    moves = [
-                        dict(item)
-                        for item in (state.get("unlock_moves") or ())
-                        if isinstance(item, Mapping)
+                    except Exception as exc:  # pragma: no cover - guard
+                        logger.debug("MLflow trace lookup failed: %s", exc)
+                        traces = []
+                by_branch = {
+                    str(trace.info.tags.get("branch_id")): trace for trace in traces
+                }
+                cost_eur = 0.0
+                v1_trace = by_branch.get("v1")
+                if v1_trace is not None:
+                    roots = [
+                        span for span in v1_trace.data.spans if span.parent_id is None
                     ]
-                    (
-                        waiver_total,
-                        waiver_valid,
-                        waiver_roi,
-                        waiver_reasons,
-                    ) = _validate_unlock_moves(moves, state, auditor)
-                    fork_latencies: list[float] = []
-                    spy_calls.clear()
-                    fork1_started = time.perf_counter()
-                    fork_from_evidence_join(
-                        graph,
-                        thread_id,
-                        branch_id="fork-1",
-                        parent_branch_id="v1",
-                        pending_nl_constraints=["No uses el almacen de Valencia"],
-                    )
-                    fork_latencies.append(
-                        round((time.perf_counter() - fork1_started) * 1000.0, 3)
-                    )
-                    _release_memory()
-                    fork2_action: dict[str, Any]
-                    if moves:
-                        first_move = moves[0]
-                        fork2_action = {
-                            "move_type": first_move.get("move_type", "APPLY_WAIVER"),
-                            "unlock_id": first_move.get("unlock_id"),
-                            "clause_id": first_move.get("clause_id"),
+                    if roots:
+                        attrs = dict(roots[0].attributes or {})
+                        cost_eur = _number(attrs.get("cost_eur"), 0.0)
+                fork_trace_ok = True
+                replay_fork_compute_ms: float | None = None
+                if trace_active and traces:
+                    for branch in ("fork-1", "fork-2"):
+                        trace = by_branch.get(branch)
+                        if trace is None:
+                            fork_trace_ok = False
+                            continue
+                        node_names = {
+                            str((span.attributes or {}).get("node"))
+                            for span in trace.data.spans
+                            if (span.attributes or {}).get("node")
                         }
-                    else:
-                        fork2_action = {
-                            "move_type": "APPLY_WAIVER",
-                            "clause_id": "4.1",
+                        if {
+                            "impact_sql_agent",
+                            "contracts_rag_agent",
+                        } & node_names:
+                            fork_trace_ok = False
+                        if branch == "fork-1":
+                            replay_fork_compute_ms = round(
+                                sum(
+                                    _number(
+                                        (span.attributes or {}).get("latency_ms"), 0.0
+                                    )
+                                    for span in trace.data.spans
+                                    if (span.attributes or {}).get("node")
+                                ),
+                                3,
+                            )
+                elif trace_active and not traces:
+                    fork_trace_ok = False
+                wall_fork_latencies = tuple(
+                    float(value) for value in record["fork_latencies"]
+                )
+                replay_forks = (
+                    (replay_fork_compute_ms,)
+                    if replay_fork_compute_ms is not None
+                    else (wall_fork_latencies[0] if wall_fork_latencies else 0.0,)
+                )
+                spy_zero = bool(record["fork_spy_zero"])
+                fork_zero_recompute = spy_zero and (
+                    fork_trace_ok if trace_active else True
+                )
+                outcomes.append(
+                    IncidentOutcome(
+                        incident_id=str(record["incident_id"]),
+                        family=str(record["family"]),
+                        sql_exact_match=bool(record["sql_exact"]),
+                        sql_retry_recovered=bool(record["retry_recovered"]),
+                        sql_attempts=int(record["retry_attempts"]),
+                        citation_total=int(record["citation_total"]),
+                        citation_faithful=int(record["citation_faithful"]),
+                        bbox_valid=int(record["bbox_valid"]),
+                        citation_failure_count=int(record["citation_failures"]),
+                        predicted_contradiction_classes=tuple(
+                            cast(Sequence[str], record["predicted_classes"])
+                        ),
+                        expected_contradiction_classes=tuple(
+                            cast(Sequence[str], record["expected_classes"])
+                        ),
+                        predicted_contradiction_keys=tuple(
+                            cast(Sequence[str], record["predicted_keys"])
+                        ),
+                        expected_contradiction_keys=tuple(
+                            cast(Sequence[str], record["expected_keys"])
+                        ),
+                        critical_gt_count=int(record["critical_gt_count"]),
+                        critical_fn_count=int(record["critical_fn_count"]),
+                        plan_valid=bool(record["plan_valid"]),
+                        optimality_gaps_pct=tuple(float(gap) for gap in record["gaps"]),
+                        waiver_total=int(record["waiver_total"]),
+                        waiver_valid=int(record["waiver_valid"]),
+                        waiver_roi_verified=int(record["waiver_roi"]),
+                        waiver_invalid_reasons=tuple(
+                            cast(Sequence[str], record["waiver_reasons"])
+                        ),
+                        fork_zero_recompute=fork_zero_recompute,
+                        fork_spy_zero=spy_zero,
+                        fork_trace_asserted=bool(trace_active and fork_trace_ok),
+                        e2e_latency_ms=float(record["e2e_ms"]),
+                        cost_eur=cost_eur,
+                        fork_latencies_ms=wall_fork_latencies,
+                        replay_fork_latencies_ms=replay_forks,
+                        plan_status=str(record["plan_status"]),
+                    )
+                )
+                del traces
+                del by_branch
+                _release_memory()
+            metric_results = compute_metrics(outcomes)
+            ablation_rows: tuple[AblationRow, ...] = ()
+            if ablation == "decision-engine":
+                ablation_rows = run_ablation(
+                    dataset=dataset,
+                    incidents=incidents,
+                    problems=problems,
+                    frontiers=frontiers,
+                    settings=eval_settings,
+                )
+            elapsed_seconds = round(time.perf_counter() - started, 3)
+            report = EvalReport(
+                split=split,
+                seed=seed,
+                incidents_total=len(dataset.incidents),
+                incidents_evaluated=len(outcomes),
+                elapsed_seconds=elapsed_seconds,
+                metrics=metric_results,
+                ablation=ablation_rows,
+                incident_outcomes=tuple(outcomes),
+                all_passed=all(item.passed for item in metric_results),
+                metadata={
+                    "trace_active": trace_active,
+                    "run_tag": run_tag,
+                    "wire_citations_unique": sum(
+                        outcome.citation_total for outcome in outcomes
+                    ),
+                },
+            )
+            markdown = render_markdown(report)
+            if write_outputs:
+                _write_outputs(report, markdown, output_dir)
+            if log_mlflow:
+                run_id, experiment_name = _log_to_mlflow(
+                    report, markdown, eval_settings
+                )
+                if run_id is not None:
+                    report = report.model_copy(
+                        update={
+                            "mlflow_run_id": run_id,
+                            "mlflow_experiment": experiment_name,
+                            "mlflow_tracking_uri": eval_settings.mlflow_tracking_uri,
                         }
-                    fork2_started = time.perf_counter()
-                    fork_from_evidence_join(
-                        graph,
-                        thread_id,
-                        branch_id="fork-2",
-                        parent_branch_id="v1",
-                        structured_unlock_action=fork2_action,
                     )
-                    fork_latencies.append(
-                        round((time.perf_counter() - fork2_started) * 1000.0, 3)
-                    )
-                    fork_spy_zero = (
-                        spy_calls.count("impact_sql_agent") == 0
-                        and spy_calls.count("contracts_rag_agent") == 0
-                    )
-                    raw_records.append(
-                        {
-                            "incident_id": incident.incident_id,
-                            "family": incident.family.value,
-                            "thread_id": thread_id,
-                            "sql_exact": sql_exact,
-                            "retry_recovered": retry_recovered,
-                            "retry_attempts": retry_attempts,
-                            "citation_total": citation_audit.total,
-                            "citation_faithful": citation_audit.faithful,
-                            "bbox_valid": citation_audit.bbox_valid,
-                            "citation_failures": len(citation_audit.failures),
-                            "predicted_classes": predicted_classes,
-                            "expected_classes": expected_classes,
-                            "critical_gt_count": critical_gt_count,
-                            "critical_fn_count": critical_fn_count,
-                            "plan_valid": plan_valid,
-                            "gaps": gaps,
-                            "waiver_total": waiver_total,
-                            "waiver_valid": waiver_valid,
-                            "waiver_roi": waiver_roi,
-                            "waiver_reasons": tuple(waiver_reasons),
-                            "fork_spy_zero": fork_spy_zero,
-                            "e2e_ms": e2e_ms,
-                            "fork_latencies": tuple(fork_latencies),
-                            "plan_status": frontier.status,
-                        }
-                    )
-                    if is_mlflow_tracing_active():
-                        with contextlib.suppress(Exception):
-                            mlflow.flush_trace_async_logging()
-                    _release_memory()
-        trace_active = is_mlflow_tracing_active()
-        experiment = None
-        if trace_active:
-            mlflow.flush_trace_async_logging()
-            experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
-        outcomes: list[IncidentOutcome] = []
-        for record in raw_records:
-            thread_id = str(record["thread_id"])
-            traces: list[Any] = []
-            if trace_active and experiment is not None:
-                try:
-                    traces = list(
-                        mlflow.search_traces(
-                            locations=[experiment.experiment_id],
-                            filter_string=f"tags.thread_id = '{thread_id}'",
-                            return_type="list",
-                            include_spans=True,
-                            max_results=10,
-                        )
-                    )
-                except Exception as exc:  # pragma: no cover - guard
-                    logger.debug("MLflow trace lookup failed: %s", exc)
-                    traces = []
-            by_branch = {
-                str(trace.info.tags.get("branch_id")): trace for trace in traces
-            }
-            cost_eur = 0.0
-            v1_trace = by_branch.get("v1")
-            if v1_trace is not None:
-                roots = [span for span in v1_trace.data.spans if span.parent_id is None]
-                if roots:
-                    attrs = dict(roots[0].attributes or {})
-                    cost_eur = _number(attrs.get("cost_eur"), 0.0)
-            fork_trace_ok = True
-            replay_fork_compute_ms: float | None = None
-            if trace_active and traces:
-                for branch in ("fork-1", "fork-2"):
-                    trace = by_branch.get(branch)
-                    if trace is None:
-                        fork_trace_ok = False
-                        continue
-                    node_names = {
-                        str((span.attributes or {}).get("node"))
-                        for span in trace.data.spans
-                        if (span.attributes or {}).get("node")
-                    }
-                    if {
-                        "impact_sql_agent",
-                        "contracts_rag_agent",
-                    } & node_names:
-                        fork_trace_ok = False
-                    if branch == "fork-1":
-                        replay_fork_compute_ms = round(
-                            sum(
-                                _number((span.attributes or {}).get("latency_ms"), 0.0)
-                                for span in trace.data.spans
-                                if (span.attributes or {}).get("node")
-                            ),
-                            3,
-                        )
-            elif trace_active and not traces:
-                fork_trace_ok = False
-            wall_fork_latencies = tuple(
-                float(value) for value in record["fork_latencies"]
-            )
-            replay_forks = (
-                (replay_fork_compute_ms,)
-                if replay_fork_compute_ms is not None
-                else (wall_fork_latencies[0] if wall_fork_latencies else 0.0,)
-            )
-            spy_zero = bool(record["fork_spy_zero"])
-            fork_zero_recompute = spy_zero and (fork_trace_ok if trace_active else True)
-            outcomes.append(
-                IncidentOutcome(
-                    incident_id=str(record["incident_id"]),
-                    family=str(record["family"]),
-                    sql_exact_match=bool(record["sql_exact"]),
-                    sql_retry_recovered=bool(record["retry_recovered"]),
-                    sql_attempts=int(record["retry_attempts"]),
-                    citation_total=int(record["citation_total"]),
-                    citation_faithful=int(record["citation_faithful"]),
-                    bbox_valid=int(record["bbox_valid"]),
-                    citation_failure_count=int(record["citation_failures"]),
-                    predicted_contradiction_classes=tuple(
-                        cast(Sequence[str], record["predicted_classes"])
-                    ),
-                    expected_contradiction_classes=tuple(
-                        cast(Sequence[str], record["expected_classes"])
-                    ),
-                    critical_gt_count=int(record["critical_gt_count"]),
-                    critical_fn_count=int(record["critical_fn_count"]),
-                    plan_valid=bool(record["plan_valid"]),
-                    optimality_gaps_pct=tuple(float(gap) for gap in record["gaps"]),
-                    waiver_total=int(record["waiver_total"]),
-                    waiver_valid=int(record["waiver_valid"]),
-                    waiver_roi_verified=int(record["waiver_roi"]),
-                    waiver_invalid_reasons=tuple(
-                        cast(Sequence[str], record["waiver_reasons"])
-                    ),
-                    fork_zero_recompute=fork_zero_recompute,
-                    fork_spy_zero=spy_zero,
-                    fork_trace_asserted=bool(trace_active and fork_trace_ok),
-                    e2e_latency_ms=float(record["e2e_ms"]),
-                    cost_eur=cost_eur,
-                    fork_latencies_ms=wall_fork_latencies,
-                    replay_fork_latencies_ms=replay_forks,
-                    plan_status=str(record["plan_status"]),
-                )
-            )
-            del traces
-            del by_branch
-            _release_memory()
-        metric_results = compute_metrics(outcomes)
-        ablation_rows: tuple[AblationRow, ...] = ()
-        if ablation == "decision-engine":
-            ablation_rows = run_ablation(
-                dataset=dataset,
-                incidents=incidents,
-                problems=problems,
-                frontiers=frontiers,
-                settings=eval_settings,
-            )
-        elapsed_seconds = round(time.perf_counter() - started, 3)
-        report = EvalReport(
-            split=split,
-            seed=seed,
-            incidents_total=len(dataset.incidents),
-            incidents_evaluated=len(outcomes),
-            elapsed_seconds=elapsed_seconds,
-            metrics=metric_results,
-            ablation=ablation_rows,
-            incident_outcomes=tuple(outcomes),
-            all_passed=all(item.passed for item in metric_results),
-            metadata={
-                "trace_active": trace_active,
-                "run_tag": run_tag,
-                "wire_citations_unique": sum(
-                    outcome.citation_total for outcome in outcomes
-                ),
-            },
-        )
-        markdown = render_markdown(report)
-        if write_outputs:
-            _write_outputs(report, markdown, output_dir)
-        if log_mlflow:
-            run_id, experiment_name = _log_to_mlflow(report, markdown, eval_settings)
-            if run_id is not None:
-                report = report.model_copy(
-                    update={
-                        "mlflow_run_id": run_id,
-                        "mlflow_experiment": experiment_name,
-                        "mlflow_tracking_uri": eval_settings.mlflow_tracking_uri,
-                    }
-                )
-                markdown = render_markdown(report)
-                if write_outputs:
-                    _write_outputs(report, markdown, output_dir)
-        _cleanup_eval_rag_rows(
-            database_url,
-            tuple(
-                spec.pdf_id
-                for spec in contract_specs_from_ground_truth(
-                    full_dataset.ground_truth.contract_documents
-                )
-            ),
-        )
-        return report
+                    markdown = render_markdown(report)
+                    if write_outputs:
+                        _write_outputs(report, markdown, output_dir)
+            return report
+        finally:
+            _restore_rag_rows(database_url, rag_snapshot)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
