@@ -246,7 +246,7 @@ def scan_for_secrets(text: str) -> list[str]:
 
 def _tracked_files() -> list[Path]:
     raw = subprocess.run(
-        ["git", "ls-files", "-z"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=PROJECT_ROOT,
         check=True,
         capture_output=True,
@@ -255,15 +255,19 @@ def _tracked_files() -> list[Path]:
 
 
 def test_secret_scanner_detects_realistic_secrets_and_ignores_placeholders() -> None:
-    sample = (
-        "token = 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345'\n"
-        "aws = 'AKIAIOSFODNN7EXAMPLE'\n"
-        "-----BEGIN RSA PRIVATE KEY-----\n"
+    # Assemble the synthetic fixtures at runtime so this guard test never
+    # embeds a literal credential-shaped token in a tracked source file.
+    sample = "\n".join(
+        [
+            "token = '" + "sk-" + "proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345'",
+            "aws = '" + "AKIA" + "IOSFODNN7EXAMPLE'",
+            "-----BEGIN RSA " + "PRIVATE KEY-----",
+        ]
     )
     findings = scan_for_secrets(sample)
     assert any(item.startswith("openai_style_key") for item in findings)
     assert any(item.startswith("private_key") for item in findings)
-    assert scan_for_secrets("sk-example-placeholder-0123456789abcdef") == []
+    assert scan_for_secrets("sk-" + "example-placeholder-0123456789abcdef") == []
 
 
 def test_repository_tracks_no_secrets_or_populated_env_file() -> None:
