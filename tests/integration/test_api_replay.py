@@ -15,8 +15,10 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from control_tower.api.main import create_app
+from control_tower.api.replay import ReplayEngine
 from control_tower.api.runtime import DEFAULT_REPLAY_DIR, ApiRuntime
 from control_tower.config import Settings
+from control_tower.domain.models import SolverProblem
 from control_tower.graph.llm import OpenAICompatibleLLM
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -155,6 +157,19 @@ def test_replay_s1_baseline_valencia_and_force_majeure_under_300ms(
     valencia_pareto = _by_type(valencia_events, "pareto_ready")[0]
     assert valencia_pareto["pareto_frontier"]["status"] == "INFEASIBLE"
     assert valencia_pareto["sensitivity_report"]["iis"] is not None
+    valencia_completed = {
+        item["node"]: item for item in _by_type(valencia_events, "node_completed")
+    }
+    valencia_state = client.get(
+        f"/incidents/{S1_INCIDENT_ID}/state/{thread_id}",
+        params={"branch_id": "fork-1"},
+    ).json()["state"]
+    dry_log = [
+        item
+        for item in valencia_state["execution_log"]
+        if item["node"] == "dry_run_diff" and item["branch_id"] == "fork-1"
+    ]
+    assert valencia_completed["dry_run_diff"]["status"] == dry_log[-1]["status"]
     assert _by_type(valencia_events, "interrupt_waiting")
     assert _by_type(valencia_events, "run_completed")[-1]["outcome"] == "interrupted"
 
@@ -254,6 +269,97 @@ def test_replay_s1_baseline_valencia_and_force_majeure_under_300ms(
         },
     )
     assert again.status_code == 409
+
+
+def test_replay_time_travel_inherits_parent_nl_constraints(
+    replay_env: dict[str, Any],
+) -> None:
+    """Replay forks honor inherit_nl_constraints like the graph path."""
+    client: TestClient = replay_env["client"]
+    thread_id = f"replay-inherit-{uuid.uuid4().hex[:10]}"
+    assert (
+        client.post(
+            f"/incidents/{S1_INCIDENT_ID}/run",
+            json={"thread_id": thread_id},
+        ).status_code
+        == 200
+    )
+    valencia = client.post(
+        f"/incidents/{S1_INCIDENT_ID}/time-travel",
+        json={
+            "thread_id": thread_id,
+            "nl_command": "No uses el almacen de Valencia",
+        },
+    )
+    assert valencia.status_code == 200
+    inherited = client.post(
+        f"/incidents/{S1_INCIDENT_ID}/time-travel",
+        json={
+            "thread_id": thread_id,
+            "parent_branch_id": "fork-1",
+            "inherit_nl_constraints": True,
+        },
+    )
+    assert inherited.status_code == 200
+    events = _parse_sse(inherited.text)
+    created = _by_type(events, "fork_created")[0]
+    assert created["branch_id"] == "fork-2"
+    assert created["parent_branch_id"] == "fork-1"
+    assert created["zero_recompute"] is True
+    assert _by_type(events, "pareto_ready")[0]["pareto_frontier"]["status"] == (
+        "INFEASIBLE"
+    )
+    nodes = [item["node"] for item in _by_type(events, "node_started")]
+    assert "impact_sql_agent" not in nodes
+    assert "contracts_rag_agent" not in nodes
+    fork1_state = client.get(
+        f"/incidents/{S1_INCIDENT_ID}/state/{thread_id}",
+        params={"branch_id": "fork-1"},
+    ).json()["state"]
+    fork2_state = client.get(
+        f"/incidents/{S1_INCIDENT_ID}/state/{thread_id}",
+        params={"branch_id": "fork-2"},
+    ).json()["state"]
+    assert (
+        fork2_state["pending_nl_constraints"] == (fork1_state["pending_nl_constraints"])
+    )
+    assert fork2_state["operator_constraints"] == (fork1_state["operator_constraints"])
+    assert fork1_state["pending_nl_constraints"]
+
+
+def test_replay_sessions_and_solver_cache_are_bounded() -> None:
+    """Replay evicts oldest sessions and completed solver entries."""
+    settings = Settings(app_mode="replay", decision_engine="deterministic")
+    runtime = ApiRuntime(settings)
+    runtime.replay.max_sessions = 1
+    client = TestClient(create_app(settings, runtime=runtime))
+    first = f"replay-bound-a-{uuid.uuid4().hex[:8]}"
+    second = f"replay-bound-b-{uuid.uuid4().hex[:8]}"
+    assert (
+        client.post(
+            f"/incidents/{S1_INCIDENT_ID}/run",
+            json={"thread_id": first},
+        ).status_code
+        == 200
+    )
+    assert runtime.replay.session_exists(first)
+    assert (
+        client.post(
+            f"/incidents/{S1_INCIDENT_ID}/run",
+            json={"thread_id": second},
+        ).status_code
+        == 200
+    )
+    assert not runtime.replay.session_exists(first)
+    assert runtime.replay.session_exists(second)
+    cache_engine = ReplayEngine(DEFAULT_REPLAY_DIR, max_solver_cache_entries=1)
+    trace = cache_engine.get_trace(S1_INCIDENT_ID)
+    assert trace is not None
+    base = SolverProblem.model_validate(trace.meta.state["base_solver_problem"])
+    for suffix in ("A", "B"):
+        variant = base.model_copy(update={"incident_id": f"INC-CACHE-{suffix}"})
+        cache_engine.solve_problem(variant)
+    assert len(cache_engine._solver_cache) == 1
 
 
 def test_replay_trace_index_resolves_incident_and_scenario(

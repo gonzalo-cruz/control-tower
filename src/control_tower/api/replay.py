@@ -1052,8 +1052,16 @@ def _baseline_events(
 class ReplayEngine:
     """Trace index + in-memory Replay sessions and live fork computation."""
 
-    def __init__(self, replay_dir: Path) -> None:
+    def __init__(
+        self,
+        replay_dir: Path,
+        *,
+        max_sessions: int = 64,
+        max_solver_cache_entries: int = 32,
+    ) -> None:
         """Create a Replay engine rooted at ``replay_dir``."""
+        if max_sessions < 1 or max_solver_cache_entries < 1:
+            raise ValueError("Replay cache and session bounds must be positive")
         self.replay_dir = replay_dir
         self.traces = ReplayTraceStore(replay_dir)
         self._lock = threading.RLock()
@@ -1072,6 +1080,8 @@ class ReplayEngine:
                 ]
             ],
         ] = {}
+        self.max_sessions = max_sessions
+        self.max_solver_cache_entries = max_solver_cache_entries
 
     @staticmethod
     def _solver_key(problem: SolverProblem) -> str:
@@ -1105,6 +1115,40 @@ class ReplayEngine:
             future.set_exception(exc)
             return
         future.set_result(result)
+        with self._solver_lock:
+            self._prune_solver_cache_locked(protect=key)
+
+    def _touch_solver_entry_locked(
+        self,
+        key: str,
+    ) -> (
+        Future[
+            tuple[
+                ParetoFrontierResult,
+                SensitivityReport | None,
+                SolutionPlan | None,
+            ]
+        ]
+        | None
+    ):
+        future = self._solver_cache.pop(key, None)
+        if future is not None:
+            self._solver_cache[key] = future
+        return future
+
+    def _prune_solver_cache_locked(self, *, protect: str | None = None) -> None:
+        while len(self._solver_cache) > self.max_solver_cache_entries:
+            evict_key = next(
+                (
+                    key
+                    for key, future in self._solver_cache.items()
+                    if key != protect and future.done()
+                ),
+                None,
+            )
+            if evict_key is None:
+                break
+            self._solver_cache.pop(evict_key, None)
 
     def solve_problem(
         self,
@@ -1117,7 +1161,7 @@ class ReplayEngine:
         """
         key = self._solver_key(problem)
         with self._solver_lock:
-            future = self._solver_cache.get(key)
+            future = self._touch_solver_entry_locked(key)
             if future is None:
                 future = Future()
                 self._solver_cache[key] = future
@@ -1128,6 +1172,7 @@ class ReplayEngine:
                     daemon=True,
                 )
                 thread.start()
+            self._prune_solver_cache_locked(protect=key)
         return future.result()
 
     def warm_unlock_variants(
@@ -1151,7 +1196,7 @@ class ReplayEngine:
                 )
                 key = self._solver_key(effective)
                 with self._solver_lock:
-                    if key in self._solver_cache:
+                    if self._touch_solver_entry_locked(key) is not None:
                         continue
                     future: Future[
                         tuple[
@@ -1161,6 +1206,7 @@ class ReplayEngine:
                         ]
                     ] = Future()
                     self._solver_cache[key] = future
+                    self._prune_solver_cache_locked(protect=key)
                     thread = threading.Thread(
                         target=self._solve_into_future,
                         args=(key, future, effective),
@@ -1186,7 +1232,23 @@ class ReplayEngine:
     def session_exists(self, thread_id: str) -> bool:
         """Return whether a Replay session exists for ``thread_id``."""
         with self._lock:
-            return thread_id in self._sessions
+            return self._touch_session_locked(thread_id) is not None
+
+    def _touch_session_locked(self, thread_id: str) -> ReplaySession | None:
+        session = self._sessions.pop(thread_id, None)
+        if session is not None:
+            self._sessions[thread_id] = session
+        return session
+
+    def _prune_sessions_locked(self, *, protect: str | None = None) -> None:
+        while len(self._sessions) > self.max_sessions:
+            evict_id = next(
+                (tid for tid in self._sessions if tid != protect),
+                None,
+            )
+            if evict_id is None:
+                break
+            self._sessions.pop(evict_id, None)
 
     def prepare_baseline(
         self,
@@ -1240,6 +1302,7 @@ class ReplayEngine:
             if thread_id in self._sessions:
                 raise ReplayTraceError(f"Replay thread {thread_id!r} already exists")
             self._sessions[thread_id] = session
+            self._prune_sessions_locked(protect=thread_id)
         raw_base = anchor.get("base_solver_problem")
         if isinstance(raw_base, Mapping):
             try:
@@ -1263,7 +1326,7 @@ class ReplayEngine:
     def get_session(self, thread_id: str) -> ReplaySession:
         """Return the replay session or raise ``LookupError``."""
         with self._lock:
-            session = self._sessions.get(thread_id)
+            session = self._touch_session_locked(thread_id)
         if session is None:
             raise LookupError(f"Replay thread {thread_id!r} not found")
         return session
@@ -1469,7 +1532,24 @@ class ReplayEngine:
         branch_kind: Literal["nl_constraint", "unlock_move"] = (
             "unlock_move" if structured is not None else "nl_constraint"
         )
-        nl_items = list(request.pending_nl_constraints)
+        nl_items = [
+            item.strip()
+            for item in request.pending_nl_constraints
+            if isinstance(item, str) and item.strip()
+        ]
+        if request.inherit_nl_constraints and not nl_items:
+            prior_nl = parent_branch.state.get("pending_nl_constraints") or ()
+            if isinstance(prior_nl, Sequence) and not isinstance(prior_nl, str | bytes):
+                nl_items = [
+                    item.strip()
+                    for item in prior_nl
+                    if isinstance(item, str) and item.strip()
+                ]
+        if not nl_items and structured is None:
+            raise ReplayTraceError(
+                "Time-Travel fork requires pending_nl_constraints, "
+                "structured_unlock_action or inherited parent constraints"
+            )
         state.update(
             {
                 "incident_id": session.incident_id,
@@ -1801,7 +1881,15 @@ class ReplayEngine:
             NodeCompletedEvent(
                 **factory.base(),
                 node="dry_run_diff",
-                status="completed",
+                status=cast(
+                    Literal[
+                        "completed",
+                        "skipped",
+                        "interrupted",
+                        "failed",
+                    ],
+                    dry_status,
+                ),
                 duration_ms=dry_ms,
                 output_keys=tuple(sorted(dry_updates)),
             )
