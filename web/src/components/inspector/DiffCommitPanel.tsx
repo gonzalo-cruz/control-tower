@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   DataRegionState,
   ErpExecutionReceipt,
@@ -752,6 +752,8 @@ export function DiffCommitPanel({
   const notesInputId = useId();
 
   const [artifactTab, setArtifactTab] = useState<ArtifactTab>("sql");
+  const sqlTabRef = useRef<HTMLButtonElement>(null);
+  const legalTabRef = useRef<HTMLButtonElement>(null);
   const [actor, setActor] = useState("ops-lead");
   const [notes, setNotes] = useState("");
   const [actorError, setActorError] = useState<string | null>(null);
@@ -848,10 +850,22 @@ export function DiffCommitPanel({
   };
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
-      event.preventDefault();
-      setArtifactTab((current) => (current === "sql" ? "legal" : "sql"));
+    let nextTab: ArtifactTab | null = null;
+    if (event.key === "ArrowRight" && artifactTab === "sql") {
+      nextTab = "legal";
+    } else if (event.key === "ArrowLeft" && artifactTab === "legal") {
+      nextTab = "sql";
+    } else if (event.key === "Home") {
+      nextTab = "sql";
+    } else if (event.key === "End") {
+      nextTab = "legal";
     }
+    if (!nextTab) {
+      return;
+    }
+    event.preventDefault();
+    setArtifactTab(nextTab);
+    (nextTab === "sql" ? sqlTabRef : legalTabRef).current?.focus();
   };
 
   const hasContent = Boolean(hitlPayload || receipt);
@@ -1107,6 +1121,7 @@ export function DiffCommitPanel({
             className="grid grid-cols-2 border-b border-rule bg-paper"
           >
             <button
+              ref={sqlTabRef}
               type="button"
               role="tab"
               id="ct-commit-tab-sql"
@@ -1126,6 +1141,7 @@ export function DiffCommitPanel({
               </span>
             </button>
             <button
+              ref={legalTabRef}
               type="button"
               role="tab"
               id="ct-commit-tab-legal"

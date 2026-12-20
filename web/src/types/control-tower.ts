@@ -373,6 +373,22 @@ export interface HitlPayloadApiResponse {
   payload: HitlInterruptPayload;
 }
 
+export interface ThreadPendingInterrupt {
+  interrupt_id?: string | null;
+  value?: HitlInterruptPayload;
+}
+
+export interface ThreadStateApiResponse {
+  incident_id?: string | null;
+  thread_id: string;
+  branch_id?: string | null;
+  checkpoint_id?: string | null;
+  next_nodes: string[];
+  pending_interrupts?: ThreadPendingInterrupt[];
+  branches?: unknown[];
+  state: Record<string, unknown>;
+}
+
 export interface HitlResumeRequestBody {
   decision: HitlDecision;
   actor: string;

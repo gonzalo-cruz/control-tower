@@ -25,6 +25,7 @@ import {
 import {
   fetchLakehouseHealth,
   fetchPendingHitl,
+  fetchThreadState,
   getApiBaseUrl,
   openHitlResumeStream,
   openScenarioSseStream,
@@ -62,6 +63,57 @@ function initialNodeStatuses(): Record<string, NodeRunStatus> {
     map[node.id] = "pending";
   }
   return map;
+}
+
+function extractReceiptFromThreadState(
+  state: Record<string, unknown> | null | undefined,
+): ErpExecutionReceipt | null {
+  const raw = state?.erp_execution;
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  if (typeof record.idempotency_key !== "string" || !record.idempotency_key) {
+    return null;
+  }
+  return {
+    idempotency_key: record.idempotency_key,
+    applied: Boolean(record.applied),
+    already_executed: Boolean(record.already_executed),
+    rows_affected:
+      typeof record.rows_affected === "number" ? record.rows_affected : 0,
+    diff_sha256:
+      typeof record.diff_sha256 === "string" ? record.diff_sha256 : "",
+    legal_notice_sha256:
+      typeof record.legal_notice_sha256 === "string"
+        ? record.legal_notice_sha256
+        : "",
+    selected_plan:
+      typeof record.selected_plan === "string"
+        ? record.selected_plan
+        : "COMMITTED",
+    executed_by:
+      typeof record.executed_by === "string" ? record.executed_by : "operator",
+    executed_at:
+      typeof record.executed_at === "string" ? record.executed_at : "",
+  };
+}
+
+function extractDecisionOutcomeFromThreadState(
+  state: Record<string, unknown> | null | undefined,
+): RunOutcome | null {
+  const raw = state?.hitl_decision;
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const decision = (raw as Record<string, unknown>).decision;
+  if (decision === "REJECTED") {
+    return "rejected";
+  }
+  if (decision === "APPROVED") {
+    return "approved_no_commit";
+  }
+  return null;
 }
 
 export function ControlTowerShell() {
@@ -373,6 +425,65 @@ export function ControlTowerShell() {
     streamHandleRef.current = handle;
   }, [adminApiKey, handleSseEvent, runtimeMode, selectedScenario]);
 
+  const reconcileHitlOutcome = useCallback(
+    async (params: {
+      incidentId: string;
+      threadId: string;
+      branchId?: string | null;
+      adminApiKey?: string;
+    }): Promise<boolean> => {
+      try {
+        const snapshot = await fetchThreadState({
+          incidentId: params.incidentId,
+          threadId: params.threadId,
+          branchId: params.branchId,
+          adminApiKey: params.adminApiKey,
+        });
+        const receipt = extractReceiptFromThreadState(snapshot.state);
+        if (receipt) {
+          setErpReceipt(receipt);
+          setHitlOutcome("committed");
+          setStreamState("completed");
+          setHitlSubmitting(false);
+          setHitlError(null);
+          setStreamError(null);
+          setNodeStatuses((prev) => ({
+            ...prev,
+            hitl_approval: "completed",
+            erp_executor: "completed",
+          }));
+          return true;
+        }
+        const outcome = extractDecisionOutcomeFromThreadState(snapshot.state);
+        if (outcome) {
+          setHitlOutcome(outcome);
+          setStreamState("completed");
+          setHitlSubmitting(false);
+          setHitlError(null);
+          setStreamError(null);
+          setNodeStatuses((prev) => ({
+            ...prev,
+            hitl_approval: "completed",
+          }));
+          return true;
+        }
+        const pending = snapshot.pending_interrupts?.[0]?.value;
+        if (pending) {
+          setPendingHitl(pending);
+          setStreamState("interrupted");
+          setHitlSubmitting(false);
+          setHitlError(null);
+          setStreamError(null);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
+
   const handleHitlDecision = useCallback(
     (params: {
       decision: HitlDecision;
@@ -394,6 +505,17 @@ export function ControlTowerShell() {
       setStreamError(null);
       setStreamState("connecting");
 
+      const adminKeyForReconcile =
+        runtimeMode === "live" ? adminApiKey : undefined;
+      let terminalEventSeen = false;
+      const reconcile = () =>
+        reconcileHitlOutcome({
+          incidentId,
+          threadId,
+          branchId,
+          adminApiKey: adminKeyForReconcile,
+        });
+
       const handle = openHitlResumeStream({
         incidentId,
         threadId,
@@ -405,18 +527,41 @@ export function ControlTowerShell() {
           branch_id: branchId,
         },
         mode: runtimeMode,
-        adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
+        adminApiKey: adminKeyForReconcile,
         onOpen: () => setStreamState("streaming"),
-        onEvent: handleSseEvent,
+        onEvent: (event) => {
+          if (
+            event.event === "erp_committed" ||
+            event.event === "run_completed" ||
+            event.event === "interrupt_waiting"
+          ) {
+            terminalEventSeen = true;
+          }
+          handleSseEvent(event);
+        },
         onError: (err) => {
           setHitlSubmitting(false);
           setHitlError(err.message);
           setStreamState("error");
           setStreamError(err.message);
+          void reconcile();
         },
         onComplete: () => {
-          setHitlSubmitting(false);
-          setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
+          if (terminalEventSeen) {
+            setHitlSubmitting(false);
+            setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
+            return;
+          }
+          void reconcile().then((recovered) => {
+            if (recovered) {
+              return;
+            }
+            setHitlSubmitting(false);
+            setHitlError(
+              "HITL resume stream ended before a terminal receipt arrived.",
+            );
+            setStreamState("error");
+          });
         },
       });
 
@@ -428,6 +573,7 @@ export function ControlTowerShell() {
       adminApiKey,
       handleSseEvent,
       pendingHitl,
+      reconcileHitlOutcome,
       runtimeMode,
       selectedScenario.incidentId,
     ],
@@ -441,21 +587,35 @@ export function ControlTowerShell() {
       return;
     }
     setHitlError(null);
+    const branchId = pendingHitl?.branch_id ?? activeBranchId;
+    const adminKeyForRequest =
+      runtimeMode === "live" ? adminApiKey : undefined;
     try {
       const response = await fetchPendingHitl({
         incidentId,
         threadId,
-        branchId: pendingHitl?.branch_id ?? activeBranchId,
-        adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
+        branchId,
+        adminApiKey: adminKeyForRequest,
       });
       setPendingHitl(response.payload);
       setStreamError(null);
     } catch (err) {
-      setHitlError(
-        err instanceof Error
-          ? err.message
-          : "Unable to reload pending HITL payload.",
-      );
+      // A 409 means the thread was already resumed (e.g. the resume stream
+      // dropped after the server committed); reconcile the ledger receipt
+      // from checkpoint state instead of leaving the operator without proof.
+      const recovered = await reconcileHitlOutcome({
+        incidentId,
+        threadId,
+        branchId,
+        adminApiKey: adminKeyForRequest,
+      });
+      if (!recovered) {
+        setHitlError(
+          err instanceof Error
+            ? err.message
+            : "Unable to reload pending HITL payload.",
+        );
+      }
     }
   }, [
     activeBranchId,
@@ -463,6 +623,7 @@ export function ControlTowerShell() {
     adminApiKey,
     launchScenarioStream,
     pendingHitl,
+    reconcileHitlOutcome,
     runtimeMode,
     selectedScenario.incidentId,
   ]);

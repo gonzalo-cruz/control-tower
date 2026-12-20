@@ -5,6 +5,7 @@ import type {
   HitlResumeRequestBody,
   LakehouseHealthResponse,
   ScenarioId,
+  ThreadStateApiResponse,
 } from "@/types/control-tower";
 import { streamControlTowerEvents } from "@/lib/sse";
 
@@ -92,6 +93,27 @@ export function fetchPendingHitl(params: {
     : "";
   return fetchJson<HitlPayloadApiResponse>(
     `/incidents/${encodeURIComponent(params.incidentId)}/hitl/${encodeURIComponent(
+      params.threadId,
+    )}${query}`,
+    {
+      adminApiKey: params.adminApiKey,
+      signal: params.signal,
+    },
+  );
+}
+
+export function fetchThreadState(params: {
+  incidentId: string;
+  threadId: string;
+  branchId?: string | null;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+}): Promise<ThreadStateApiResponse> {
+  const query = params.branchId
+    ? `?branch_id=${encodeURIComponent(params.branchId)}`
+    : "";
+  return fetchJson<ThreadStateApiResponse>(
+    `/incidents/${encodeURIComponent(params.incidentId)}/state/${encodeURIComponent(
       params.threadId,
     )}${query}`,
     {
