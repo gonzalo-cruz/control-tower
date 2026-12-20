@@ -23,6 +23,13 @@ from control_tower.graph.llm import OpenAICompatibleLLM
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 S1_INCIDENT_ID = "INC-F1-01"
+HEADLINE_TRACES: tuple[tuple[str, str, str], ...] = (
+    ("S1", "INC-F1-01", "OPTIMAL"),
+    ("S2", "INC-F2-01", "OPTIMAL"),
+    ("S3", "INC-F4-01", "OPTIMAL"),
+    ("S4", "INC-F5-01", "INFEASIBLE"),
+    ("S5", "INC-F3-01", "OPTIMAL"),
+)
 
 
 def _parse_sse(text: str) -> list[dict[str, Any]]:
@@ -58,6 +65,8 @@ def replay_env() -> Iterator[dict[str, Any]]:
     except psycopg.OperationalError as exc:
         pytest.skip(f"PostgreSQL unavailable at {database_url}: {exc}")
     assert (DEFAULT_REPLAY_DIR / "s1.jsonl").is_file()
+    for name in ("s2.jsonl", "s3.jsonl", "s4.jsonl", "s5.jsonl"):
+        assert (DEFAULT_REPLAY_DIR / name).is_file()
     # Configure a present LLM key in Replay mode: the replay engine must ignore it.
     settings = Settings(
         app_mode="replay",
@@ -375,3 +384,189 @@ def test_replay_trace_index_resolves_incident_and_scenario(
     assert by_scenario.meta.scenario_code == "S1"
     assert by_scenario.meta.llm_calls == 0
     assert any(event.event == "pareto_ready" for event in by_scenario.events)
+
+
+def test_replay_traces_cover_s1_to_s5_with_bbox_and_verified_unlocks() -> None:
+    """All five versioned traces carry bbox-grounded citations and verified moves."""
+    traces = []
+    for code, incident_id, _expected_status in HEADLINE_TRACES:
+        path = DEFAULT_REPLAY_DIR / f"{code.lower()}.jsonl"
+        assert path.is_file(), f"Missing replay trace {path}"
+        lines = [
+            json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+        meta = lines[0]
+        events = lines[1:]
+        assert meta["kind"] == "trace_meta"
+        assert meta["schema_version"] == "1.0"
+        assert meta["scenario_code"] == code
+        assert meta["incident_id"] == incident_id
+        assert meta["llm_calls"] >= 0
+        assert meta["state"]["base_solver_problem"]
+        event_names = [item["event"] for item in events]
+        assert "run_completed" in event_names
+        assert "interrupt_waiting" in event_names
+        assert "pareto_ready" in event_names
+        assert "unlock_moves_ready" in event_names
+        assert "error" not in event_names
+        assert event_names.count("run_completed") == 1
+        assert event_names[-1] == "run_completed"
+        assert events[-1]["data"]["outcome"] == "interrupted"
+        citations = meta["state"].get("citation_checks") or []
+        assert citations, f"{code} trace has no citation_checks"
+        assert meta["state"]["contracts_rag"]["citations_verified"] > 0
+        for check in citations:
+            citation = check.get("citation", check)
+            bbox = citation.get("bbox_json")
+            assert isinstance(bbox, list) and len(bbox) == 4, (code, citation)
+            assert all(isinstance(value, int | float) for value in bbox)
+            assert 0.0 <= bbox[0] < bbox[2] <= 1.0
+            assert 0.0 <= bbox[1] < bbox[3] <= 1.0
+            assert citation.get("page_number", 0) >= 1
+            assert citation.get("clause_id")
+            assert str(citation.get("verbatim_quote") or "").strip()
+        unlock_event = next(
+            item for item in events if item["event"] == "unlock_moves_ready"
+        )
+        for move in unlock_event["data"]["unlock_moves"]:
+            bbox = move["bbox_json"]
+            assert isinstance(bbox, list) and len(bbox) == 4
+            assert 0.0 <= bbox[0] < bbox[2] <= 1.0
+            assert 0.0 <= bbox[1] < bbox[3] <= 1.0
+            assert move["verified"] is True
+            assert move["citation_verified_independently"] is True
+            assert move["verification_issues"] == []
+            assert move["net_roi_eur"] > 0
+            assert str(move["verbatim_quote"]).strip()
+            if move["move_type"] == "INVOKE_FORCE_MAJEURE":
+                assert len(move["telemetry_sha256"]) == 64
+        traces.append((code, meta, events))
+    assert {code for code, _meta, _events in traces} == {
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+    }
+    moves_by_code = {
+        code: [
+            move
+            for item in events
+            if item["event"] == "unlock_moves_ready"
+            for move in item["data"]["unlock_moves"]
+        ]
+        for code, _meta, events in traces
+    }
+    assert any(
+        move["move_type"] == "INVOKE_FORCE_MAJEURE" for move in moves_by_code["S1"]
+    )
+    assert any(move["move_type"] == "SPOT_CHARTER" for move in moves_by_code["S4"])
+
+
+def test_replay_all_headline_scenarios_s1_to_s5_e2e(
+    replay_env: dict[str, Any],
+) -> None:
+    """Every headline scenario streams baseline + live Time-Travel forks cleanly."""
+    client: TestClient = replay_env["client"]
+    runtime: ApiRuntime = replay_env["runtime"]
+
+    for code, incident_id, expected_status in HEADLINE_TRACES:
+        trace = runtime.replay.get_trace(incident_id, code)
+        assert trace is not None, f"Replay trace missing for {code}"
+        assert trace.meta.scenario_code == code
+        assert trace.meta.incident_id == incident_id
+        expected_moves = [
+            move
+            for event in trace.events
+            if event.event == "unlock_moves_ready"
+            for move in event.data.get("unlock_moves", [])
+        ]
+        thread_id = f"replay-f501-{code.lower()}-{uuid.uuid4().hex[:8]}"
+
+        run_response = client.post(
+            f"/incidents/{incident_id}/run",
+            json={"thread_id": thread_id},
+        )
+        assert run_response.status_code == 200, (code, run_response.text[:300])
+        events = _parse_sse(run_response.text)
+        stream_id = events[0]["data"]["stream_id"]
+        assert all(item["data"]["stream_id"] == stream_id for item in events)
+        assert [item["data"]["seq"] for item in events] == list(
+            range(1, len(events) + 1)
+        )
+        assert not _by_type(events, "error")
+        pareto = _by_type(events, "pareto_ready")[0]
+        assert pareto["plan_status"] == expected_status
+        if expected_status == "INFEASIBLE":
+            assert pareto["sensitivity_report"]["iis"] is not None
+        else:
+            assert pareto["pareto_frontier"]["plans"]
+            assert pareto["pareto_frontier"]["plans"][0]["inventory_trajectory"]
+        assert len(_by_type(events, "contradiction_detected")) > 0
+        baseline_moves = _by_type(events, "unlock_moves_ready")[0]["unlock_moves"]
+        assert len(baseline_moves) == len(expected_moves)
+        interrupt = _by_type(events, "interrupt_waiting")[0]["payload"]
+        assert interrupt["idempotency_key"]
+        assert interrupt["dry_run_diff"]["diff_sha256"]
+        assert _by_type(events, "run_completed")[-1]["outcome"] == "interrupted"
+        nodes = [item["node"] for item in _by_type(events, "node_started")]
+        assert "impact_sql_agent" in nodes
+        assert "contracts_rag_agent" in nodes
+        pending = client.get(f"/incidents/{incident_id}/hitl/{thread_id}")
+        assert pending.status_code == 200
+        branches = client.get(f"/incidents/{incident_id}/branches/{thread_id}")
+        assert branches.status_code == 200
+        assert branches.json()["branches"][0]["branch_id"] == "v1"
+
+        fork_response = client.post(
+            f"/incidents/{incident_id}/time-travel",
+            json={
+                "thread_id": thread_id,
+                "nl_command": "No uses el almacen de Valencia",
+            },
+        )
+        assert fork_response.status_code == 200, (code, fork_response.text[:300])
+        fork_events = _parse_sse(fork_response.text)
+        fork_created = _by_type(fork_events, "fork_created")[0]
+        assert fork_created["branch_id"] == "fork-1"
+        assert fork_created["parent_branch_id"] == "v1"
+        assert fork_created["zero_recompute"] is True
+        fork_nodes = [item["node"] for item in _by_type(fork_events, "node_started")]
+        assert "impact_sql_agent" not in fork_nodes
+        assert "contracts_rag_agent" not in fork_nodes
+        assert not _by_type(fork_events, "error")
+        assert _by_type(fork_events, "run_completed")[-1]["outcome"] == ("interrupted")
+
+        if baseline_moves:
+            first_move = baseline_moves[0]
+            unlock_response = client.post(
+                f"/incidents/{incident_id}/time-travel",
+                json={
+                    "thread_id": thread_id,
+                    "structured_unlock_action": {
+                        "move_type": first_move["move_type"],
+                        "unlock_id": first_move["unlock_id"],
+                        "clause_id": first_move["clause_id"],
+                    },
+                },
+            )
+            assert unlock_response.status_code == 200, (
+                code,
+                unlock_response.text[:300],
+            )
+            unlock_events = _parse_sse(unlock_response.text)
+            created = _by_type(unlock_events, "fork_created")[0]
+            assert created["branch_id"] == "fork-2"
+            assert created["branch_kind"] == "unlock_move"
+            assert created["zero_recompute"] is True
+            unlock_pareto = _by_type(unlock_events, "pareto_ready")[0]
+            assert unlock_pareto["plan_status"] in {"OPTIMAL", "FEASIBLE"}
+            unlock_interrupt = _by_type(unlock_events, "interrupt_waiting")[0][
+                "payload"
+            ]
+            assert unlock_interrupt["legal_notice_packet"]["notice_type"] in {
+                "APPLY_WAIVER",
+                "INVOKE_FORCE_MAJEURE",
+            }
+            assert unlock_interrupt["dry_run_diff"]["diff_sha256"]
+            assert not _by_type(unlock_events, "error")
