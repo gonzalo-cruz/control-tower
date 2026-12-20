@@ -6,7 +6,7 @@ import {
   GRAPH_PIPELINE_NODES,
   HEADLINE_SCENARIOS,
   type AppRuntimeMode,
-  type ContradictionRecord,
+  type ContradictionInput,
   type ControlTowerSseEvent,
   type ControlTowerView,
   type DataRegionState,
@@ -28,6 +28,7 @@ import { buildFeedTickers } from "@/lib/feeds";
 import { CommandRail } from "@/components/shell/CommandRail";
 import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
+import { ForensicEvidencePanel } from "@/components/inspector/ForensicEvidencePanel";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
 const EUR_FORMATTER = new Intl.NumberFormat("en-IE", {
@@ -89,7 +90,7 @@ export function ControlTowerShell() {
   const [nodeStatuses, setNodeStatuses] = useState<Record<string, NodeRunStatus>>(
     initialNodeStatuses,
   );
-  const [contradictions, setContradictions] = useState<ContradictionRecord[]>([]);
+  const [contradictions, setContradictions] = useState<ContradictionInput[]>([]);
   const [paretoPoints, setParetoPoints] = useState<ParetoPointSummary[]>([]);
   const [unlockMoves, setUnlockMoves] = useState<UnlockMoveSummary[]>([]);
   const [exposureEur, setExposureEur] = useState<number | null>(null);
@@ -753,40 +754,16 @@ export function ControlTowerShell() {
               ) : null}
 
               {activeTab === "forensics" ? (
-                <div id="forensic-evidence-slot">
-                  <CtStateFrame
-                    state={inspectorDataState}
-                    emptyTitle="No legal contradictions flagged"
-                    emptyDescription="Verified PyMuPDF bounding-box citations and contradicting Postgres erp.* rows appear here once contracts_rag_agent finishes."
-                    errorMessage={streamError}
-                    onRetry={launchScenarioStream}
-                  >
-                    <div className="divide-y divide-rule">
-                      {contradictions.map((item) => (
-                        <article
-                          key={item.contradiction_id}
-                          className="p-md flex flex-col gap-xs"
-                        >
-                          <div className="flex items-center justify-between gap-sm">
-                            <span className="ct-measure text-xs font-medium text-error">
-                              {item.severity}
-                            </span>
-                            <span className="ct-measure text-xs text-muted">
-                              {item.citation.pdf_id} p.{item.citation.page_number}
-                            </span>
-                          </div>
-                          <p className="text-sm text-ink">
-                            ERP {item.erp_value} vs Contract {item.contract_value}
-                          </p>
-                          <p className="ct-measure text-xs text-muted">
-                            Clause {item.citation.clause_id} / bbox [
-                            {item.citation.bbox.map((v) => v.toFixed(2)).join(", ")}]
-                          </p>
-                        </article>
-                      ))}
-                    </div>
-                  </CtStateFrame>
-                </div>
+                <ForensicEvidencePanel
+                  contradictions={contradictions}
+                  unlockMoves={unlockMoves}
+                  scenarioId={selectedScenario.id}
+                  scenarioTitle={selectedScenario.title}
+                  dataState={inspectorDataState}
+                  errorMessage={streamError}
+                  onRetry={launchScenarioStream}
+                  adminApiKey={runtimeMode === "live" ? adminApiKey : undefined}
+                />
               ) : null}
 
               {activeTab === "commit" ? (

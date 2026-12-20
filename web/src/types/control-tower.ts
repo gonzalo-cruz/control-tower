@@ -243,6 +243,70 @@ export interface PdfBboxCitation {
   doc_type?: string;
 }
 
+export type JsonScalar = string | number | boolean | null;
+
+export interface BackendClauseCitation {
+  pdf_id: string;
+  doc_type: string;
+  entity_id: string;
+  clause_id: string;
+  page_number: number;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+}
+
+export interface ContractClauseBoxApi {
+  clause_id: string;
+  section_title: string;
+  bbox_json: [number, number, number, number];
+  pixel_bbox: [number, number, number, number];
+  verbatim_quote: string;
+}
+
+export interface ContractPageMetadataApi {
+  pdf_id: string;
+  filename: string;
+  doc_type: string | null;
+  entity_id: string | null;
+  page_number: number;
+  page_count: number | null;
+  dpi: number;
+  width_pt: number;
+  height_pt: number;
+  width_px: number;
+  height_px: number;
+  pdf_sha256: string;
+  image_url: string;
+  metadata_url: string;
+  clauses: ContractClauseBoxApi[];
+}
+
+export interface BackendContractContradiction {
+  contradiction_id: string;
+  contradiction_class:
+    | "stale_erp_vs_addendum_cliff"
+    | "hidden_carrier_surcharge_min_lot_adr"
+    | "force_majeure_eligibility"
+    | "scope3_carbon_excess_penalty"
+    | string;
+  severity: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | string;
+  requires_escalation: boolean;
+  entity_table: string;
+  entity_id: string;
+  erp_record_pk: string;
+  pdf_id: string;
+  doc_type: string;
+  page_number: number;
+  clause_id: string;
+  section_title: string;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+  erp_facts: Record<string, JsonScalar>;
+  contract_facts: Record<string, JsonScalar>;
+  description: string;
+  superseded_citation?: BackendClauseCitation | null;
+}
+
 export interface ContradictionRecord {
   contradiction_id: string;
   severity: "CONTRADICTION_CRITICAL" | "CONTRADICTION_MODERATE" | "INFO";
@@ -254,6 +318,8 @@ export interface ContradictionRecord {
   financial_delta_eur: number | null;
   citation: PdfBboxCitation;
 }
+
+export type ContradictionInput = ContradictionRecord | BackendContractContradiction;
 
 export interface ParetoPointSummary {
   plan_id: string;
