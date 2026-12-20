@@ -1,6 +1,8 @@
 import type {
   ApiHealthResponse,
   ControlTowerSseEvent,
+  HitlPayloadApiResponse,
+  HitlResumeRequestBody,
   LakehouseHealthResponse,
   ScenarioId,
 } from "@/types/control-tower";
@@ -78,9 +80,32 @@ export function getContractPageImageUrl(pdfId: string, pageNumber: number): stri
   return `${getApiBaseUrl()}/contracts/${safePdf}/page/${pageNumber}`;
 }
 
-export function openScenarioSseStream(params: {
-  scenarioId: ScenarioId;
+export function fetchPendingHitl(params: {
   incidentId: string;
+  threadId: string;
+  branchId?: string | null;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+}): Promise<HitlPayloadApiResponse> {
+  const query = params.branchId
+    ? `?branch_id=${encodeURIComponent(params.branchId)}`
+    : "";
+  return fetchJson<HitlPayloadApiResponse>(
+    `/incidents/${encodeURIComponent(params.incidentId)}/hitl/${encodeURIComponent(
+      params.threadId,
+    )}${query}`,
+    {
+      adminApiKey: params.adminApiKey,
+      signal: params.signal,
+    },
+  );
+}
+
+export function openScenarioSseStream(params: {
+  scenarioId?: ScenarioId;
+  incidentId: string;
+  threadId?: string;
+  branchId?: string;
   mode: "replay" | "live";
   adminApiKey?: string;
   signal?: AbortSignal;
@@ -89,13 +114,16 @@ export function openScenarioSseStream(params: {
   onError?: (error: Error) => void;
   onComplete?: () => void;
 }) {
+  const body: Record<string, string> = {
+    branch_id: params.branchId ?? "v1",
+  };
+  if (params.threadId) {
+    body.thread_id = params.threadId;
+  }
   return streamControlTowerEvents({
-    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/stream`,
+    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/run`,
     method: "POST",
-    body: {
-      scenario_id: params.scenarioId,
-      mode: params.mode,
-    },
+    body,
     adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
     signal: params.signal,
     onOpen: params.onOpen,
@@ -108,8 +136,49 @@ export function openScenarioSseStream(params: {
 export function openTimeTravelForkStream(params: {
   incidentId: string;
   threadId: string;
+  parentBranchId?: string;
   nlConstraint?: string;
   unlockWaiverId?: string;
+  structuredUnlockAction?: {
+    move_type: "APPLY_WAIVER" | "INVOKE_FORCE_MAJEURE" | "SPOT_CHARTER";
+    unlock_id?: string;
+    clause_id?: string;
+  };
+  mode: "replay" | "live";
+  adminApiKey?: string;
+  signal?: AbortSignal;
+  onOpen?: () => void;
+  onEvent: (event: ControlTowerSseEvent) => void;
+  onError?: (error: Error) => void;
+  onComplete?: () => void;
+}) {
+  const body: Record<string, unknown> = {
+    thread_id: params.threadId,
+    parent_branch_id: params.parentBranchId ?? "v1",
+  };
+  if (params.nlConstraint) {
+    body.nl_command = params.nlConstraint;
+  }
+  if (params.structuredUnlockAction) {
+    body.structured_unlock_action = params.structuredUnlockAction;
+  }
+  return streamControlTowerEvents({
+    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/time-travel`,
+    method: "POST",
+    body,
+    adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
+    signal: params.signal,
+    onOpen: params.onOpen,
+    onEvent: params.onEvent,
+    onError: params.onError,
+    onComplete: params.onComplete,
+  });
+}
+
+export function openHitlResumeStream(params: {
+  incidentId: string;
+  threadId: string;
+  request: HitlResumeRequestBody;
   mode: "replay" | "live";
   adminApiKey?: string;
   signal?: AbortSignal;
@@ -119,14 +188,11 @@ export function openTimeTravelForkStream(params: {
   onComplete?: () => void;
 }) {
   return streamControlTowerEvents({
-    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/time-travel`,
+    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(
+      params.incidentId,
+    )}/hitl/${encodeURIComponent(params.threadId)}/resume`,
     method: "POST",
-    body: {
-      thread_id: params.threadId,
-      nl_constraint: params.nlConstraint ?? null,
-      unlock_waiver_id: params.unlockWaiverId ?? null,
-      mode: params.mode,
-    },
+    body: params.request,
     adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
     signal: params.signal,
     onOpen: params.onOpen,

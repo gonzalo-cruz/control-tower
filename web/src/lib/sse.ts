@@ -4,6 +4,8 @@ import type {
 } from "@/types/control-tower";
 
 const KNOWN_EVENTS: ReadonlySet<ControlTowerSseEventName> = new Set([
+  "run_started",
+  "run_completed",
   "node_started",
   "node_completed",
   "contradiction_detected",
@@ -134,13 +136,17 @@ export function decodeControlTowerEvent(
     return null;
   }
 
+  const timestampFallback =
+    typeof record.timestamp_utc === "string"
+      ? record.timestamp_utc
+      : typeof record.timestamp === "string"
+        ? record.timestamp
+        : new Date().toISOString();
+
   const normalized: Record<string, unknown> = {
     incident_id: typeof record.incident_id === "string" ? record.incident_id : "unknown",
     branch_id: typeof record.branch_id === "string" ? record.branch_id : "v1",
-    timestamp_utc:
-      typeof record.timestamp_utc === "string"
-        ? record.timestamp_utc
-        : new Date().toISOString(),
+    timestamp_utc: timestampFallback,
     ...record,
     event: candidateEvent,
   };
