@@ -1030,11 +1030,7 @@ export function ControlTowerShell() {
             ? options.unlockMove.unlock_id
             : options.unlockMove.waiver_id
           : undefined,
-        unlockMoveType: options.unlockMove
-          ? isBackendUnlockMove(options.unlockMove)
-            ? options.unlockMove.move_type
-            : options.unlockMove.mechanism
-          : undefined,
+        unlockMoveType: options.unlockMove?.move_type,
         mode: runtimeMode,
         adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
         onOpen: () => setStreamState("streaming"),
