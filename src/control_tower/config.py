@@ -15,7 +15,13 @@ from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import quote, unquote, urlparse
 
-from pydantic import SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppMode = Literal["replay", "live"]
@@ -153,6 +159,7 @@ class Settings(BaseSettings):
     delta_root: Path = Path("data/delta")
     mlflow_tracking_uri: str = DEFAULT_MLFLOW_TRACKING_URI
     cors_allowed_origins: str = DEFAULT_CORS_ALLOWED_ORIGINS
+    rate_limit_requests_per_minute: int = Field(default=120, ge=1, le=10000)
 
     @field_validator(
         "app_mode", "decision_engine", "external_feeds_mode", mode="before"
@@ -324,6 +331,13 @@ class Settings(BaseSettings):
             )
         return self
 
+    @field_validator("rate_limit_requests_per_minute", mode="before")
+    @classmethod
+    def _blank_rate_limit_uses_default(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 120
+        return value
+
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod
     def _blank_cors_uses_default(cls, value: Any) -> Any:
@@ -333,15 +347,47 @@ class Settings(BaseSettings):
             return value.strip()
         return value
 
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _validate_cors_allowed_origins(cls, value: str) -> str:
+        origins = [raw.strip().rstrip("/") for raw in value.split(",") if raw.strip()]
+        if not origins:
+            raise ValueError("CORS_ALLOWED_ORIGINS must list at least one origin")
+        normalized: list[str] = []
+        for origin in origins:
+            if "*" in origin:
+                raise ValueError(
+                    "CORS_ALLOWED_ORIGINS must not contain wildcard origins"
+                )
+            parsed = urlparse(origin)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError(
+                    f"Invalid CORS origin {origin!r}; expected http(s)://host[:port]"
+                )
+            if (
+                parsed.username
+                or parsed.password
+                or parsed.path not in {"", "/"}
+                or parsed.params
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    f"Invalid CORS origin {origin!r}; paths, credentials and queries "
+                    "are not allowed"
+                )
+            if origin not in normalized:
+                normalized.append(origin)
+        return ",".join(normalized)
+
     @property
     def cors_origins(self) -> tuple[str, ...]:
-        """Parse comma-separated ``CORS_ALLOWED_ORIGINS`` into normalized origins."""
-        seen: list[str] = []
-        for raw in self.cors_allowed_origins.split(","):
-            origin = raw.strip().rstrip("/")
-            if origin and origin not in seen:
-                seen.append(origin)
-        return tuple(seen)
+        """Parse validated comma-separated ``CORS_ALLOWED_ORIGINS`` origins."""
+        return tuple(
+            origin.strip().rstrip("/")
+            for origin in self.cors_allowed_origins.split(",")
+            if origin.strip()
+        )
 
     @property
     def effective_decision_engine(self) -> DecisionEngineName:

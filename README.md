@@ -152,6 +152,9 @@ EXTERNAL_FEEDS_MODE=snapshot make pipeline
 
 # 7. Run the canonical Poteto verification gate (ruff, format, mypy strict, domain purity & E2E tests)
 make verify
+
+# 8. Run Playwright frontend smoke tests (Operations Theatre incl. CI fallback + Forensics Workbench)
+(cd web && npm run test:e2e)
 ```
 
 ---
@@ -182,7 +185,7 @@ kanvas.json        # Live task board (state, dependencies, worker tiers, human g
 ## Documentation
 
 - [01 — Project Specification](docs/01-project-spec.md)
-- [03 — Architecture & Design Decisions (D1–D19)](docs/03-decisions.md)
+- [03 — Architecture & Design Decisions (D1–D20)](docs/03-decisions.md)
 - [07 — Build Plan & Gates](docs/07-build-plan.md)
 - [08 — Evaluation Design, MLflow 3 & Chaos](docs/08-evaluation-design.md)
 - [09 — 90-Second Demo Script & Technical Defense](docs/09-demo-script.md)

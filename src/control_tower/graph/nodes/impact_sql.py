@@ -86,12 +86,14 @@ _DANGEROUS_FUNCTION_NAMES = frozenset(
         "read_csv",
         "http_get",
         "http_post",
+        "load_extension",
         "system",
         "shell",
     }
 )
 _DANGEROUS_FUNCTION_PREFIXES = (
     "read_",
+    "write_",
     "duckdb_",
     "pragma_",
     "sqlite_",

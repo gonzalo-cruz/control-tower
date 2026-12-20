@@ -8,8 +8,15 @@ return 401 and wrong keys return 403 without echoing either value.
 from __future__ import annotations
 
 import hmac
+import math
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
 
 from fastapi import Header, HTTPException, Request, status
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from control_tower.config import Settings
 
@@ -46,4 +53,122 @@ async def require_admin_key(
         )
 
 
-__all__ = ["require_admin_key"]
+class SlidingWindowRateLimiter:
+    """Thread-safe per-client sliding-window request limiter.
+
+    The limiter is intentionally in-process and dependency-free: one worker
+    protects the zero-key Replay deployment from burst scans or accidental
+    feedback loops without adding Redis to the demo stack. ``clock`` is
+    injectable so tests can exercise window expiry deterministically.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_requests: int,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Configure the budget, window length and injectable monotonic clock."""
+        if max_requests < 1:
+            raise ValueError("max_requests must be >= 1")
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be > 0")
+        self.max_requests = int(max_requests)
+        self.window_seconds = float(window_seconds)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def check(self, client_key: str) -> tuple[bool, int, float]:
+        """Consume one request slot for ``client_key``.
+
+        Returns:
+            Tuple of ``(allowed, remaining, reset_after_seconds)``.
+        """
+        now = self._clock()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            if len(self._hits) > 4096:
+                stale_keys = [
+                    key
+                    for key, bucket in self._hits.items()
+                    if not bucket or bucket[-1] <= cutoff
+                ]
+                for key in stale_keys:
+                    del self._hits[key]
+            bucket = self._hits.setdefault(client_key, deque())
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                reset_after = max(0.0, self.window_seconds - (now - bucket[0]))
+                return False, 0, reset_after
+            bucket.append(now)
+            remaining = self.max_requests - len(bucket)
+            reset_after = max(0.0, self.window_seconds - (now - bucket[0]))
+            return True, remaining, reset_after
+
+
+class RateLimitMiddleware:
+    """ASGI middleware enforcing per-client request budgets.
+
+    Preflight ``OPTIONS`` requests are not charged so CORS negotiation cannot
+    exhaust an operator's budget. Rejections return HTTP 429 with standard
+    ``Retry-After`` and ``X-RateLimit-*`` headers; allowed responses echo the
+    remaining budget. Direct client addresses are used (never spoofable
+    ``X-Forwarded-For``) to prevent trivial bypass.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        limiter: SlidingWindowRateLimiter,
+    ) -> None:
+        """Wrap ``app`` with the shared per-client limiter."""
+        self.app = app
+        self.limiter = limiter
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        """Enforce the request budget or pass the request through."""
+        if scope["type"] != "http" or scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, tuple) and client else "unknown"
+        allowed, remaining, reset_after = self.limiter.check(str(client_host))
+        headers = {
+            "X-RateLimit-Limit": str(self.limiter.max_requests),
+            "X-RateLimit-Remaining": str(remaining),
+            "X-RateLimit-Reset": str(max(0, math.ceil(reset_after))),
+        }
+        if not allowed:
+            retry_after = str(max(1, math.ceil(reset_after)))
+            headers["Retry-After"] = retry_after
+            response = JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Rate limit exceeded; retry after window reset"},
+                headers=headers,
+            )
+            await response(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", []))
+                raw_headers.extend(
+                    (name.lower().encode("latin-1"), value.encode("latin-1"))
+                    for name, value in headers.items()
+                )
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+__all__ = ["RateLimitMiddleware", "SlidingWindowRateLimiter", "require_admin_key"]

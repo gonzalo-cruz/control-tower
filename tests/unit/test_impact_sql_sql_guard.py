@@ -94,6 +94,48 @@ def test_sql_guard_blocks_ddl_dml_and_non_gold(sql: str) -> None:
         validate_gold_select(sql)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM gold.order_exposure; DROP TABLE gold.order_exposure",
+        "SELECT * FROM gold.order_exposure; DROP TABLE gold.order_exposure; --",
+        "/* harmless prefix */ DROP TABLE gold.order_exposure",
+        "WITH x AS (DELETE FROM gold.order_exposure RETURNING *) SELECT * FROM x",
+        "SELECT * FROM gold.order_exposure UNION ALL SELECT * FROM silver.orders",
+        "SELECT * FROM gold.order_exposure WHERE 1=1; ATTACH '/tmp/evil.db' AS evil",
+        "SELECT * FROM gold.order_exposure WHERE EXISTS "
+        "(SELECT 1 FROM read_parquet('/etc/passwd'))",
+        "SELECT * FROM gold.order_exposure WHERE order_id IN "
+        "(SELECT * FROM read_csv_auto('/etc/passwd'))",
+        "SELECT * FROM gold.order_exposure WHERE order_id = "
+        "(SELECT order_id FROM gold.order_exposure LIMIT 1); "
+        "DELETE FROM gold.order_exposure",
+        "SELECT * FROM gold.order_exposure --\n; DROP TABLE gold.order_exposure",
+        "SELECT write_text('/tmp/pwn', 'x') FROM gold.order_exposure",
+        "SELECT load_extension('/tmp/evil.so') FROM gold.order_exposure",
+        "SELECT * FROM gold.order_exposure, glob('/etc/*')",
+        "SELECT * FROM gold.order_exposure WHERE order_id IN "
+        "(SELECT * FROM glob('/etc/*'))",
+        "SELECT * FROM duckdb_extensions()",
+        "SELECT * FROM pragma_database_list()",
+        "CALL pragma_version()",
+        "INSTALL httpfs; LOAD httpfs;",
+    ],
+)
+def test_sql_guard_blocks_injection_and_exfiltration_payloads(sql: str) -> None:
+    with pytest.raises((SqlPolicyViolationError, SqlSyntaxError)):
+        validate_gold_select(sql)
+
+
+def test_sql_guard_treats_ddl_inside_string_literal_as_data() -> None:
+    validated = validate_gold_select(
+        "SELECT order_id FROM gold.order_exposure "
+        "WHERE order_id = 'x''; DROP TABLE gold.order_exposure; --'"
+    )
+    assert "DROP TABLE" in validated
+    assert validated.startswith("SELECT")
+
+
 def test_sql_guard_reports_syntax_errors_as_retryable() -> None:
     with pytest.raises(SqlSyntaxError):
         validate_gold_select("SELECT * FORM gold.order_exposure")

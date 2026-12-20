@@ -169,6 +169,9 @@ export function ControlTowerShell() {
 
   const activeView = parseViewParam(searchParams.get("view"));
   const activeTab = parseTabParam(searchParams.get("tab"));
+  const forceMapFallback =
+    searchParams.get("fallback") === "1" ||
+    process.env.NEXT_PUBLIC_MAP_FALLBACK === "1";
 
   const [runtimeMode, setRuntimeMode] = useState<AppRuntimeMode>("replay");
   const [adminApiKey, setAdminApiKey] = useState("");
@@ -1158,6 +1161,7 @@ export function ControlTowerShell() {
               selectedScenarioId={selectedScenario.id}
               disruptedNodeId={selectedScenario.code}
               onMapReady={handleMapReady}
+              forceFallback={forceMapFallback}
             />
             <IberianDeckOverlay
               map={mapInstance}

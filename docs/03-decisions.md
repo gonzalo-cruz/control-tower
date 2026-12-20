@@ -137,3 +137,13 @@ Append-only log of engineering decisions. Each entry records what was decided, w
 - **Why:** Aligns `control-tower` with `~/.agents/AGENTS.md`, `kanvas-dispatch.json`, and `neuro-tumor-board`, ensuring reviewers never waste context on lint/typing/boundary regressions and complex geometry/optimization/WebGL cards automatically get `tier2` reasoning.
 - **Rejected:** Prose-only architectural rules; untiered Kanvas cards relying on generic `Design` profile routing (`deepseek-v4.1-flash`).
 - **Revisit if:** Any `tier1` card fails twice; the dispatcher automatically escalates to `worker:tier3`.
+
+### D20 — API Security Hardening (Strict CORS, Rate Limiting, Secret Scan) & Playwright Smoke E2E
+- **Decision:** Close Gate 5 security and frontend smoke gaps without adding runtime dependencies:
+  1. **Strict CORS:** `Settings` validates `CORS_ALLOWED_ORIGINS` as explicit `http(s)://host[:port]` origins (wildcards, credentials, paths and queries rejected); FastAPI mounts explicit methods/headers, `allow_credentials=False`, and exposes only PDF forensic/rate-limit response headers.
+  2. **Rate limiting:** dependency-free ASGI `RateLimitMiddleware` with a thread-safe per-client sliding window (`RATE_LIMIT_REQUESTS_PER_MINUTE`, default `120`) returning HTTP `429` + `Retry-After`/`X-RateLimit-*`; `OPTIONS` preflight is not charged and `X-Forwarded-For` is never trusted for bypass.
+  3. **Guardrail tests:** `tests/unit/test_security_audit.py` covers CORS, rate limiting, constant-time `X-Admin-Key` behavior and a tracked-file secret scan (including a non-vacuous scanner self-test); `test_impact_sql_sql_guard.py` expands SQL injection/exfiltration payload coverage; `impact_sql.py` blocks `load_extension` and `write_*` functions.
+  4. **Playwright smoke suite:** `web/e2e/smoke.spec.ts` mocks typed API fixtures and asserts the Operations Theatre (normal + deterministic `?fallback=1` / `NEXT_PUBLIC_MAP_FALLBACK=1` schematic CI fallback) and every Forensics Workbench panel, run by the `e2e-smoke` CI job.
+- **Why:** Zero critical findings and green smoke tests on both surfaces while keeping Replay zero-key, CI deterministic, and the runtime stack unchanged.
+- **Rejected:** `allow_origins=["*"]`, Redis/Celery rate-limit infrastructure for a single-worker demo, and committed/network-dependent E2E fixtures.
+- **Revisit if:** Live mode is deployed across multiple workers behind a proxy; move the sliding window to a shared store and derive client identity from trusted proxy configuration.

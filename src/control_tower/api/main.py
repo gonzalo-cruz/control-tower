@@ -7,30 +7,32 @@ wrong keys return 403 (see :mod:`control_tower.api.security`).
 
 from __future__ import annotations
 
-import os
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from control_tower.config import Settings
+from control_tower.config import DEFAULT_CORS_ALLOWED_ORIGINS, Settings
 
 from .routes import public_router, router
 from .runtime import ApiRuntime
+from .security import RateLimitMiddleware, SlidingWindowRateLimiter
 
 API_VERSION = "2.0.0"
-DEFAULT_CORS_ORIGINS = (
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
+DEFAULT_CORS_ORIGINS = tuple(DEFAULT_CORS_ALLOWED_ORIGINS.split(","))
+CORS_ALLOW_HEADERS = ("Accept", "Content-Type", "X-Admin-Key")
+CORS_EXPOSE_HEADERS = (
+    "Retry-After",
+    "X-Contract-BBoxes",
+    "X-Contract-Height-Pt",
+    "X-Contract-Height-Px",
+    "X-Contract-Page-DPI",
+    "X-Contract-Page-Number",
+    "X-Contract-Width-Pt",
+    "X-Contract-Width-Px",
+    "X-PDF-SHA256",
+    "X-RateLimit-Limit",
+    "X-RateLimit-Remaining",
+    "X-RateLimit-Reset",
 )
-
-
-def _resolve_cors_origins() -> list[str]:
-    """Parse ``CORS_ALLOW_ORIGINS`` env var or default to local Next.js."""
-    raw = os.environ.get("CORS_ALLOW_ORIGINS", "").strip()
-    if not raw:
-        return list(DEFAULT_CORS_ORIGINS)
-    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
-    return origins or list(DEFAULT_CORS_ORIGINS)
 
 
 def create_app(
@@ -58,12 +60,20 @@ def create_app(
         ),
         version=API_VERSION,
     )
+    # Strict CORS: explicit validated origins only (no wildcard), no credentials,
+    # minimal methods/headers, and response headers exposed for PDF forensics.
+    limiter = SlidingWindowRateLimiter(
+        max_requests=resolved_settings.rate_limit_requests_per_minute,
+        window_seconds=60.0,
+    )
+    app.add_middleware(RateLimitMiddleware, limiter=limiter)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=_resolve_cors_origins(),
+        allow_origins=list(resolved_settings.cors_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["*"],
+        allow_headers=list(CORS_ALLOW_HEADERS),
+        expose_headers=list(CORS_EXPOSE_HEADERS),
     )
     app.state.settings = resolved_settings
     app.state.runtime = resolved_runtime
