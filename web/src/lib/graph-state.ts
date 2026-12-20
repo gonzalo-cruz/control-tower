@@ -7,8 +7,10 @@ import {
   type GraphNodeId,
   type NodeRunStatus,
   type ParetoAnchor,
+  type HitlInterruptPayload,
   type ParetoPointSummary,
   type SolverStatus,
+  type UnlockMoveInput,
   type UnlockMoveSummary,
 } from "@/types/control-tower";
 
@@ -348,7 +350,9 @@ function normalizeParetoPoints(
         finiteNumber(metrics.total_scope3_tco2e) ??
         finiteNumber(metrics.total_co2_t) ??
         0,
-      vip_cliffs_triggered: finiteNumber(metrics.vip_cliffs_triggered) ?? 0,
+      vip_cliffs_triggered: Array.isArray(metrics.vip_cliffs_triggered)
+        ? metrics.vip_cliffs_triggered.map(String)
+        : [],
       status,
     };
   });
@@ -361,10 +365,10 @@ function normalizeParetoPoints(
 }
 
 function normalizeUnlockMoves(
-  rawMoves: Array<UnlockMoveSummary | Record<string, unknown>>,
+  rawMoves: readonly UnlockMoveInput[],
 ): UnlockMoveSummary[] {
   return rawMoves.map((raw, idx) => {
-    const obj = raw as Record<string, unknown>;
+    const obj = raw as unknown as Record<string, unknown>;
     const clauseId = String(obj.clause_id ?? "");
     const waiverId = String(obj.waiver_id ?? obj.unlock_id ?? `unlock-${idx + 1}`);
     const mechanism = String(obj.mechanism ?? obj.move_type ?? "RAIL_WAIVER");
@@ -373,6 +377,7 @@ function normalizeUnlockMoves(
     const net = finiteNumber(obj.net_roi_eur) ?? gross - fee;
     return {
       waiver_id: waiverId,
+      move_type: mechanism as UnlockMoveSummary["move_type"],
       title: String(obj.title ?? obj.label ?? `${mechanism} (${clauseId || waiverId})`),
       mechanism,
       clause_id: clauseId,
@@ -660,7 +665,11 @@ export function applySseEventToGraphStore(
       break;
     }
     case "interrupt_waiting": {
-      const payload = event.payload ?? {};
+      const payload: Partial<HitlInterruptPayload> & {
+        diff_sha256?: string | null;
+        legal_notice_sha256?: string | null;
+        idempotency_key?: string;
+      } = event.payload ?? {};
       const idempotencyKey =
         event.idempotency_key ??
         (typeof payload.idempotency_key === "string"

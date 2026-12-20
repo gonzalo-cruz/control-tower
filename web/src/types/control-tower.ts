@@ -866,16 +866,9 @@ export interface RunStartedEvent extends SseEventBase {
   branch_kind?: BranchKind | null;
 }
 
-export interface RunStartedEvent extends SseEventBase {
-  event: "run_started";
-  mode?: "run" | "resume" | "fork";
-  parent_branch_id?: string | null;
-  branch_kind?: string | null;
-}
-
 export interface RunCompletedEvent extends SseEventBase {
   event: "run_completed";
-  outcome?: string;
+  outcome: RunOutcome;
   interrupt?: boolean;
   plan_status?: string | null;
   selected_plan_id?: string | null;
@@ -905,14 +898,14 @@ export interface NodeCompletedEvent extends SseEventBase {
 
 export interface ContradictionDetectedEvent extends SseEventBase {
   event: "contradiction_detected";
-  contradiction: ContradictionInput;
+  contradiction: ContradictionRecord;
 }
 
 export interface ParetoReadyEvent extends SseEventBase {
   event: "pareto_ready";
-  status?: SolverStatus;
-  points?: ParetoPointSummary[];
-  recommended_plan_id?: string | null;
+  status: SolverStatus;
+  points: ParetoPointSummary[];
+  recommended_plan_id: string | null;
   exposure_at_risk_eur?: number | null;
   sensitivity?: SensitivityReportSummary | null;
   applied_constraint_ids?: string[];
@@ -930,7 +923,7 @@ export interface ParetoReadyEvent extends SseEventBase {
         total_delay_hours?: number;
         total_co2_t?: number;
         total_scope3_tco2e?: number;
-        vip_cliffs_triggered?: number;
+        vip_cliffs_triggered?: string[] | number;
       };
     }>;
   };
@@ -961,7 +954,7 @@ export interface BranchSnapshot {
 
 export interface UnlockMovesReadyEvent extends SseEventBase {
   event: "unlock_moves_ready";
-  unlock_moves: UnlockMoveInput[];
+  unlock_moves: UnlockMoveSummary[];
 }
 
 export interface InterruptWaitingEvent extends SseEventBase {
@@ -969,7 +962,7 @@ export interface InterruptWaitingEvent extends SseEventBase {
   checkpoint_id?: string;
   diff_sha256?: string | null;
   legal_notice_sha256?: string | null;
-  idempotency_key?: string;
+  idempotency_key: string;
   payload?: HitlInterruptPayload;
 }
 
@@ -994,18 +987,7 @@ export interface ErpCommittedEvent extends SseEventBase {
   legal_notice_sha256?: string | null;
   rows_affected?: number;
   already_executed?: boolean;
-  receipt?: {
-    idempotency_key?: string;
-    applied?: boolean;
-    already_executed?: boolean;
-    rows_affected?: number;
-    diff_sha256?: string;
-    legal_notice_sha256?: string | null;
-    selected_plan?: string;
-    executed_by?: string;
-    executed_at?: string;
-    [key: string]: unknown;
-  };
+  receipt?: Partial<ErpExecutionReceipt> & Record<string, unknown>;
 }
 
 export interface RunCompletedEvent extends SseEventBase {

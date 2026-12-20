@@ -28,6 +28,7 @@ import {
 } from "@/types/control-tower";
 import {
   ApiClientError,
+  fetchIncidentBranches,
   fetchLakehouseHealth,
   fetchNetworkTelemetry,
   fetchPendingHitl,
@@ -38,6 +39,13 @@ import {
   openTimeTravelForkStream,
 } from "@/lib/api";
 import { buildFeedTickers } from "@/lib/feeds";
+import {
+  applySseEventToGraphStore,
+  createInitialGraphStore,
+  mergeBackendBranches,
+  selectBranch,
+  type GraphStoreState,
+} from "@/lib/graph-state";
 import {
   getUnlockMoveId,
   getUnlockMoveLabel,
@@ -209,6 +217,9 @@ export function ControlTowerShell() {
   const [hitlOutcome, setHitlOutcome] = useState<RunOutcome | null>(null);
   const [hitlSubmitting, setHitlSubmitting] = useState(false);
   const [hitlError, setHitlError] = useState<string | null>(null);
+  const [graphStore, setGraphStore] = useState<GraphStoreState>(() =>
+    createInitialGraphStore(HEADLINE_SCENARIOS[0]!.incidentId),
+  );
   const [eventCount, setEventCount] = useState(0);
 
   /* 72-hour Cascade Scrubber & Counterfactual comparison state */
@@ -477,7 +488,33 @@ export function ControlTowerShell() {
     };
   }, []);
 
+  const handleSelectBranch = useCallback((branchId: string) => {
+    setGraphStore((prev) => selectBranch(prev, branchId));
+    setActiveBranchId(branchId);
+  }, []);
+
+  const hydrateBranchesFromBackend = useCallback(
+    async (incidentId: string, threadId: string) => {
+      try {
+        const response = await fetchIncidentBranches(
+          incidentId,
+          threadId,
+          runtimeMode === "live" ? adminApiKey : undefined,
+        );
+        setGraphStore((prev) =>
+          prev.threadId === threadId
+            ? mergeBackendBranches(prev, response.branches)
+            : prev,
+        );
+      } catch {
+        /* Keep live SSE branch state if optional lineage hydration fails */
+      }
+    },
+    [adminApiKey, runtimeMode],
+  );
+
   const handleSseEvent = useCallback((event: ControlTowerSseEvent) => {
+    setGraphStore((prev) => applySseEventToGraphStore(prev, event));
     setEventCount((count) => count + 1);
     if (event.thread_id) {
       setActiveThreadId(event.thread_id);
@@ -620,6 +657,9 @@ export function ControlTowerShell() {
         };
         setPendingHitl(payload);
         setErpReceipt(null);
+        if (event.thread_id && event.incident_id) {
+          void hydrateBranchesFromBackend(event.incident_id, event.thread_id);
+        }
         break;
       }
       case "fork_created":
@@ -658,16 +698,21 @@ export function ControlTowerShell() {
         setHitlSubmitting(false);
         setHitlError(null);
         setNodeStatuses((prev) => ({ ...prev, erp_executor: "completed" }));
-        const receipt: ErpExecutionReceipt = event.receipt ?? {
-          idempotency_key: event.idempotency_key ?? "",
-          applied: !event.already_executed,
-          already_executed: Boolean(event.already_executed),
-          rows_affected: event.rows_affected ?? 0,
-          diff_sha256: event.diff_sha256 ?? "",
-          legal_notice_sha256: event.legal_notice_sha256 ?? "",
-          selected_plan: "COMMITTED",
-          executed_by: "operator",
-          executed_at: event.timestamp_utc,
+        const rawReceipt = event.receipt;
+        const receipt: ErpExecutionReceipt = {
+          idempotency_key:
+            rawReceipt?.idempotency_key ?? event.idempotency_key ?? "",
+          applied: rawReceipt?.applied ?? !event.already_executed,
+          already_executed:
+            rawReceipt?.already_executed ?? Boolean(event.already_executed),
+          rows_affected:
+            rawReceipt?.rows_affected ?? event.rows_affected ?? 0,
+          diff_sha256: rawReceipt?.diff_sha256 ?? event.diff_sha256 ?? "",
+          legal_notice_sha256:
+            rawReceipt?.legal_notice_sha256 ?? event.legal_notice_sha256 ?? "",
+          selected_plan: rawReceipt?.selected_plan ?? "COMMITTED",
+          executed_by: rawReceipt?.executed_by ?? "operator",
+          executed_at: rawReceipt?.executed_at ?? event.timestamp_utc,
         };
         setErpReceipt(receipt);
         break;
@@ -687,6 +732,9 @@ export function ControlTowerShell() {
             prev === "interrupted" || prev === "error" ? prev : "completed",
           );
         }
+        if (event.thread_id && event.incident_id) {
+          void hydrateBranchesFromBackend(event.incident_id, event.thread_id);
+        }
         break;
       case "error": {
         const errText = `${event.error_type ?? event.code ?? "ERROR"}: ${event.message}`;
@@ -699,7 +747,7 @@ export function ControlTowerShell() {
       default:
         break;
     }
-  }, []);
+  }, [hydrateBranchesFromBackend]);
 
   const launchScenarioStream = useCallback(() => {
     setDisruptionsOpen(false);
@@ -718,6 +766,7 @@ export function ControlTowerShell() {
     setHitlOutcome(null);
     setHitlError(null);
     setHitlSubmitting(false);
+    setGraphStore(createInitialGraphStore(selectedScenario.incidentId));
     setEventCount(0);
     setIsPlayingCascade(false);
 
@@ -1371,9 +1420,9 @@ export function ControlTowerShell() {
             <div className="flex-1 min-h-0 overflow-y-auto">
               {activeTab === "graph" ? (
                 <AgentGraphPanel
-                  nodeStatuses={nodeStatuses}
-                  activeBranchId={activeBranchId}
-                  eventCount={eventCount}
+                  graphStore={graphStore}
+                  onSelectBranch={handleSelectBranch}
+                  onJumpToTab={(tab) => updateUrlParams({ tab })}
                 />
               ) : null}
 
