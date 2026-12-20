@@ -22,6 +22,7 @@ import {
 import {
   CACHED_CHECKPOINT_LABEL,
   DEFAULT_BRANCH_ID,
+  FROZEN_CHECKPOINT_NODES,
   formatCostDelta,
   formatDurationBadge,
   formatTokenBadge,
@@ -46,6 +47,9 @@ export interface AgentGraphPanelProps {
 }
 
 const NODE_META = new Map(GRAPH_PIPELINE_NODES.map((n) => [n.id, n]));
+const SHARED_PREFIX_NODE_SET: ReadonlySet<GraphNodeId> = new Set(
+  FROZEN_CHECKPOINT_NODES,
+);
 
 function statusTextClass(status: string): string {
   switch (status) {
@@ -336,12 +340,22 @@ export function AgentGraphPanel({
   const baselineBranch = graphStore.branches[DEFAULT_BRANCH_ID];
   const isFork = activeBranch.branchId !== DEFAULT_BRANCH_ID;
 
-  /* Keep selection aligned when switching branches if a shared node was selected */
-  useEffect(() => {
-    if (selectedNode && !graphStore.branches[selectedNode.branchId]) {
-      setSelectedNode(null);
+  /* Shared prefix nodes exist once in the canvas, so keep them aligned to the active branch. */
+  const effectiveSelectedNode = useMemo<SelectedNodeRef | null>(() => {
+    if (!selectedNode) {
+      return null;
     }
-  }, [graphStore.branches, selectedNode]);
+    if (SHARED_PREFIX_NODE_SET.has(selectedNode.nodeId)) {
+      return {
+        branchId: graphStore.activeBranchId,
+        nodeId: selectedNode.nodeId,
+      };
+    }
+    if (!graphStore.branches[selectedNode.branchId]) {
+      return null;
+    }
+    return selectedNode;
+  }, [graphStore.activeBranchId, graphStore.branches, selectedNode]);
 
   useEffect(() => {
     if (!expanded) {
@@ -358,8 +372,8 @@ export function AgentGraphPanel({
   }, [expanded]);
 
   const layout = useMemo(
-    () => buildGitBranchFlowLayout(graphStore, selectedNode),
-    [graphStore, selectedNode],
+    () => buildGitBranchFlowLayout(graphStore, effectiveSelectedNode),
+    [graphStore, effectiveSelectedNode],
   );
 
   const activeTotalMs = useMemo(
@@ -387,8 +401,8 @@ export function AgentGraphPanel({
   );
 
   const inspectedBranch =
-    selectedNode && graphStore.branches[selectedNode.branchId]
-      ? graphStore.branches[selectedNode.branchId]!
+    effectiveSelectedNode && graphStore.branches[effectiveSelectedNode.branchId]
+      ? graphStore.branches[effectiveSelectedNode.branchId]!
       : activeBranch;
 
   const branchStrip = (
@@ -518,10 +532,10 @@ export function AgentGraphPanel({
       </div>
 
       {/* Click-to-inspect Node Drawer */}
-      {selectedNode ? (
+      {effectiveSelectedNode ? (
         <NodeInspector
           branch={inspectedBranch}
-          nodeId={selectedNode.nodeId}
+          nodeId={effectiveSelectedNode.nodeId}
           onClose={() => setSelectedNode(null)}
           onJumpToTab={onJumpToTab}
         />
@@ -585,10 +599,10 @@ export function AgentGraphPanel({
                 </ReactFlowProvider>
               </div>
               <aside className="p-md overflow-y-auto bg-paper flex flex-col gap-sm">
-                {selectedNode ? (
+                {effectiveSelectedNode ? (
                   <NodeInspector
                     branch={inspectedBranch}
-                    nodeId={selectedNode.nodeId}
+                    nodeId={effectiveSelectedNode.nodeId}
                     onClose={() => setSelectedNode(null)}
                     onJumpToTab={(tab) => {
                       setExpanded(false);

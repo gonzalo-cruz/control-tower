@@ -411,7 +411,8 @@ function cloneFrozenPrefixFromParent(
       nodeId,
       status: "cached",
       durationMs: 0,
-      originalDurationMs: prev?.durationMs ?? prev?.originalDurationMs ?? null,
+      originalDurationMs:
+        prev?.originalDurationMs ?? (prev?.cached ? null : (prev?.durationMs ?? null)),
       cached: true,
       cachedLabel: CACHED_CHECKPOINT_LABEL,
       promptTokens: 0,

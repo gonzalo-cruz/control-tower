@@ -249,7 +249,9 @@ test("multi-branch Git forks (v1 -> fork-1 -> fork-2) freeze SQL/RAG at 0 ms and
     "0 ms · CACHED CHECKPOINT",
   );
   assert.equal(store.branches["fork-2"].nodes.impact_sql_agent.cached, true);
+  assert.equal(store.branches["fork-2"].nodes.impact_sql_agent.originalDurationMs, 143.5);
   assert.equal(store.branches["fork-2"].nodes.contracts_rag_agent.cached, true);
+  assert.equal(store.branches["fork-2"].nodes.contracts_rag_agent.originalDurationMs, 185.2);
 
   // Branch switching isolation
   store = stateMod.selectBranch(store, "v1");
