@@ -27,3 +27,11 @@ uv run pytest -q tests/evals/test_gate_proven_red.py
 
 echo "== verify: tests (e2e-first) =="
 uv run pytest -q
+
+if [ -f web/package.json ] && [ -d web/tests ]; then
+  echo "== verify: web SSE-sync contract tests & typecheck =="
+  if [ ! -d web/node_modules ]; then
+    (cd web && npm ci --prefer-offline --no-audit --no-fund)
+  fi
+  (cd web && node --test tests/*.test.mjs && npm run typecheck)
+fi

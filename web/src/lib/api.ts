@@ -1,5 +1,6 @@
 import type {
   ApiHealthResponse,
+  BranchListResponseApi,
   ControlTowerSseEvent,
   LakehouseHealthResponse,
   NetworkTelemetryResponse,
@@ -111,9 +112,23 @@ export function getContractPageImageUrl(pdfId: string, pageNumber: number): stri
   return `${getApiBaseUrl()}/contracts/${safePdf}/page/${pageNumber}`;
 }
 
+export function fetchIncidentBranches(
+  incidentId: string,
+  threadId: string,
+  adminApiKey?: string,
+  signal?: AbortSignal,
+): Promise<BranchListResponseApi> {
+  return fetchJson<BranchListResponseApi>(
+    `/incidents/${encodeURIComponent(incidentId)}/branches/${encodeURIComponent(threadId)}`,
+    { adminApiKey, signal },
+  );
+}
+
 export function openScenarioSseStream(params: {
-  scenarioId: ScenarioId;
+  scenarioId?: ScenarioId;
   incidentId: string;
+  threadId?: string;
+  branchId?: string;
   mode: "replay" | "live";
   threadId?: string;
   adminApiKey?: string;
@@ -128,14 +143,15 @@ export function openScenarioSseStream(params: {
     `thread-${params.incidentId}-${Date.now().toString(36)}-${Math.random()
       .toString(36)
       .slice(2, 6)}`;
+  const body: Record<string, unknown> = {
+    thread_id: uniqueThreadId,
+    branch_id: params.branchId ?? "v1",
+  };
 
   return streamControlTowerEvents({
     url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/run`,
     method: "POST",
-    body: {
-      thread_id: uniqueThreadId,
-      branch_id: "v1",
-    },
+    body,
     adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
     signal: params.signal,
     onOpen: params.onOpen,
@@ -149,7 +165,9 @@ export function openTimeTravelForkStream(params: {
   incidentId: string;
   threadId: string;
   parentBranchId?: string;
+  branchId?: string;
   nlConstraint?: string;
+  pendingNlConstraints?: string[];
   structuredUnlockAction?: StructuredUnlockActionPayload;
   unlockWaiverId?: string;
   forkReason?: string;
@@ -167,8 +185,14 @@ export function openTimeTravelForkStream(params: {
     thread_id: params.threadId,
     parent_branch_id: params.parentBranchId ?? "v1",
   };
+  if (params.branchId) {
+    body.branch_id = params.branchId;
+  }
   if (params.nlConstraint) {
     body.nl_command = params.nlConstraint;
+  }
+  if (params.pendingNlConstraints && params.pendingNlConstraints.length > 0) {
+    body.pending_nl_constraints = params.pendingNlConstraints;
   }
   if (params.structuredUnlockAction) {
     const action: Record<string, string> = {

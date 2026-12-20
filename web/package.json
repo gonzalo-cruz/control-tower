@@ -19,6 +19,7 @@
     "@deck.gl/geo-layers": "^9.4.2",
     "@deck.gl/layers": "^9.4.2",
     "@deck.gl/mapbox": "^9.4.2",
+    "@xyflow/react": "^13.1.0",
     "maplibre-gl": "^6.23.0",
     "next": "^15.3.3",
     "react": "^19.1.0",
