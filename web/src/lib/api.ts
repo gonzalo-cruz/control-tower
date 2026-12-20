@@ -1,0 +1,186 @@
+import type {
+  ApiHealthResponse,
+  ControlTowerSseEvent,
+  LakehouseHealthResponse,
+  NetworkTelemetryResponse,
+  ScenarioId,
+} from "@/types/control-tower";
+import { streamControlTowerEvents } from "@/lib/sse";
+
+const DEFAULT_API_BASE = "http://localhost:8000";
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
+  return (configured && configured.length > 0 ? configured : DEFAULT_API_BASE).replace(
+    /\/+$/,
+    "",
+  );
+}
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(`API HTTP ${status}: ${detail}`);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function fetchJson<T>(
+  path: string,
+  options?: {
+    method?: "GET" | "POST";
+    body?: unknown;
+    adminApiKey?: string;
+    signal?: AbortSignal;
+  },
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+  if (options?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (options?.adminApiKey) {
+    headers["X-Admin-Key"] = options.adminApiKey;
+  }
+
+  const response = await fetch(`${getApiBaseUrl()}${path}`, {
+    method: options?.method ?? "GET",
+    headers,
+    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options?.signal,
+    cache: "no-store",
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => response.statusText);
+    throw new ApiClientError(response.status, detail || response.statusText);
+  }
+
+  return (await response.json()) as T;
+}
+
+export interface ApiRequestOptions {
+  signal?: AbortSignal;
+  adminApiKey?: string;
+}
+
+function normalizeRequestOptions(
+  input?: AbortSignal | ApiRequestOptions,
+): ApiRequestOptions {
+  if (!input) {
+    return {};
+  }
+  if (typeof AbortSignal !== "undefined" && input instanceof AbortSignal) {
+    return { signal: input };
+  }
+  return input as ApiRequestOptions;
+}
+
+export function fetchApiHealth(signal?: AbortSignal): Promise<ApiHealthResponse> {
+  return fetchJson<ApiHealthResponse>("/health", { signal });
+}
+
+export function fetchLakehouseHealth(
+  options?: AbortSignal | ApiRequestOptions,
+): Promise<LakehouseHealthResponse> {
+  const { signal, adminApiKey } = normalizeRequestOptions(options);
+  return fetchJson<LakehouseHealthResponse>("/lakehouse/health", {
+    signal,
+    adminApiKey,
+  });
+}
+
+export function fetchNetworkTelemetry(
+  options?: AbortSignal | ApiRequestOptions,
+): Promise<NetworkTelemetryResponse> {
+  const { signal, adminApiKey } = normalizeRequestOptions(options);
+  return fetchJson<NetworkTelemetryResponse>("/network/telemetry", {
+    signal,
+    adminApiKey,
+  });
+}
+
+export function getContractPageImageUrl(pdfId: string, pageNumber: number): string {
+  const safePdf = encodeURIComponent(pdfId);
+  return `${getApiBaseUrl()}/contracts/${safePdf}/page/${pageNumber}`;
+}
+
+export function openScenarioSseStream(params: {
+  scenarioId: ScenarioId;
+  incidentId: string;
+  mode: "replay" | "live";
+  threadId?: string;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+  onOpen?: () => void;
+  onEvent: (event: ControlTowerSseEvent) => void;
+  onError?: (error: Error) => void;
+  onComplete?: () => void;
+}) {
+  const uniqueThreadId =
+    params.threadId ??
+    `thread-${params.incidentId}-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+
+  return streamControlTowerEvents({
+    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/run`,
+    method: "POST",
+    body: {
+      thread_id: uniqueThreadId,
+      branch_id: "v1",
+    },
+    adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
+    signal: params.signal,
+    onOpen: params.onOpen,
+    onEvent: params.onEvent,
+    onError: params.onError,
+    onComplete: params.onComplete,
+  });
+}
+
+export function openTimeTravelForkStream(params: {
+  incidentId: string;
+  threadId: string;
+  parentBranchId?: string;
+  nlConstraint?: string;
+  unlockWaiverId?: string;
+  mode: "replay" | "live";
+  adminApiKey?: string;
+  signal?: AbortSignal;
+  onOpen?: () => void;
+  onEvent: (event: ControlTowerSseEvent) => void;
+  onError?: (error: Error) => void;
+  onComplete?: () => void;
+}) {
+  const body: Record<string, unknown> = {
+    thread_id: params.threadId,
+    parent_branch_id: params.parentBranchId ?? "v1",
+  };
+  if (params.nlConstraint) {
+    body.nl_command = params.nlConstraint;
+  }
+  if (params.unlockWaiverId) {
+    body.structured_unlock_action = {
+      move_type: "APPLY_WAIVER",
+      unlock_id: params.unlockWaiverId,
+    };
+  }
+
+  return streamControlTowerEvents({
+    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/time-travel`,
+    method: "POST",
+    body,
+    adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
+    signal: params.signal,
+    onOpen: params.onOpen,
+    onEvent: params.onEvent,
+    onError: params.onError,
+    onComplete: params.onComplete,
+  });
+}

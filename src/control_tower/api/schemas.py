@@ -1,0 +1,479 @@
+"""Strict Pydantic request/response contracts for the Control Tower API."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from control_tower.evals.metrics import AblationRow, MetricResult
+from control_tower.graph.time_travel import BranchRecord
+from control_tower.lakehouse.health import (
+    DeltaTableState,
+    DeltaTransitionReport,
+    QuarantineImpactReport,
+)
+from control_tower.synthetic.generator import (
+    IncidentFamily,
+    IncidentSpec,
+    SplitName,
+)
+from control_tower.synthetic.network import NetworkEdge, Sku
+
+_FROZEN: ConfigDict = ConfigDict(frozen=True, extra="forbid")
+
+SplitFilter = Literal["dev", "golden", "all"]
+MoveType = Literal["APPLY_WAIVER", "INVOKE_FORCE_MAJEURE", "SPOT_CHARTER"]
+
+
+class RunIncidentRequest(BaseModel):
+    """Request body for starting a new baseline graph run (SSE)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: str | None = Field(default=None, min_length=1, max_length=128)
+    branch_id: str = Field(default="v1", min_length=1, max_length=64)
+    reference_time: datetime | None = None
+
+    @field_validator("thread_id", "branch_id")
+    @classmethod
+    def _strip_identifier(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("identifier must not be blank")
+        return cleaned
+
+
+class HitlResumeRequest(BaseModel):
+    """Operator decision resuming a paused ``interrupt()`` checkpoint (SSE)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["APPROVED", "REJECTED"]
+    actor: str = Field(default="operator", min_length=1, max_length=120)
+    notes: str = Field(default="", max_length=2000)
+    selected_plan_id: str | None = Field(default=None, min_length=1)
+    idempotency_key_override: str | None = Field(default=None, min_length=1)
+    branch_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("decision", mode="before")
+    @classmethod
+    def _normalize_decision(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("actor")
+    @classmethod
+    def _normalize_actor(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("actor must not be blank")
+        return cleaned
+
+    @field_validator("selected_plan_id", "idempotency_key_override", "branch_id")
+    @classmethod
+    def _strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("optional identifier must not be blank")
+        return cleaned
+
+
+class StructuredUnlockAction(BaseModel):
+    """Structured one-click Unlock Move action passed to a Time-Travel fork."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    move_type: MoveType
+    unlock_id: str | None = Field(default=None, min_length=1)
+    clause_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _require_target(self) -> StructuredUnlockAction:
+        if self.unlock_id is None and self.clause_id is None:
+            raise ValueError("structured unlock action requires unlock_id or clause_id")
+        return self
+
+
+class TimeTravelRequest(BaseModel):
+    """Request body creating an immutable ``evidence_join`` fork (SSE)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: str = Field(min_length=1, max_length=128)
+    branch_id: str | None = Field(default=None, min_length=1, max_length=64)
+    parent_branch_id: str = Field(default="v1", min_length=1, max_length=64)
+    nl_command: str | None = Field(default=None, max_length=2000)
+    pending_nl_constraints: tuple[str, ...] = ()
+    structured_unlock_action: StructuredUnlockAction | None = None
+    fork_reason: str | None = Field(default=None, max_length=500)
+    inherit_nl_constraints: bool = False
+
+    @field_validator("thread_id", "branch_id", "parent_branch_id")
+    @classmethod
+    def _strip_non_empty(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("identifier must not be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _require_fork_input(self) -> TimeTravelRequest:
+        nl_items = tuple(
+            item.strip() for item in self.pending_nl_constraints if item.strip()
+        )
+        command = self.nl_command.strip() if self.nl_command else ""
+        if command and command not in nl_items:
+            nl_items = (command, *nl_items)
+        has_structured = self.structured_unlock_action is not None
+        if not nl_items and not has_structured and not self.inherit_nl_constraints:
+            raise ValueError(
+                "time-travel requires pending_nl_constraints, nl_command, "
+                "structured_unlock_action or inherit_nl_constraints=True"
+            )
+        return self.model_copy(update={"pending_nl_constraints": nl_items})
+
+
+class IncidentSummary(BaseModel):
+    """Compact incident list row for the theatre injector."""
+
+    model_config = _FROZEN
+
+    incident_id: str
+    scenario_code: str | None = None
+    family: IncidentFamily
+    split: SplitName
+    family_index: int = Field(ge=1, le=9)
+    title: str
+    description: str
+    severity: Literal["low", "medium", "high", "critical"]
+    start_bucket: int = Field(ge=0)
+    duration_hours: int = Field(gt=0)
+    capacity_loss_pct: float = Field(ge=0.0, le=100.0)
+    disrupted_node_ids: tuple[str, ...] = ()
+    disrupted_edge_ids: tuple[str, ...] = ()
+    disrupted_modes: tuple[str, ...] = ()
+    feature_tags: tuple[str, ...] = ()
+
+    @classmethod
+    def from_spec(cls, incident: IncidentSpec) -> IncidentSummary:
+        """Project a full generated ``IncidentSpec`` into a list summary."""
+        return cls(
+            incident_id=incident.incident_id,
+            scenario_code=incident.scenario_code,
+            family=incident.family,
+            split=incident.split,
+            family_index=incident.family_index,
+            title=incident.title,
+            description=incident.description,
+            severity=incident.severity,
+            start_bucket=incident.start_bucket,
+            duration_hours=incident.duration_hours,
+            capacity_loss_pct=incident.capacity_loss_pct,
+            disrupted_node_ids=incident.disrupted_node_ids,
+            disrupted_edge_ids=incident.disrupted_edge_ids,
+            disrupted_modes=incident.disrupted_modes,
+            feature_tags=incident.feature_tags,
+        )
+
+
+class IncidentListResponse(BaseModel):
+    """Filtered synthetic incident catalogue metadata."""
+
+    model_config = _FROZEN
+
+    split: SplitFilter
+    seed: int
+    count: int = Field(ge=0)
+    counts_by_split: dict[str, int]
+    counts_by_family: dict[str, int]
+    incidents: tuple[IncidentSummary, ...]
+
+
+class NetworkBounds(BaseModel):
+    """Iberian Peninsula geographic bounds for the 2.5D theatre."""
+
+    model_config = _FROZEN
+
+    min_latitude: float
+    max_latitude: float
+    min_longitude: float
+    max_longitude: float
+
+
+class NetworkNodeView(BaseModel):
+    """Unified node view covering terminals, hubs and B2B customers."""
+
+    model_config = _FROZEN
+
+    node_id: str
+    node_type: Literal["terminal", "hub", "customer"]
+    name: str
+    city: str
+    province: str
+    latitude: float
+    longitude: float
+    tier: str | None = None
+    sla_penalty_eur_per_hour: float | None = None
+    stoppage_cliff_eur: float | None = None
+    stoppage_threshold_hours: int | None = None
+    served_sku_ids: tuple[str, ...] = ()
+    nominal_daily_demand_t: float | None = None
+
+
+class NetworkResponse(BaseModel):
+    """Full Iberian network topology, SKUs and multimodal edges."""
+
+    model_config = _FROZEN
+
+    nodes: tuple[NetworkNodeView, ...]
+    edges: tuple[NetworkEdge, ...]
+    skus: tuple[Sku, ...]
+    bounds: NetworkBounds
+    counts: dict[str, int]
+
+
+class OsrmRouteView(BaseModel):
+    """Real OSRM motorway polyline for Deck.gl TripsLayer convoy routing."""
+
+    model_config = _FROZEN
+
+    route_id: str
+    source_node_id: str
+    target_node_id: str
+    corridor: str
+    distance_km: float = Field(gt=0.0)
+    duration_hours: float = Field(gt=0.0)
+    coordinates: tuple[tuple[float, float], ...] = Field(min_length=2)
+
+
+class NodeWeatherView(BaseModel):
+    """Open-Meteo marine and wind telemetry observation at an Iberian node."""
+
+    model_config = _FROZEN
+
+    node_id: str
+    wave_height_m: float | None = None
+    wind_gusts_kmh: float | None = None
+    wind_speed_kmh: float | None = None
+    temperature_c: float | None = None
+    precipitation_mm: float | None = None
+    storm_alert: bool = False
+
+
+class DgtIncidentPinView(BaseModel):
+    """Geocoded DGT DATEX II highway incident pin for the 2.5D theatre."""
+
+    model_config = _FROZEN
+
+    incident_id: str
+    road_name: str
+    corridor_id: str
+    latitude: float
+    longitude: float
+    province: str | None = None
+    municipality: str | None = None
+    cause_type: str | None = None
+    alert_level: Literal["NEGRO", "ROJO", "NARANJA", "AMARILLO", "BLANCO"]
+    is_closure: bool
+    is_full_closure: bool
+    force_majeure_eligible: bool
+    telemetry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class NodeInventoryBaselineView(BaseModel):
+    """Baseline ERP stock height for Deck.gl 3D ColumnLayer at each node."""
+
+    model_config = _FROZEN
+
+    node_id: str
+    total_tonnes: float = Field(ge=0.0)
+    capacity_tonnes: float = Field(gt=0.0)
+    by_sku_tonnes: dict[str, float]
+
+
+class GeospatialTelemetryProvenance(BaseModel):
+    """SHA-256 provenance digests for geospatial map layers."""
+
+    model_config = _FROZEN
+
+    mode: Literal["live", "snapshot"]
+    osrm_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    open_meteo_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    dgt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class GeospatialThresholds(BaseModel):
+    """Domain-authoritative marine and wind alert thresholds for map layers."""
+
+    model_config = _FROZEN
+
+    wave_storm_m: float = Field(gt=0.0)
+    wave_swell_warn_m: float = Field(gt=0.0)
+    wind_gust_storm_kmh: float = Field(gt=0.0)
+
+
+class NetworkTelemetryResponse(BaseModel):
+    """Real OSRM routes, Open-Meteo marine/wind, DGT pins and 8-node inventory."""
+
+    model_config = _FROZEN
+
+    osrm_routes: tuple[OsrmRouteView, ...]
+    marine_weather: tuple[NodeWeatherView, ...]
+    dgt_incidents: tuple[DgtIncidentPinView, ...]
+    dgt_total_count: int = Field(ge=0)
+    dgt_force_majeure_count: int = Field(ge=0)
+    node_inventories: tuple[NodeInventoryBaselineView, ...]
+    thresholds: GeospatialThresholds
+    provenance: GeospatialTelemetryProvenance
+
+
+class HealthResponse(BaseModel):
+    """Public liveness payload (never exposes secrets)."""
+
+    model_config = _FROZEN
+
+    status: Literal["ok"] = "ok"
+    service: str = "control-tower-api"
+    version: str = "2.0.0"
+    app_mode: Literal["replay", "live"]
+    external_feeds_mode: Literal["live", "snapshot"]
+    decision_engine: Literal["jev", "llm", "deterministic"]
+    effective_decision_engine: Literal["jev", "llm", "deterministic"]
+    live_admin_key_required: bool
+
+
+class LakehouseDeltaDiffResponse(BaseModel):
+    """Delta ``_delta_log`` ``v0..v2`` diffs plus quarantine counterfactual."""
+
+    model_config = _FROZEN
+
+    schema_version: str = "1.0"
+    bronze_dir: str
+    versions: tuple[int, ...]
+    latest_version: int | None
+    tables: tuple[DeltaTableState, ...]
+    transitions: tuple[DeltaTransitionReport, ...]
+    quarantine: QuarantineImpactReport
+    healthy: bool
+
+
+class ContractClauseBox(BaseModel):
+    """Bbox-grounded clause rectangle on a rendered contract PDF page."""
+
+    model_config = _FROZEN
+
+    clause_id: str
+    section_title: str
+    bbox_json: tuple[float, float, float, float]
+    pixel_bbox: tuple[int, int, int, int]
+    verbatim_quote: str
+
+
+class ContractPageMetadata(BaseModel):
+    """Rendered PNG geometry + clause bbox anchors for one PDF page."""
+
+    model_config = _FROZEN
+
+    pdf_id: str
+    filename: str
+    doc_type: str | None = None
+    entity_id: str | None = None
+    page_number: int = Field(ge=1)
+    page_count: int | None = Field(default=None, ge=1)
+    dpi: int = Field(gt=0)
+    width_pt: float = Field(gt=0.0)
+    height_pt: float = Field(gt=0.0)
+    width_px: int = Field(gt=0)
+    height_px: int = Field(gt=0)
+    pdf_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    image_url: str
+    metadata_url: str
+    clauses: tuple[ContractClauseBox, ...] = ()
+
+
+class HitlPayloadResponse(BaseModel):
+    """Current pending HITL interrupt payload for a thread/branch."""
+
+    model_config = _FROZEN
+
+    incident_id: str
+    thread_id: str
+    branch_id: str
+    checkpoint_id: str | None = None
+    next_nodes: tuple[str, ...] = ()
+    payload: dict[str, Any]
+
+
+class ThreadStateResponse(BaseModel):
+    """Latest checkpoint state + branch lineage for one incident thread."""
+
+    model_config = _FROZEN
+
+    incident_id: str | None = None
+    thread_id: str
+    branch_id: str | None = None
+    checkpoint_id: str | None = None
+    next_nodes: tuple[str, ...] = ()
+    pending_interrupts: tuple[dict[str, Any], ...] = ()
+    branches: tuple[BranchRecord, ...] = ()
+    state: dict[str, Any]
+
+
+class BranchListResponse(BaseModel):
+    """Immutable branch records for one incident thread."""
+
+    model_config = _FROZEN
+
+    thread_id: str
+    branches: tuple[BranchRecord, ...]
+
+
+class AblationResponse(BaseModel):
+    """System 1 (Jev) vs System 2 (DeepSeek) ablation artifact for a split."""
+
+    model_config = _FROZEN
+
+    split: Literal["dev", "golden"]
+    available: bool
+    source_path: str
+    generated_at: datetime | None = None
+    rows: tuple[AblationRow, ...] = ()
+    metrics: tuple[MetricResult, ...] = ()
+    all_passed: bool | None = None
+
+
+__all__ = [
+    "AblationResponse",
+    "BranchListResponse",
+    "ContractClauseBox",
+    "ContractPageMetadata",
+    "DgtIncidentPinView",
+    "GeospatialTelemetryProvenance",
+    "GeospatialThresholds",
+    "HealthResponse",
+    "HitlPayloadResponse",
+    "HitlResumeRequest",
+    "IncidentListResponse",
+    "IncidentSummary",
+    "LakehouseDeltaDiffResponse",
+    "NetworkBounds",
+    "NetworkNodeView",
+    "NetworkResponse",
+    "NetworkTelemetryResponse",
+    "NodeInventoryBaselineView",
+    "NodeWeatherView",
+    "OsrmRouteView",
+    "RunIncidentRequest",
+    "StructuredUnlockAction",
+    "ThreadStateResponse",
+    "TimeTravelRequest",
+]

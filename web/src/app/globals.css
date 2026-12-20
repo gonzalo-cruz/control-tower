@@ -1,0 +1,316 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Rim-Obsidian (custom derived from Rim)
+ * nav: 44px Command Rail with 5 Iberian feeds · signature: 2.5D Iberian Theatre + Scale-Jump Bleed HUD + L-tick instruments · states: loading, empty, error, ready
+ * axes: dark/grotesk-sans/cool-obsidian-amber · posture: committed · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P9 H9 E9 S8 R9 V9 · weakest: S, anchored asymmetric 62/38 hairline grid with L-tick telemetry instruments and 4 explicit data states */
+@import "../styles/tokens.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  overflow-x: clip;
+}
+
+html {
+  scrollbar-color: var(--color-rule-2) var(--color-paper);
+  scroll-padding-top: var(--height-rail);
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: var(--text-md);
+  font-weight: 400;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  caret-color: var(--color-accent);
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-accent) 32%, transparent);
+  color: var(--color-ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+a {
+  color: inherit;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  font-synthesis: none;
+  letter-spacing: var(--tracking-display);
+  line-height: 1.1;
+  overflow-wrap: break-word;
+  min-width: 0;
+  text-wrap: balance;
+  color: var(--color-ink);
+}
+
+p {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+img,
+video {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+svg {
+  display: block;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+.ct-measure {
+  font-family: var(--font-outlier);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}
+
+.ct-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@layer components {
+  /* Rim-derived 10px L-shaped corner ticks framing focal instruments */
+  .ct-ticks {
+    position: relative;
+  }
+
+  .ct-ticks::before,
+  .ct-ticks::after {
+    content: "";
+    position: absolute;
+    width: var(--tick-size);
+    height: var(--tick-size);
+    border: 0 solid var(--color-muted-2);
+    pointer-events: none;
+    z-index: var(--z-raised);
+  }
+
+  .ct-ticks::before {
+    top: -1px;
+    left: -1px;
+    border-width: 1px 0 0 1px;
+  }
+
+  .ct-ticks::after {
+    right: -1px;
+    bottom: -1px;
+    border-width: 0 1px 1px 0;
+  }
+}
+
+/* Eight-state control primitives (Hallmark Floor + interaction-and-states) */
+.ct-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  min-height: var(--height-control);
+  padding: 0 var(--space-sm);
+  border: var(--rule-hair) solid var(--color-rule-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-paper-2);
+  color: var(--color-ink);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  position: relative;
+  transition: background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-micro) var(--ease-out);
+}
+
+.ct-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+@media (hover: hover) {
+  .ct-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--color-paper-3);
+    border-color: var(--color-muted);
+  }
+}
+
+.ct-btn:active:not(:disabled):not([aria-disabled="true"]) {
+  transform: translateY(1px);
+}
+
+.ct-btn:disabled,
+.ct-btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ct-btn--primary {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-ink);
+}
+
+@media (hover: hover) {
+  .ct-btn--primary:hover:not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--color-focus);
+    border-color: var(--color-focus);
+    color: var(--color-accent-ink);
+  }
+}
+
+.ct-btn--ghost {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--color-ink-2);
+}
+
+@media (hover: hover) {
+  .ct-btn--ghost:hover:not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--color-paper-2);
+    border-color: var(--color-rule);
+    color: var(--color-ink);
+  }
+}
+
+.ct-btn--danger {
+  background-color: transparent;
+  border-color: var(--color-error);
+  color: var(--color-error);
+}
+
+@media (hover: hover) {
+  .ct-btn--danger:hover:not(:disabled):not([aria-disabled="true"]) {
+    background-color: var(--color-error-soft);
+    border-color: var(--color-error);
+    color: var(--color-ink);
+  }
+}
+
+.ct-input {
+  width: 100%;
+  min-height: var(--height-control);
+  padding: 0 var(--space-sm);
+  border: var(--rule-hair) solid var(--color-muted-2);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-paper-3);
+  color: var(--color-ink);
+  font-size: var(--text-sm);
+  line-height: 1.3;
+  outline: 2px solid transparent;
+  outline-offset: -3px;
+  transition: background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out);
+}
+
+.ct-input::placeholder {
+  color: var(--color-muted-2);
+}
+
+@media (hover: hover) {
+  .ct-input:hover:not(:disabled) {
+    background-color: var(--color-paper-2);
+  }
+}
+
+.ct-input:focus-visible {
+  outline-color: var(--color-focus);
+  border-color: var(--color-ink-2);
+}
+
+.ct-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ct-input[aria-invalid="true"] {
+  border-color: var(--color-error);
+}
+
+/* Loading skeleton pulse (respects prefers-reduced-motion) */
+@keyframes ct-skeleton-sweep {
+  0% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0.45;
+  }
+}
+
+.ct-skeleton {
+  background-color: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
+  animation: ct-skeleton-sweep 1.6s var(--ease-in-out) infinite;
+}
+
+@layer utilities {
+  .ct-grid-bg {
+    background-image: linear-gradient(
+        to right,
+        color-mix(in oklab, var(--color-rule) 42%, transparent) 1px,
+        transparent 1px
+      ),
+      linear-gradient(
+        to bottom,
+        color-mix(in oklab, var(--color-rule) 42%, transparent) 1px,
+        transparent 1px
+      );
+    background-size: 48px 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
