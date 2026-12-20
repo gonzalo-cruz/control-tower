@@ -20,7 +20,6 @@ import {
 } from "@/types/control-tower";
 import {
   fetchLakehouseHealth,
-  getApiBaseUrl,
   openScenarioSseStream,
   openTimeTravelForkStream,
 } from "@/lib/api";
@@ -28,6 +27,7 @@ import { buildFeedTickers } from "@/lib/feeds";
 import { CommandRail } from "@/components/shell/CommandRail";
 import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
+import { ForensicsWorkbench } from "@/components/workbench/ForensicsWorkbench";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
 const EUR_FORMATTER = new Intl.NumberFormat("en-IE", {
@@ -78,7 +78,6 @@ export function ControlTowerShell() {
   const [lakehouseHealth, setLakehouseHealth] =
     useState<LakehouseHealthResponse | null>(null);
   const [lakehouseState, setLakehouseState] = useState<DataRegionState>("loading");
-  const [lakehouseError, setLakehouseError] = useState<string | null>(null);
 
   /* Live SSE execution state */
   const streamHandleRef = useRef<{ cancel: () => void } | null>(null);
@@ -170,21 +169,15 @@ export function ControlTowerShell() {
 
   const loadLakehouseHealth = useCallback(async () => {
     setLakehouseState("loading");
-    setLakehouseError(null);
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 3500);
     try {
       const payload = await fetchLakehouseHealth(controller.signal);
       setLakehouseHealth(payload);
       setLakehouseState("ready");
-    } catch (err) {
+    } catch {
       setLakehouseHealth(null);
       setLakehouseState("error");
-      setLakehouseError(
-        err instanceof Error
-          ? `${err.message} (${getApiBaseUrl()}/lakehouse/health)`
-          : "Unable to query /lakehouse/health.",
-      );
     } finally {
       window.clearTimeout(timeout);
     }
@@ -869,140 +862,7 @@ export function ControlTowerShell() {
         </main>
       ) : (
         /* FORENSICS WORKBENCH VIEW (?view=workbench) */
-        <main
-          id="forensics-workbench-slot"
-          aria-label="Lakehouse and AgentOps Forensics Workbench"
-          className="flex-1 flex flex-col bg-paper"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-md px-md py-sm border-b border-rule bg-paper-2">
-            <div>
-              <h1 className="text-section font-medium text-ink">
-                Lakehouse & AgentOps Forensics
-              </h1>
-              <p className="text-xs text-muted mt-3xs">
-                Delta Lake _delta_log Time Travel (v0 to v2), Silver quarantine
-                counterfactuals, five Iberian feed hashes, MLflow ablation, and Chaos 6/6.
-              </p>
-            </div>
-            <CtButton
-              onClick={() => void loadLakehouseHealth()}
-              loading={lakehouseState === "loading"}
-            >
-              Reload feeds
-            </CtButton>
-          </div>
-
-          <section
-            aria-label="Five Iberian feeds provenance ledger"
-            className="border-b border-rule p-md"
-          >
-            <div className="flex items-center justify-between gap-sm mb-sm">
-              <h2 className="text-sm font-medium text-ink">
-                Iberian public telemetry ledger (SHA-256)
-              </h2>
-              <span className="ct-measure text-xs text-muted">
-                {getApiBaseUrl()}/lakehouse/health
-              </span>
-            </div>
-
-            <CtStateFrame
-              state={lakehouseState}
-              emptyTitle="No feed provenance loaded"
-              emptyDescription="Start the FastAPI backend to inspect live MITECO, Open-Meteo, OSRM, DGT DATEX II, and REData SHA-256 digests."
-              errorMessage={lakehouseError}
-              onRetry={() => void loadLakehouseHealth()}
-              loadingRows={5}
-            >
-              <div className="overflow-x-auto border-t border-b border-rule">
-                <table className="w-full border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-rule text-xs font-medium text-muted">
-                      <th className="py-xs pr-md font-medium">Feed</th>
-                      <th className="py-xs pr-md font-medium">Measurement</th>
-                      <th className="py-xs pr-md font-medium">Mode</th>
-                      <th className="py-xs pr-md font-medium">Status</th>
-                      <th className="py-xs pr-md font-medium">Snapshot SHA-256</th>
-                      <th className="py-xs font-medium text-right">
-                        Fetched (UTC)
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {feedTickers.map((feed) => (
-                      <tr
-                        key={feed.id}
-                        className="border-b border-rule-2 last:border-b-0"
-                      >
-                        <td className="py-xs pr-md text-sm font-medium text-ink">
-                          {feed.shortName}
-                        </td>
-                        <td
-                          className={`py-xs pr-md ct-measure text-xs ${
-                            feed.thresholdBreached ? "text-error" : "text-ink-2"
-                          }`}
-                        >
-                          {feed.valueDisplay} {feed.unitDisplay}
-                        </td>
-                        <td className="py-xs pr-md ct-measure text-xs text-accent-2">
-                          {feed.provenanceMode}
-                        </td>
-                        <td
-                          className={`py-xs pr-md ct-measure text-xs ${
-                            feed.status === "ok"
-                              ? "text-success"
-                              : feed.status === "offline"
-                                ? "text-muted"
-                                : "text-warn"
-                          }`}
-                        >
-                          {feed.status}
-                        </td>
-                        <td className="py-xs pr-md ct-measure text-xs text-muted">
-                          {feed.sha256Short ?? "—"}
-                        </td>
-                        <td className="py-xs ct-measure text-xs text-muted text-right">
-                          {feed.fetchedAtUtc ?? "—"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </CtStateFrame>
-          </section>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-rule flex-1">
-            <section className="p-md flex flex-col gap-xs">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-medium text-ink">
-                  Delta Lake _delta_log Time Travel (v0 to v2)
-                </h2>
-                <span className="ct-measure text-xs text-muted">
-                  /lakehouse/delta-diff
-                </span>
-              </div>
-              <p className="text-xs text-muted max-w-[58ch]">
-                Interactive VERSION AS OF Bronze diffs and Silver quarantine
-                counterfactual impact load from the lakehouse service.
-              </p>
-            </section>
-
-            <section className="p-md flex flex-col gap-xs">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-medium text-ink">
-                  MLflow 3 System 1 vs System 2 & Chaos 6/6
-                </h2>
-                <span className="ct-measure text-xs text-muted">
-                  /evals/ablation
-                </span>
-              </div>
-              <p className="text-xs text-muted max-w-[58ch]">
-                Calibrated Jev vs DeepSeek latency, cost, and Brier/ECE ablation
-                alongside the six-scenario Chaos resilience matrix.
-              </p>
-            </section>
-          </div>
-        </main>
+        <ForensicsWorkbench onReloadHealth={loadLakehouseHealth} />
       )}
     </div>
   );

@@ -78,6 +78,8 @@ export interface TableDiffSummaryApi {
   added_rows: number;
   removed_rows: number;
   changed_keys: string[];
+  added_samples?: Record<string, unknown>[];
+  removed_samples?: Record<string, unknown>[];
 }
 
 export interface DeltaTransitionReportApi {
@@ -103,6 +105,12 @@ export interface QuarantineImpactReportApi {
   total_quarantine_records: number;
   injected_expected_records: number;
   injected_quarantined_records: number;
+  injected_corrupt_expected?: number;
+  injected_corrupt_quarantined?: number;
+  malformed_xml_expected?: number;
+  malformed_xml_quarantined?: number;
+  injected_missing_records?: string[];
+  extra_quarantine_records?: number;
   coverage_pct: number;
   rejection_rule_counts: Record<string, number>;
   source_table_counts: Record<string, number>;
@@ -112,6 +120,136 @@ export interface QuarantineImpactReportApi {
   would_trigger_phantom_infeasible: boolean;
   prevented_misallocation_eur: number;
   healthy: boolean;
+}
+
+export interface LakehouseDeltaDiffResponse {
+  schema_version: string;
+  bronze_dir: string;
+  versions: number[];
+  latest_version: number | null;
+  tables: DeltaTableStateApi[];
+  transitions: DeltaTransitionReportApi[];
+  quarantine: QuarantineImpactReportApi;
+  healthy: boolean;
+}
+
+export interface QuarantineRecordRowApi {
+  quarantine_id: string;
+  source_table: string;
+  record_pk: string;
+  rejection_rule: string;
+  raw_payload_json: string;
+  detected_at: string | null;
+}
+
+export interface QuarantineRecordsResponse {
+  available: boolean;
+  total_count: number;
+  filtered_count: number;
+  returned_count: number;
+  source_table_counts: Record<string, number>;
+  rejection_rule_counts: Record<string, number>;
+  records: QuarantineRecordRowApi[];
+}
+
+export interface MedallionTableSummaryApi {
+  schema_name: "bronze" | "silver" | "gold";
+  table_name: string;
+  row_count: number;
+  latest_version: number | null;
+  log_file: string | null;
+}
+
+export interface MedallionLayerSummaryApi {
+  layer: "bronze" | "silver" | "gold";
+  engine: string;
+  available: boolean;
+  table_count: number;
+  total_rows: number;
+  tables: MedallionTableSummaryApi[];
+}
+
+export interface MedallionFlowResponse {
+  available: boolean;
+  bronze_dir: string;
+  warehouse_path: string;
+  delta_versions: number[];
+  latest_delta_version: number | null;
+  layers: MedallionLayerSummaryApi[];
+}
+
+export interface FeedFreshnessReportResponse {
+  reference_time: string;
+  max_age_hours: number;
+  feeds: FeedFreshnessApi[];
+  healthy: boolean;
+}
+
+export interface AblationRowApi {
+  engine: string;
+  display_name: string;
+  requested_engine: string;
+  effective_engines: string[];
+  decisions: number;
+  fallback_decisions: number;
+  gate_latency_p50_ms: number;
+  gate_latency_p95_ms: number;
+  cost_eur_per_100_incidents: number;
+  contradiction_f1: number;
+  contradiction_precision: number;
+  contradiction_recall: number;
+  escalation_tier_accuracy: number;
+  constraint_parser_accuracy: number;
+  brier_score: number;
+  ece: number;
+  calibration_samples: number;
+  parse_cases: number;
+  guardrail_cases: number;
+}
+
+export interface EvalMetricResultApi {
+  name: string;
+  value: number;
+  unit: string;
+  threshold: string;
+  passed: boolean;
+  details: Record<string, unknown>;
+}
+
+export interface AblationResponse {
+  split: "dev" | "golden";
+  available: boolean;
+  source_path: string;
+  generated_at: string | null;
+  rows: AblationRowApi[];
+  metrics: EvalMetricResultApi[];
+  all_passed: boolean | null;
+}
+
+export interface ChaosScenarioResultApi {
+  scenario_id: string;
+  title: string;
+  fault_injected: string;
+  acceptance: string;
+  status: "PASS" | "FAIL";
+  passed: boolean;
+  duration_ms: number;
+  summary: string;
+  evidence: Record<string, unknown>;
+  error: string | null;
+}
+
+export interface ChaosReportResponse {
+  schema_version: string;
+  generated_at: string;
+  seed: number;
+  requested_mode: string;
+  total: number;
+  passed: number;
+  failed: number;
+  all_passed: boolean;
+  duration_ms: number;
+  scenarios: ChaosScenarioResultApi[];
 }
 
 export interface LakehouseHealthResponse {

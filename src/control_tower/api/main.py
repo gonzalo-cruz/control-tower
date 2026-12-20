@@ -8,6 +8,7 @@ wrong keys return 403 (see :mod:`control_tower.api.security`).
 from __future__ import annotations
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from control_tower.config import Settings
 
@@ -41,6 +42,16 @@ def create_app(
             "ablation and chaos reports."
         ),
         version=API_VERSION,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Accept", "Content-Type", "X-Admin-Key"],
     )
     app.state.settings = resolved_settings
     app.state.runtime = resolved_runtime

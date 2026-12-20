@@ -522,6 +522,35 @@ def test_lakehouse_delta_diff_ablation_and_chaos(
     assert (
         client.get("/lakehouse/quarantine").json()["phantom_shortfall_tonnes"] == 450.0
     )
+    q_records = client.get("/lakehouse/quarantine/records", params={"limit": 50})
+    assert q_records.status_code == 200
+    q_payload = q_records.json()
+    assert q_payload["available"] is True
+    assert q_payload["total_count"] >= 8
+    assert q_payload["returned_count"] == len(q_payload["records"])
+    assert any(
+        row["rejection_rule"] == "negative_stock" for row in q_payload["records"]
+    )
+    filtered = client.get(
+        "/lakehouse/quarantine/records",
+        params={"rejection_rule": "negative_stock"},
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["filtered_count"] >= 1
+    assert all(
+        row["rejection_rule"] == "negative_stock" for row in filtered.json()["records"]
+    )
+    medallion = client.get("/lakehouse/medallion")
+    assert medallion.status_code == 200
+    m_payload = medallion.json()
+    assert m_payload["available"] is True
+    assert [layer["layer"] for layer in m_payload["layers"]] == [
+        "bronze",
+        "silver",
+        "gold",
+    ]
+    assert m_payload["latest_delta_version"] == 2
+    assert all(layer["table_count"] > 0 for layer in m_payload["layers"])
     health = client.get("/lakehouse/health")
     assert health.status_code == 200
     assert health.json()["healthy"] is True

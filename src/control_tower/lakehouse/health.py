@@ -173,6 +173,61 @@ class QuarantineImpactReport(_FrozenModel):
     healthy: bool
 
 
+class QuarantineRecordRow(_FrozenModel):
+    """One row from ``silver.quarantine_records`` for forensic inspection."""
+
+    quarantine_id: str
+    source_table: str
+    record_pk: str
+    rejection_rule: str
+    raw_payload_json: str
+    detected_at: datetime | None = None
+
+
+class QuarantineRecordsReport(_FrozenModel):
+    """Filtered slice of ``silver.quarantine_records`` with totals."""
+
+    available: bool
+    total_count: int
+    filtered_count: int
+    returned_count: int
+    source_table_counts: dict[str, int]
+    rejection_rule_counts: dict[str, int]
+    records: tuple[QuarantineRecordRow, ...]
+
+
+class MedallionTableSummary(_FrozenModel):
+    """Row-count summary for one table in a Medallion layer."""
+
+    schema_name: Literal["bronze", "silver", "gold"]
+    table_name: str
+    row_count: int
+    latest_version: int | None = None
+    log_file: str | None = None
+
+
+class MedallionLayerSummary(_FrozenModel):
+    """Aggregated table and row counts for Bronze, Silver or Gold."""
+
+    layer: Literal["bronze", "silver", "gold"]
+    engine: str
+    available: bool
+    table_count: int
+    total_rows: int
+    tables: tuple[MedallionTableSummary, ...]
+
+
+class MedallionFlowReport(_FrozenModel):
+    """Real Medallion Bronze -> Silver -> Gold layer flow and table counts."""
+
+    available: bool
+    bronze_dir: str
+    warehouse_path: str
+    delta_versions: tuple[int, ...]
+    latest_delta_version: int | None
+    layers: tuple[MedallionLayerSummary, ...]
+
+
 class LakehouseHealthReport(_FrozenModel):
     """Top-level lakehouse health artifact consumed by CLI, tests and the API."""
 
@@ -655,6 +710,208 @@ def build_quarantine_impact_report(
         would_trigger_phantom_infeasible=would_trigger,
         prevented_misallocation_eur=impact.prevented_misallocation_eur,
         healthy=healthy,
+    )
+
+
+def read_quarantine_records(
+    warehouse_path: Path,
+    *,
+    limit: int = 100,
+    source_table: str | None = None,
+    rejection_rule: str | None = None,
+) -> QuarantineRecordsReport:
+    """Read individual rows from ``silver.quarantine_records`` in DuckDB."""
+    if not warehouse_path.exists():
+        return QuarantineRecordsReport(
+            available=False,
+            total_count=0,
+            filtered_count=0,
+            returned_count=0,
+            source_table_counts={},
+            rejection_rule_counts={},
+            records=(),
+        )
+    bounded_limit = max(1, min(int(limit), 500))
+    source_filter = (
+        source_table.strip()
+        if source_table is not None and source_table.strip()
+        else None
+    )
+    rule_filter = (
+        rejection_rule.strip()
+        if rejection_rule is not None and rejection_rule.strip()
+        else None
+    )
+
+    try:
+        with duckdb.connect(str(warehouse_path), read_only=True) as conn:
+            total_row = conn.execute(
+                "SELECT COUNT(*) FROM silver.quarantine_records"
+            ).fetchone()
+            total_count = int(total_row[0]) if total_row is not None else 0
+            source_rows = conn.execute(
+                "SELECT source_table, COUNT(*) FROM silver.quarantine_records "
+                "GROUP BY source_table ORDER BY source_table"
+            ).fetchall()
+            rule_rows = conn.execute(
+                "SELECT rejection_rule, COUNT(*) FROM silver.quarantine_records "
+                "GROUP BY rejection_rule ORDER BY rejection_rule"
+            ).fetchall()
+            filtered_row = conn.execute(
+                "SELECT COUNT(*) FROM silver.quarantine_records "
+                "WHERE (? IS NULL OR source_table = ?) "
+                "AND (? IS NULL OR rejection_rule = ?)",
+                [source_filter, source_filter, rule_filter, rule_filter],
+            ).fetchone()
+            filtered_count = int(filtered_row[0]) if filtered_row is not None else 0
+            rows = conn.execute(
+                "SELECT quarantine_id, source_table, record_pk, rejection_rule, "
+                "raw_payload_json, detected_at FROM silver.quarantine_records "
+                "WHERE (? IS NULL OR source_table = ?) "
+                "AND (? IS NULL OR rejection_rule = ?) "
+                "ORDER BY detected_at DESC NULLS LAST, quarantine_id ASC LIMIT ?",
+                [
+                    source_filter,
+                    source_filter,
+                    rule_filter,
+                    rule_filter,
+                    bounded_limit,
+                ],
+            ).fetchall()
+    except duckdb.Error as exc:
+        logger.warning("Could not query silver.quarantine_records rows: %s", exc)
+        return QuarantineRecordsReport(
+            available=False,
+            total_count=0,
+            filtered_count=0,
+            returned_count=0,
+            source_table_counts={},
+            rejection_rule_counts={},
+            records=(),
+        )
+
+    records = tuple(
+        QuarantineRecordRow(
+            quarantine_id=str(row[0]),
+            source_table=str(row[1]),
+            record_pk=str(row[2]),
+            rejection_rule=str(row[3]),
+            raw_payload_json=str(row[4]),
+            detected_at=row[5] if isinstance(row[5], datetime) else None,
+        )
+        for row in rows
+    )
+    return QuarantineRecordsReport(
+        available=True,
+        total_count=total_count,
+        filtered_count=filtered_count,
+        returned_count=len(records),
+        source_table_counts={str(r[0]): int(r[1]) for r in source_rows},
+        rejection_rule_counts={str(r[0]): int(r[1]) for r in rule_rows},
+        records=records,
+    )
+
+
+def build_medallion_flow_report(
+    bronze_dir: Path,
+    warehouse_path: Path,
+    *,
+    tables: Sequence[str] = BRONZE_TABLES,
+) -> MedallionFlowReport:
+    """Summarize live Bronze Delta + Silver/Gold DuckDB layer table counts."""
+    bronze_tables: list[MedallionTableSummary] = []
+    all_versions: set[int] = set()
+    for table_name in tables:
+        table_path = bronze_dir / table_name
+        present_versions = delta_log_versions(table_path)
+        if not present_versions:
+            continue
+        all_versions.update(present_versions)
+        latest = present_versions[-1]
+        row_count = read_table_version(table_path, version=latest).num_rows
+        bronze_tables.append(
+            MedallionTableSummary(
+                schema_name="bronze",
+                table_name=table_name,
+                row_count=int(row_count),
+                latest_version=latest,
+                log_file=f"{latest:020d}.json",
+            )
+        )
+    bronze_layer = MedallionLayerSummary(
+        layer="bronze",
+        engine="Delta Lake (_delta_log)",
+        available=bool(bronze_tables),
+        table_count=len(bronze_tables),
+        total_rows=sum(item.row_count for item in bronze_tables),
+        tables=tuple(bronze_tables),
+    )
+
+    duck_tables: dict[Literal["silver", "gold"], list[MedallionTableSummary]] = {
+        "silver": [],
+        "gold": [],
+    }
+    duck_available = False
+    if warehouse_path.exists():
+        try:
+            with duckdb.connect(str(warehouse_path), read_only=True) as conn:
+                discovered = conn.execute(
+                    "SELECT table_schema, table_name "
+                    "FROM information_schema.tables "
+                    "WHERE table_schema IN ('silver', 'gold') "
+                    "ORDER BY table_schema, table_name"
+                ).fetchall()
+                for raw_schema, raw_name in discovered:
+                    schema_str = str(raw_schema)
+                    if schema_str not in ("silver", "gold"):
+                        continue
+                    schema_lit: Literal["silver", "gold"] = (
+                        "silver" if schema_str == "silver" else "gold"
+                    )
+                    table_name = str(raw_name)
+                    count_row = (
+                        conn.table(f"{schema_lit}.{table_name}")
+                        .aggregate("count(*)")
+                        .fetchone()
+                    )
+                    row_count = int(count_row[0]) if count_row is not None else 0
+                    duck_tables[schema_lit].append(
+                        MedallionTableSummary(
+                            schema_name=schema_lit,
+                            table_name=table_name,
+                            row_count=row_count,
+                        )
+                    )
+            duck_available = True
+        except duckdb.Error as exc:
+            logger.warning("Could not inspect Silver/Gold DuckDB tables: %s", exc)
+
+    silver_layer = MedallionLayerSummary(
+        layer="silver",
+        engine="dbt-duckdb (cleansed + quarantine)",
+        available=duck_available and bool(duck_tables["silver"]),
+        table_count=len(duck_tables["silver"]),
+        total_rows=sum(item.row_count for item in duck_tables["silver"]),
+        tables=tuple(duck_tables["silver"]),
+    )
+    gold_layer = MedallionLayerSummary(
+        layer="gold",
+        engine="dbt-duckdb (exposure + graph)",
+        available=duck_available and bool(duck_tables["gold"]),
+        table_count=len(duck_tables["gold"]),
+        total_rows=sum(item.row_count for item in duck_tables["gold"]),
+        tables=tuple(duck_tables["gold"]),
+    )
+    sorted_versions = tuple(sorted(all_versions))
+    return MedallionFlowReport(
+        available=bronze_layer.available
+        or silver_layer.available
+        or gold_layer.available,
+        bronze_dir=str(bronze_dir),
+        warehouse_path=str(warehouse_path),
+        delta_versions=sorted_versions,
+        latest_delta_version=sorted_versions[-1] if sorted_versions else None,
+        layers=(bronze_layer, silver_layer, gold_layer),
     )
 
 
