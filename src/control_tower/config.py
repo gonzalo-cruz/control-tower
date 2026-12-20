@@ -31,6 +31,7 @@ DEFAULT_DATABASE_URL = (
     f"@localhost:5432/{_DEFAULT_POSTGRES_DB}"
 )
 DEFAULT_MLFLOW_TRACKING_URI = "http://localhost:5000"
+DEFAULT_CORS_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
 
 _MIN_ADMIN_KEY_LENGTH = 16
 
@@ -151,6 +152,7 @@ class Settings(BaseSettings):
 
     delta_root: Path = Path("data/delta")
     mlflow_tracking_uri: str = DEFAULT_MLFLOW_TRACKING_URI
+    cors_allowed_origins: str = DEFAULT_CORS_ALLOWED_ORIGINS
 
     @field_validator(
         "app_mode", "decision_engine", "external_feeds_mode", mode="before"
@@ -321,6 +323,25 @@ class Settings(BaseSettings):
                 "set with DATABASE_URL empty"
             )
         return self
+
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def _blank_cors_uses_default(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return DEFAULT_CORS_ALLOWED_ORIGINS
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @property
+    def cors_origins(self) -> tuple[str, ...]:
+        """Parse comma-separated ``CORS_ALLOWED_ORIGINS`` into normalized origins."""
+        seen: list[str] = []
+        for raw in self.cors_allowed_origins.split(","):
+            origin = raw.strip().rstrip("/")
+            if origin and origin not in seen:
+                seen.append(origin)
+        return tuple(seen)
 
     @property
     def effective_decision_engine(self) -> DecisionEngineName:

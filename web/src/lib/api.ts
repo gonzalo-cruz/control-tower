@@ -1,9 +1,15 @@
 import type {
+  AblationResponse,
   ApiHealthResponse,
   BranchListResponseApi,
+  ChaosReportResponse,
   ControlTowerSseEvent,
+  FeedFreshnessReportResponse,
+  LakehouseDeltaDiffResponse,
   LakehouseHealthResponse,
   NetworkTelemetryResponse,
+  MedallionFlowResponse,
+  QuarantineRecordsResponse,
   ScenarioId,
   StructuredUnlockActionPayload,
 } from "@/types/control-tower";
@@ -105,6 +111,62 @@ export function fetchNetworkTelemetry(
     signal,
     adminApiKey,
   });
+}
+
+export function fetchDeltaDiff(
+  signal?: AbortSignal,
+): Promise<LakehouseDeltaDiffResponse> {
+  return fetchJson<LakehouseDeltaDiffResponse>("/lakehouse/delta-diff", { signal });
+}
+
+export function fetchMedallionFlow(
+  signal?: AbortSignal,
+): Promise<MedallionFlowResponse> {
+  return fetchJson<MedallionFlowResponse>("/lakehouse/medallion", { signal });
+}
+
+export function fetchLakehouseFeeds(
+  signal?: AbortSignal,
+): Promise<FeedFreshnessReportResponse> {
+  return fetchJson<FeedFreshnessReportResponse>("/lakehouse/feeds", { signal });
+}
+
+export function fetchQuarantineRecords(params?: {
+  limit?: number;
+  sourceTable?: string;
+  rejectionRule?: string;
+  signal?: AbortSignal;
+}): Promise<QuarantineRecordsResponse> {
+  const query = new URLSearchParams();
+  if (params?.limit !== undefined) {
+    query.set("limit", String(params.limit));
+  }
+  if (params?.sourceTable) {
+    query.set("source_table", params.sourceTable);
+  }
+  if (params?.rejectionRule) {
+    query.set("rejection_rule", params.rejectionRule);
+  }
+  const suffix = query.toString();
+  return fetchJson<QuarantineRecordsResponse>(
+    `/lakehouse/quarantine/records${suffix ? `?${suffix}` : ""}`,
+    { signal: params?.signal },
+  );
+}
+
+export function fetchAblation(
+  split: "dev" | "golden" = "dev",
+  signal?: AbortSignal,
+): Promise<AblationResponse> {
+  return fetchJson<AblationResponse>(`/ablation?split=${encodeURIComponent(split)}`, {
+    signal,
+  });
+}
+
+export function fetchChaosReport(
+  signal?: AbortSignal,
+): Promise<ChaosReportResponse> {
+  return fetchJson<ChaosReportResponse>("/chaos", { signal });
 }
 
 export function getContractPageImageUrl(pdfId: string, pageNumber: number): string {

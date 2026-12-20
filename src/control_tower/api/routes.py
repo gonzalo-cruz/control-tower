@@ -22,8 +22,12 @@ from control_tower.evals.chaos import ChaosReport
 from control_tower.lakehouse.health import (
     FeedFreshnessReport,
     LakehouseHealthReport,
+    MedallionFlowReport,
     QuarantineImpactReport,
+    QuarantineRecordsReport,
     build_feed_freshness_report,
+    build_medallion_flow_report,
+    read_quarantine_records,
 )
 from control_tower.rag.render_page import DEFAULT_DPI, PageRenderError
 from control_tower.synthetic.generator import IncidentSpec
@@ -444,6 +448,33 @@ def lakehouse_quarantine(request: Request) -> QuarantineImpactReport:
         return _runtime(request).delta_diff().quarantine
     except FileNotFoundError as exc:
         raise _not_found(str(exc)) from exc
+
+
+@router.get("/lakehouse/quarantine/records", response_model=QuarantineRecordsReport)
+def lakehouse_quarantine_records(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    source_table: Annotated[str | None, Query()] = None,
+    rejection_rule: Annotated[str | None, Query()] = None,
+) -> QuarantineRecordsReport:
+    """Return individual rows from ``silver.quarantine_records`` with counts."""
+    runtime = _runtime(request)
+    return read_quarantine_records(
+        runtime.warehouse_path,
+        limit=limit,
+        source_table=source_table,
+        rejection_rule=rejection_rule,
+    )
+
+
+@router.get("/lakehouse/medallion", response_model=MedallionFlowReport)
+def lakehouse_medallion(request: Request) -> MedallionFlowReport:
+    """Return real Medallion Bronze -> Silver -> Gold table and row counts."""
+    runtime = _runtime(request)
+    return build_medallion_flow_report(
+        runtime.settings.delta_bronze_dir,
+        runtime.warehouse_path,
+    )
 
 
 @router.get("/lakehouse/health", response_model=LakehouseHealthReport)
