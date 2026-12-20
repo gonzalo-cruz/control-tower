@@ -28,6 +28,11 @@ from control_tower.lakehouse.health import (
 from control_tower.rag.render_page import DEFAULT_DPI, PageRenderError
 from control_tower.synthetic.generator import IncidentSpec
 
+from .replay import (
+    stream_replay_incident_run,
+    stream_replay_resume,
+    stream_replay_time_travel,
+)
 from .runtime import ApiRuntime
 from .schemas import (
     AblationResponse,
@@ -135,10 +140,41 @@ async def run_incident(
     runtime = _runtime(request)
     payload = body if body is not None else RunIncidentRequest()
     try:
-        runtime.get_incident(incident_id)
+        incident = runtime.get_incident(incident_id)
     except KeyError as exc:
         raise _not_found(str(exc)) from exc
     thread_id = payload.thread_id or f"thread-{incident_id}"
+    trace = (
+        runtime.replay.get_trace(incident_id, incident.scenario_code)
+        if runtime.settings.app_mode == "replay"
+        else None
+    )
+    if trace is not None:
+        if not runtime.try_reserve_thread(thread_id):
+            raise _conflict(
+                f"Thread {thread_id!r} is already being started; use time-travel "
+                "or resume"
+            )
+        if runtime.replay.session_exists(thread_id):
+            runtime.release_thread(thread_id)
+            raise _conflict(
+                f"Thread {thread_id!r} already exists; use time-travel or resume"
+            )
+        replay_stream = stream_replay_incident_run(
+            runtime,
+            trace,
+            incident_id,
+            thread_id,
+            payload,
+        )
+        return StreamingResponse(
+            _release_after(
+                replay_stream,
+                lambda: runtime.release_thread(thread_id),
+            ),
+            media_type="text/event-stream",
+            headers=SSE_HEADERS,
+        )
     if not runtime.try_reserve_thread(thread_id):
         raise _conflict(
             f"Thread {thread_id!r} is already being started; use time-travel or resume"
@@ -177,9 +213,21 @@ async def pending_hitl(
     branch_id: Annotated[str | None, Query()] = None,
 ) -> HitlPayloadResponse:
     """Return the pending ``interrupt()`` payload for a paused thread."""
+    runtime = _runtime(request)
+    if runtime.replay.session_exists(thread_id):
+        try:
+            return runtime.replay.pending_hitl(
+                incident_id,
+                thread_id,
+                branch_id=branch_id,
+            )
+        except LookupError as exc:
+            raise _not_found(str(exc)) from exc
+        except ValueError as exc:
+            raise _conflict(str(exc)) from exc
     try:
         return await get_pending_hitl(
-            _runtime(request),
+            runtime,
             incident_id,
             thread_id,
             branch_id=branch_id,
@@ -199,6 +247,23 @@ async def resume_hitl(
 ) -> StreamingResponse:
     """Resume a paused HITL interrupt (approve/reject) over SSE."""
     runtime = _runtime(request)
+    if runtime.replay.session_exists(thread_id):
+        try:
+            runtime.replay.pending_hitl(
+                incident_id,
+                thread_id,
+                branch_id=body.branch_id,
+            )
+        except LookupError as exc:
+            raise _not_found(str(exc)) from exc
+        except ValueError as exc:
+            raise _conflict(str(exc)) from exc
+        replay_stream = stream_replay_resume(runtime, incident_id, thread_id, body)
+        return StreamingResponse(
+            replay_stream,
+            media_type="text/event-stream",
+            headers=SSE_HEADERS,
+        )
     try:
         await get_pending_hitl(
             runtime,
@@ -226,13 +291,20 @@ async def time_travel(
 ) -> StreamingResponse:
     """Fork an immutable branch at ``evidence_join`` and stream the result."""
     runtime = _runtime(request)
+    is_replay_session = runtime.replay.session_exists(body.thread_id)
     try:
         runtime.get_incident(incident_id)
-        state = await inspect_thread_state(
-            runtime,
-            body.thread_id,
-            expected_incident_id=incident_id,
-        )
+        if is_replay_session:
+            state = runtime.replay.inspect_thread_state(
+                body.thread_id,
+                expected_incident_id=incident_id,
+            )
+        else:
+            state = await inspect_thread_state(
+                runtime,
+                body.thread_id,
+                expected_incident_id=incident_id,
+            )
     except (KeyError, LookupError) as exc:
         raise _not_found(str(exc)) from exc
     existing = {record.branch_id for record in state.branches}
@@ -249,12 +321,22 @@ async def time_travel(
         )
     except FileExistsError as exc:
         raise _conflict(str(exc)) from exc
-    stream = stream_incident_time_travel(
-        runtime,
-        incident_id,
-        body.thread_id,
-        branch_id,
-        body,
+    stream = (
+        stream_replay_time_travel(
+            runtime,
+            incident_id,
+            body.thread_id,
+            branch_id,
+            body,
+        )
+        if is_replay_session
+        else stream_incident_time_travel(
+            runtime,
+            incident_id,
+            body.thread_id,
+            branch_id,
+            body,
+        )
     )
     return StreamingResponse(
         _release_after(
@@ -277,6 +359,15 @@ async def branches(
 ) -> BranchListResponse:
     """List immutable branch lineage records for a thread."""
     runtime = _runtime(request)
+    if runtime.replay.session_exists(thread_id):
+        try:
+            state = runtime.replay.inspect_thread_state(
+                thread_id,
+                expected_incident_id=incident_id,
+            )
+        except LookupError as exc:
+            raise _not_found(str(exc)) from exc
+        return BranchListResponse(thread_id=thread_id, branches=state.branches)
     try:
         state = await inspect_thread_state(
             runtime,
@@ -299,9 +390,19 @@ async def thread_state(
     branch_id: Annotated[str | None, Query()] = None,
 ) -> ThreadStateResponse:
     """Return latest checkpoint state, pending interrupts and branch tree."""
+    runtime = _runtime(request)
+    if runtime.replay.session_exists(thread_id):
+        try:
+            return runtime.replay.inspect_thread_state(
+                thread_id,
+                branch_id=branch_id,
+                expected_incident_id=incident_id,
+            )
+        except LookupError as exc:
+            raise _not_found(str(exc)) from exc
     try:
         return await inspect_thread_state(
-            _runtime(request),
+            runtime,
             thread_id,
             branch_id=branch_id,
             expected_incident_id=incident_id,

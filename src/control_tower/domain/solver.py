@@ -35,8 +35,8 @@ from __future__ import annotations
 import math
 import time
 from collections import defaultdict
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from ortools.linear_solver import linear_solver_pb2, pywraplp
@@ -989,11 +989,24 @@ def _solve_fast_profile(
     )
 
 
+def _primary_anchor(
+    profiles: Sequence[tuple[ParetoAnchor, ObjectiveWeights]],
+) -> ParetoAnchor | None:
+    """Return the canonical primary anchor present in ``profiles``."""
+    anchors = [anchor for anchor, _weights in profiles]
+    if "PROTECT_VIP" in anchors:
+        return "PROTECT_VIP"
+    if "MIN_COST" in anchors:
+        return "MIN_COST"
+    return anchors[0] if anchors else None
+
+
 def _try_fast_path(
     ctx: _ProblemContext,
     profiles: Sequence[tuple[ParetoAnchor, ObjectiveWeights]],
     *,
     time_limit_ms: int,
+    on_primary_plan: Callable[[SolutionPlan], None] | None = None,
 ) -> tuple[list[SolutionPlan], int, int] | None:
     if not _can_use_fast_decomposition(ctx.problem):
         return None
@@ -1028,12 +1041,44 @@ def _try_fast_path(
             time_limit_ms=time_limit_ms,
         )
 
+    target_anchor = _primary_anchor(profiles)
+    callback_done = False
     workers = min(len(profiles), 5)
+    results: list[tuple[SolutionPlan | None, SolverStatus]] = []
     if workers <= 1:
-        results = [_run(item) for item in enumerate(profiles)]
+        for idx, (anchor, _weights) in enumerate(profiles):
+            result = _run((idx, (anchor, _weights)))
+            results.append(result)
+            if (
+                not callback_done
+                and on_primary_plan is not None
+                and anchor == target_anchor
+                and result[0] is not None
+            ):
+                callback_done = True
+                on_primary_plan(result[0])
     else:
+        ordered: list[tuple[SolutionPlan | None, SolverStatus] | None] = [
+            None for _ in profiles
+        ]
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(_run, enumerate(profiles)))
+            future_map = {
+                pool.submit(_run, (idx, profile)): (idx, profile[0])
+                for idx, profile in enumerate(profiles)
+            }
+            for future in as_completed(future_map):
+                idx, anchor = future_map[future]
+                result = future.result()
+                ordered[idx] = result
+                if (
+                    not callback_done
+                    and on_primary_plan is not None
+                    and anchor == target_anchor
+                    and result[0] is not None
+                ):
+                    callback_done = True
+                    on_primary_plan(result[0])
+        results = [item for item in ordered if item is not None]
 
     plans = [plan for plan, _status in results if plan is not None]
     if not plans:
@@ -1646,6 +1691,7 @@ def solve_pareto_frontier(
     problem: SolverProblem,
     *,
     max_points: int = 7,
+    on_primary_plan: Callable[[SolutionPlan], None] | None = None,
 ) -> ParetoFrontierResult:
     """Compute the 3-axis Pareto frontier (Cost EUR x Delay h x Scope 3 tCO2e).
 
@@ -1653,6 +1699,11 @@ def solve_pareto_frontier(
     structured ``shortfall_by_sku_t``, then executes the 2-layer ``GLOP+SCIP``
     ``MPModelProto`` parallel sweep, falling back automatically to the full
     coupled ``CBC`` MILP whenever backlog/cliffs/coupled-ADR require it.
+
+    When ``on_primary_plan`` is provided it is invoked once with the canonical
+    primary plan (``PROTECT_VIP`` if present, otherwise ``MIN_COST``) as soon
+    as that profile finishes solving while the remaining profiles continue in
+    the background (used by Replay forks to overlap sensitivity analysis).
     """
     start = time.perf_counter()
     ctx = _build_context(problem)
@@ -1682,7 +1733,12 @@ def solve_pareto_frontier(
     time_budget_ms = max(150, problem.max_solve_time_ms)
     backend_used = SOLVER_BACKEND_NAME
 
-    fast = _try_fast_path(ctx, fast_profiles, time_limit_ms=time_budget_ms)
+    fast = _try_fast_path(
+        ctx,
+        fast_profiles,
+        time_limit_ms=time_budget_ms,
+        on_primary_plan=on_primary_plan,
+    )
     if fast is not None:
         candidates, var_count, con_count = fast
     else:
@@ -1691,19 +1747,36 @@ def solve_pareto_frontier(
             : max(4, min(max_points, len(_FALLBACK_PROFILES)))
         ]
         workers = min(len(fallback_profiles), 5)
+        target_anchor = _primary_anchor(fallback_profiles)
+        callback_done = False
+        ordered_results: list[
+            tuple[SolutionPlan | None, SolverStatus, int, int] | None
+        ] = [None for _ in fallback_profiles]
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(
-                pool.map(
-                    lambda item: _solve_coupled_profile(
-                        ctx,
-                        anchor=item[1][0],
-                        weights=item[1][1],
-                        plan_id=f"{problem.incident_id}-p{item[0]}-{item[1][0].lower()}",
-                        time_limit_ms=time_budget_ms,
-                    ),
-                    enumerate(fallback_profiles),
-                )
-            )
+            future_map = {
+                pool.submit(
+                    _solve_coupled_profile,
+                    ctx,
+                    anchor=profile[0],
+                    weights=profile[1],
+                    plan_id=f"{problem.incident_id}-p{idx}-{profile[0].lower()}",
+                    time_limit_ms=time_budget_ms,
+                ): (idx, profile[0])
+                for idx, profile in enumerate(fallback_profiles)
+            }
+            for future in as_completed(future_map):
+                idx, anchor = future_map[future]
+                result = future.result()
+                ordered_results[idx] = result
+                if (
+                    not callback_done
+                    and on_primary_plan is not None
+                    and anchor == target_anchor
+                    and result[0] is not None
+                ):
+                    callback_done = True
+                    on_primary_plan(result[0])
+        results = [item for item in ordered_results if item is not None]
         last_statuses = [status for _plan, status, _vc, _cc in results]
         var_count = max((vc for _p, _s, vc, _cc in results), default=0)
         con_count = max((cc for _p, _s, _vc, cc in results), default=0)

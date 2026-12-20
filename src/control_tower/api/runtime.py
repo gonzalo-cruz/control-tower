@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import psycopg
+
 from control_tower.config import Settings
 from control_tower.db.postgres import apply_migrations, connect
 from control_tower.evals.chaos import ChaosReport
@@ -28,7 +30,10 @@ from control_tower.evals.runner import (
     contract_specs_from_ground_truth,
 )
 from control_tower.graph.builder import GraphDependencies
-from control_tower.graph.decision_engine import resolve_decision_engine
+from control_tower.graph.decision_engine import (
+    DeterministicDecisionEngine,
+    resolve_decision_engine,
+)
 from control_tower.graph.llm import LLMClient, resolve_llm_client
 from control_tower.graph.nodes.dry_run_diff import (
     DryRunRequest,
@@ -72,6 +77,7 @@ from control_tower.synthetic.pdf_factory import (
     normalize_ws,
 )
 
+from .replay import ReplayEngine
 from .schemas import (
     AblationResponse,
     ContractClauseBox,
@@ -93,6 +99,7 @@ DEFAULT_PDF_DIR = PROJECT_ROOT / "data" / "contracts"
 DEFAULT_CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "pdf_pages"
 DEFAULT_EVAL_OUTPUT_DIR = PROJECT_ROOT / "data" / "evals"
 DEFAULT_CHAOS_REPORT_PATH = PROJECT_ROOT / "data" / "outputs" / "chaos_report.json"
+DEFAULT_REPLAY_DIR = PROJECT_ROOT / "data" / "replays"
 DEFAULT_REFERENCE_TIME = datetime(2026, 3, 15, 8, 0, tzinfo=UTC)
 
 _PDF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -168,6 +175,7 @@ class ApiRuntime:
         cache_dir: Path | None = None,
         eval_output_dir: Path | None = None,
         chaos_report_path: Path | None = None,
+        replay_dir: Path | None = None,
         database_url: str | None = None,
         arbitrage_config: WaiverArbitrageConfig | None = None,
     ) -> None:
@@ -192,6 +200,8 @@ class ApiRuntime:
             if chaos_report_path is not None
             else DEFAULT_CHAOS_REPORT_PATH
         )
+        self.replay_dir = replay_dir if replay_dir is not None else DEFAULT_REPLAY_DIR
+        self.replay = ReplayEngine(self.replay_dir)
         self.database_url = (
             database_url if database_url is not None else self.settings.database_url
         )
@@ -530,10 +540,15 @@ class ApiRuntime:
 
     def graph_dependencies(self) -> GraphDependencies:
         """Build request-scoped LangGraph dependencies (no shared handles)."""
+        decision_engine = (
+            DeterministicDecisionEngine()
+            if self.settings.app_mode == "replay"
+            else resolve_decision_engine(self.settings)
+        )
         return GraphDependencies(
             warehouse_path=self.warehouse_path,
             llm=self.llm,
-            decision_engine=resolve_decision_engine(self.settings),
+            decision_engine=decision_engine,
             pdf_dir=self.pdf_dir,
             database_url=self.database_url,
             snapshot_dir=self.snapshot_dir,
@@ -612,7 +627,12 @@ class ApiRuntime:
                 )
         return None
 
-    def _plan_mutations(self, state: Mapping[str, Any]) -> tuple[ErpMutation, ...]:
+    def _plan_mutations(
+        self,
+        state: Mapping[str, Any],
+        *,
+        connection: psycopg.Connection[Any] | None = None,
+    ) -> tuple[ErpMutation, ...]:
         frontier = state.get("pareto_frontier") or {}
         status = str(frontier.get("status") or "").upper()
         if status not in {"OPTIMAL", "FEASIBLE"}:
@@ -626,7 +646,8 @@ class ApiRuntime:
             else []
         )
         rows: list[Any]
-        with connect(self.database_url) as conn:
+        if connection is not None:
+            conn = connection
             if affected:
                 rows = conn.execute(
                     "SELECT shipment_id FROM erp.shipments "
@@ -638,6 +659,20 @@ class ApiRuntime:
                 rows = conn.execute(
                     "SELECT shipment_id FROM erp.shipments ORDER BY shipment_id LIMIT 2"
                 ).fetchall()
+        else:
+            with connect(self.database_url) as owned_conn:
+                if affected:
+                    rows = owned_conn.execute(
+                        "SELECT shipment_id FROM erp.shipments "
+                        "WHERE order_id = ANY(%s::text[]) "
+                        "ORDER BY shipment_id LIMIT 2",
+                        (affected,),
+                    ).fetchall()
+                else:
+                    rows = owned_conn.execute(
+                        "SELECT shipment_id FROM erp.shipments "
+                        "ORDER BY shipment_id LIMIT 2"
+                    ).fetchall()
         mutations = tuple(
             ErpMutation(
                 table="erp.shipments",
@@ -652,6 +687,8 @@ class ApiRuntime:
     def build_dry_run_request(
         self,
         state: ControlTowerState,
+        *,
+        connection: psycopg.Connection[Any] | None = None,
     ) -> DryRunRequest | None:
         """Construct the dual dry-run request (SQL diff + legal packet)."""
         state_map: Mapping[str, Any] = state
@@ -713,7 +750,7 @@ class ApiRuntime:
             plan_id=plan_id,
             selected_plan=plan_id,
             effective_at=_parse_effective_at(state_map),
-            mutations=self._plan_mutations(state_map),
+            mutations=self._plan_mutations(state_map, connection=connection),
             legal_notice=legal_notice,
         )
 
@@ -723,6 +760,7 @@ __all__ = [
     "DEFAULT_CHAOS_REPORT_PATH",
     "DEFAULT_EVAL_OUTPUT_DIR",
     "DEFAULT_PDF_DIR",
+    "DEFAULT_REPLAY_DIR",
     "DEFAULT_SNAPSHOT_DIR",
     "PROJECT_ROOT",
     "ApiRuntime",

@@ -1151,6 +1151,7 @@ def analyze_sensitivity(
     min_shadow_price: float = 1e-2,
     include_demand_duals: bool = False,
     deduplicate_by_resource: bool = True,
+    verify_degeneracy: bool = True,
 ) -> SensitivityReport:
     """Run shadow-price extraction for feasible plans or IIS extraction otherwise."""
     t0 = time.perf_counter()
@@ -1162,6 +1163,7 @@ def analyze_sensitivity(
             min_shadow_price=min_shadow_price,
             include_demand_duals=include_demand_duals,
             deduplicate_by_resource=deduplicate_by_resource,
+            verify_degeneracy=verify_degeneracy,
         )
     iis = extract_iis(problem)
     if iis is not None:
@@ -1187,4 +1189,5 @@ def analyze_sensitivity(
         min_shadow_price=min_shadow_price,
         include_demand_duals=include_demand_duals,
         deduplicate_by_resource=deduplicate_by_resource,
+        verify_degeneracy=verify_degeneracy,
     )
