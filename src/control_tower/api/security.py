@@ -36,7 +36,10 @@ async def require_admin_key(
             detail="X-Admin-Key header required in Live mode",
             headers={"WWW-Authenticate": "X-Admin-Key"},
         )
-    if not hmac.compare_digest(provided, expected):
+    if not hmac.compare_digest(
+        provided.encode("utf-8"),
+        expected.encode("utf-8"),
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid X-Admin-Key",

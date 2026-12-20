@@ -56,7 +56,7 @@ def _parse_sse(text: str) -> list[dict[str, Any]]:
                 current = {}
             continue
         if line.startswith("id: "):
-            current["id"] = int(line[4:])
+            current["id"] = line[4:]
         elif line.startswith("event: "):
             current["event"] = line[7:]
         elif line.startswith("data: "):
@@ -249,9 +249,15 @@ def test_sse_interrupt_time_travel_unlock_resume_and_commit(
         assert run_response.status_code == 200
         assert run_response.headers["content-type"].startswith("text/event-stream")
         run_events = _parse_sse(run_response.text)
-        assert [item["id"] for item in run_events] == list(
+        run_stream_id = run_events[0]["data"]["stream_id"]
+        assert run_stream_id
+        assert {item["data"]["stream_id"] for item in run_events} == {run_stream_id}
+        assert [item["data"]["seq"] for item in run_events] == list(
             range(1, len(run_events) + 1)
         )
+        assert [item["id"] for item in run_events] == [
+            f"{run_stream_id}:{item['data']['seq']}" for item in run_events
+        ]
         assert all(item["event"] == item["data"]["event"] for item in run_events)
         started_nodes = [
             item["node"] for item in _events_by_type(run_events, "node_started")
@@ -291,6 +297,15 @@ def test_sse_interrupt_time_travel_unlock_resume_and_commit(
             pending.json()["payload"]["idempotency_key"]
             == interrupts[0]["payload"]["idempotency_key"]
         )
+        assert str(interrupts[0]["payload"]["idempotency_key"]).endswith(":INFEASIBLE")
+        v1_state = client.get(
+            f"/incidents/INC-F5-01/state/{thread_id}",
+            params={"branch_id": "v1"},
+        ).json()["state"]
+        assert v1_state["dry_run_request"]["plan_id"] == "INFEASIBLE"
+        assert v1_state["dry_run_diff"]["plan_id"] == "INFEASIBLE"
+        assert v1_state["dry_run_diff"]["idempotency_key"].endswith(":INFEASIBLE")
+        assert "Plan: None" not in v1_state["legal_notice_packet"]["notice_text"]
 
         # --- Fork 1: NL constraint banning Puertollano + rail, 0 SQL/RAG ---
         fork1_response = client.post(
@@ -302,6 +317,11 @@ def test_sse_interrupt_time_travel_unlock_resume_and_commit(
         )
         assert fork1_response.status_code == 200
         fork1_events = _parse_sse(fork1_response.text)
+        fork1_stream_id = fork1_events[0]["data"]["stream_id"]
+        assert fork1_stream_id != run_stream_id
+        assert all(
+            item["data"]["stream_id"] == fork1_stream_id for item in fork1_events
+        )
         fork1_created = _events_by_type(fork1_events, "fork_created")[0]
         assert fork1_created["branch_id"] == "fork-1"
         assert fork1_created["parent_branch_id"] == "v1"
@@ -638,6 +658,12 @@ def test_live_mode_blocks_missing_and_wrong_admin_key(tmp_path: Path) -> None:
     wrong = client.get("/incidents", headers={"X-Admin-Key": "wrong-key"})
     assert wrong.status_code == 403
     assert wrong.json()["detail"] == "Invalid X-Admin-Key"
+    non_ascii = client.get(
+        "/incidents",
+        headers={b"X-Admin-Key": b"clave-\xf1-no-valida"},
+    )
+    assert non_ascii.status_code == 403
+    assert non_ascii.json()["detail"] == "Invalid X-Admin-Key"
     assert admin_key not in missing.text
     assert admin_key not in wrong.text
     assert client.get("/network").status_code == 401
@@ -652,3 +678,21 @@ def test_live_mode_blocks_missing_and_wrong_admin_key(tmp_path: Path) -> None:
     authorized = client.get("/incidents", headers={"X-Admin-Key": admin_key})
     assert authorized.status_code == 200
     assert authorized.json()["count"] == 30
+
+
+def test_empty_delta_log_does_not_fabricate_versions(tmp_path: Path) -> None:
+    settings = Settings(
+        delta_root=tmp_path / "delta",
+        external_feeds_mode="snapshot",
+    )
+    (tmp_path / "delta" / "bronze").mkdir(parents=True)
+    runtime = ApiRuntime(settings, cache_dir=tmp_path / "cache")
+    client = TestClient(create_app(settings, runtime=runtime))
+
+    response = client.get("/lakehouse/delta-diff")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["versions"] == []
+    assert payload["latest_version"] is None
+    assert payload["healthy"] is False
+    assert payload["quarantine"]["available"] is False

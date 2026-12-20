@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Literal
 
 from fastapi import (
@@ -80,6 +81,18 @@ def _conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=409, detail=detail)
 
 
+async def _release_after(
+    stream: AsyncIterator[str],
+    cleanup: Callable[[], None],
+) -> AsyncIterator[str]:
+    """Release in-memory thread/branch reservations when a stream ends."""
+    try:
+        async for chunk in stream:
+            yield chunk
+    finally:
+        cleanup()
+
+
 @public_router.get("/health", response_model=HealthResponse)
 async def health(request: Request) -> HealthResponse:
     """Public liveness endpoint (never exposes secrets)."""
@@ -95,7 +108,7 @@ async def health(request: Request) -> HealthResponse:
 
 # --- Incidents & HITL -------------------------------------------------------
 @router.get("/incidents", response_model=IncidentListResponse)
-async def list_incidents(
+def list_incidents(
     request: Request,
     split: Annotated[SplitFilter, Query()] = "dev",
 ) -> IncidentListResponse:
@@ -104,7 +117,7 @@ async def list_incidents(
 
 
 @router.get("/incidents/{incident_id}", response_model=IncidentSpec)
-async def get_incident(request: Request, incident_id: str) -> IncidentSpec:
+def get_incident(request: Request, incident_id: str) -> IncidentSpec:
     """Return one synthetic incident payload."""
     try:
         return _runtime(request).get_incident(incident_id)
@@ -126,21 +139,28 @@ async def run_incident(
     except KeyError as exc:
         raise _not_found(str(exc)) from exc
     thread_id = payload.thread_id or f"thread-{incident_id}"
+    if not runtime.try_reserve_thread(thread_id):
+        raise _conflict(
+            f"Thread {thread_id!r} is already being started; use time-travel or resume"
+        )
     try:
         exists = await thread_exists(runtime, thread_id)
     except HTTPException:
+        runtime.release_thread(thread_id)
         raise
     except Exception as exc:
+        runtime.release_thread(thread_id)
         raise HTTPException(
             status_code=503, detail=f"Thread lookup failed: {exc}"
         ) from exc
     if exists:
+        runtime.release_thread(thread_id)
         raise _conflict(
             f"Thread {thread_id!r} already exists; use time-travel or resume"
         )
     stream = stream_incident_run(runtime, incident_id, thread_id, payload)
     return StreamingResponse(
-        stream,
+        _release_after(stream, lambda: runtime.release_thread(thread_id)),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
@@ -221,18 +241,14 @@ async def time_travel(
             f"Parent branch {body.parent_branch_id!r} not found for "
             f"thread {body.thread_id!r}"
         )
-    if body.branch_id is not None:
-        if body.branch_id in existing:
-            raise _conflict(
-                f"Branch {body.branch_id!r} already exists for thread "
-                f"{body.thread_id!r}"
-            )
-        branch_id = body.branch_id
-    else:
-        index = 1
-        while f"fork-{index}" in existing:
-            index += 1
-        branch_id = f"fork-{index}"
+    try:
+        branch_id = runtime.reserve_fork_branch(
+            body.thread_id,
+            existing,
+            body.branch_id,
+        )
+    except FileExistsError as exc:
+        raise _conflict(str(exc)) from exc
     stream = stream_incident_time_travel(
         runtime,
         incident_id,
@@ -241,7 +257,10 @@ async def time_travel(
         body,
     )
     return StreamingResponse(
-        stream,
+        _release_after(
+            stream,
+            lambda: runtime.release_fork_branch(body.thread_id, branch_id),
+        ),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
@@ -293,14 +312,14 @@ async def thread_state(
 
 # --- Network ----------------------------------------------------------------
 @router.get("/network", response_model=NetworkResponse)
-async def network(request: Request) -> NetworkResponse:
+def network(request: Request) -> NetworkResponse:
     """Return synthetic Iberian terminals, hubs, customers, SKUs and edges."""
     return _runtime(request).network()
 
 
 # --- Lakehouse --------------------------------------------------------------
 @router.get("/lakehouse/delta-diff", response_model=LakehouseDeltaDiffResponse)
-async def lakehouse_delta_diff(request: Request) -> LakehouseDeltaDiffResponse:
+def lakehouse_delta_diff(request: Request) -> LakehouseDeltaDiffResponse:
     """Return Delta ``_delta_log`` ``v0..v2`` diffs + quarantine counterfactual."""
     try:
         return _runtime(request).delta_diff()
@@ -309,7 +328,7 @@ async def lakehouse_delta_diff(request: Request) -> LakehouseDeltaDiffResponse:
 
 
 @router.get("/lakehouse/quarantine", response_model=QuarantineImpactReport)
-async def lakehouse_quarantine(request: Request) -> QuarantineImpactReport:
+def lakehouse_quarantine(request: Request) -> QuarantineImpactReport:
     """Return counterfactual quarantine impact for corrupt/malformed rows."""
     try:
         return _runtime(request).delta_diff().quarantine
@@ -318,13 +337,13 @@ async def lakehouse_quarantine(request: Request) -> QuarantineImpactReport:
 
 
 @router.get("/lakehouse/health", response_model=LakehouseHealthReport)
-async def lakehouse_health(request: Request) -> LakehouseHealthReport:
+def lakehouse_health(request: Request) -> LakehouseHealthReport:
     """Return the full Medallion health report (Delta, feeds, quarantine)."""
     return _runtime(request).lakehouse_health()
 
 
 @router.get("/lakehouse/feeds", response_model=FeedFreshnessReport)
-async def lakehouse_feeds(request: Request) -> FeedFreshnessReport:
+def lakehouse_feeds(request: Request) -> FeedFreshnessReport:
     """Return the five Iberian feed provenance/freshness monitors."""
     runtime = _runtime(request)
     return build_feed_freshness_report(
@@ -338,7 +357,7 @@ async def lakehouse_feeds(request: Request) -> FeedFreshnessReport:
     "/contracts/{pdf_id}/page/{page_number}/metadata",
     response_model=ContractPageMetadata,
 )
-async def contract_page_metadata(
+def contract_page_metadata(
     request: Request,
     pdf_id: str,
     page_number: Annotated[int, PathParam(ge=1)],
@@ -359,7 +378,7 @@ async def contract_page_metadata(
 
 
 @router.get("/contracts/{pdf_id}/page/{page_number}")
-async def contract_page_png(
+def contract_page_png(
     request: Request,
     pdf_id: str,
     page_number: Annotated[int, PathParam(ge=1)],
@@ -410,7 +429,7 @@ async def contract_page_png(
 
 # --- Evaluations & chaos ----------------------------------------------------
 @router.get("/ablation", response_model=AblationResponse)
-async def ablation(
+def ablation(
     request: Request,
     split: Annotated[Literal["dev", "golden"], Query()] = "dev",
 ) -> AblationResponse:
@@ -422,7 +441,7 @@ async def ablation(
 
 
 @router.get("/chaos", response_model=ChaosReport)
-async def chaos(request: Request) -> ChaosReport:
+def chaos(request: Request) -> ChaosReport:
     """Return the persisted 6-scenario Chaos Harness JSON report."""
     try:
         return _runtime(request).chaos_report()
