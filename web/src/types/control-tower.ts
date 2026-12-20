@@ -163,10 +163,92 @@ export interface ScenarioDescriptor {
   primaryMechanism: string;
 }
 
+export interface OsrmRouteView {
+  route_id: string;
+  source_node_id: string;
+  target_node_id: string;
+  corridor: string;
+  distance_km: number;
+  duration_hours: number;
+  coordinates: [number, number][];
+}
+
+export interface NodeWeatherView {
+  node_id: string;
+  wave_height_m: number | null;
+  wind_gusts_kmh: number | null;
+  wind_speed_kmh: number | null;
+  temperature_c: number | null;
+  precipitation_mm: number | null;
+  storm_alert: boolean;
+}
+
+export type DgtAlertLevel = "NEGRO" | "ROJO" | "NARANJA" | "AMARILLO" | "BLANCO";
+
+export interface DgtIncidentPinView {
+  incident_id: string;
+  road_name: string;
+  corridor_id: string;
+  latitude: number;
+  longitude: number;
+  province: string | null;
+  municipality: string | null;
+  cause_type: string | null;
+  alert_level: DgtAlertLevel;
+  is_closure: boolean;
+  is_full_closure: boolean;
+  force_majeure_eligible: boolean;
+  telemetry_sha256: string;
+}
+
+export interface NodeInventoryBaselineView {
+  node_id: string;
+  total_tonnes: number;
+  capacity_tonnes: number;
+  by_sku_tonnes: Record<string, number>;
+}
+
+export interface GeospatialTelemetryProvenance {
+  mode: "live" | "snapshot";
+  osrm_sha256: string;
+  open_meteo_sha256: string;
+  dgt_sha256: string;
+}
+
+export interface NetworkTelemetryResponse {
+  osrm_routes: OsrmRouteView[];
+  marine_weather: NodeWeatherView[];
+  dgt_incidents: DgtIncidentPinView[];
+  dgt_total_count: number;
+  dgt_force_majeure_count: number;
+  node_inventories: NodeInventoryBaselineView[];
+  provenance: GeospatialTelemetryProvenance;
+}
+
+export interface SolverFlowRecord {
+  edge_id: string;
+  source_node_id: string;
+  target_node_id: string;
+  mode: TransportMode;
+  sku_id: string;
+  bucket_index: number;
+  arrival_bucket: number;
+  tonnes: number;
+  cost_eur: number;
+  co2_t: number;
+}
+
+export interface InventoryTrajectoryPoint {
+  node_id: string;
+  sku_id: string;
+  bucket_index: number;
+  ending_tonnes: number;
+}
+
 export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   {
     id: "S1",
-    incidentId: "INC-CAR-OUTAGE",
+    incidentId: "INC-F1-01",
     code: "TERM-CAR",
     shortTitle: "Cartagena",
     title: "Cartagena 72 h outage + Mediterranean storm",
@@ -175,7 +257,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S2",
-    incidentId: "INC-TAR-STRIKE",
+    incidentId: "INC-F2-01",
     code: "TERM-TAR",
     shortTitle: "Tarragona",
     title: "Tarragona port strike + ADR Class 3 segregation",
@@ -184,7 +266,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S3",
-    incidentId: "INC-MAD-DRIFT",
+    incidentId: "INC-F4-01",
     code: "HUB-MAD",
     shortTitle: "Madrid",
     title: "Madrid bottleneck + Bronze schema drift & quarantine",
@@ -193,7 +275,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S4",
-    incidentId: "INC-HUE-IIS",
+    incidentId: "INC-F5-01",
     code: "TERM-HUE",
     shortTitle: "Huelva",
     title: "Huelva outage + dual-constraint IIS conflict",
@@ -202,7 +284,7 @@ export const HEADLINE_SCENARIOS: readonly ScenarioDescriptor[] = [
   },
   {
     id: "S5",
-    incidentId: "INC-BIL-CARBON",
+    incidentId: "INC-F3-01",
     code: "TERM-BIL",
     shortTitle: "Bilbao",
     title: "Bilbao delay + Scope 3 REData vs MITECO trade-off",
@@ -263,6 +345,10 @@ export interface ParetoPointSummary {
   total_scope3_tco2e: number;
   vip_cliffs_triggered: number;
   status: SolverStatus;
+  cliff_penalty_eur?: number;
+  sla_penalty_eur?: number;
+  flows?: SolverFlowRecord[];
+  inventory_trajectory?: InventoryTrajectoryPoint[];
 }
 
 export interface UnlockMoveSummary {
@@ -287,6 +373,22 @@ export interface SseEventBase {
   branch_id: string;
   timestamp_utc: string;
   sequence?: number;
+}
+
+export interface RunStartedEvent extends SseEventBase {
+  event: "run_started";
+  mode?: "run" | "resume" | "fork";
+  parent_branch_id?: string | null;
+  branch_kind?: string | null;
+}
+
+export interface RunCompletedEvent extends SseEventBase {
+  event: "run_completed";
+  outcome?: string;
+  interrupt?: boolean;
+  plan_status?: string | null;
+  selected_plan_id?: string | null;
+  checkpoint_id?: string | null;
 }
 
 export interface NodeStartedEvent extends SseEventBase {
@@ -357,6 +459,8 @@ export interface StreamErrorEvent extends SseEventBase {
 }
 
 export type ControlTowerSseEvent =
+  | RunStartedEvent
+  | RunCompletedEvent
   | NodeStartedEvent
   | NodeCompletedEvent
   | ContradictionDetectedEvent

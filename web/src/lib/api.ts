@@ -2,6 +2,7 @@ import type {
   ApiHealthResponse,
   ControlTowerSseEvent,
   LakehouseHealthResponse,
+  NetworkTelemetryResponse,
   ScenarioId,
 } from "@/types/control-tower";
 import { streamControlTowerEvents } from "@/lib/sse";
@@ -73,6 +74,12 @@ export function fetchLakehouseHealth(
   return fetchJson<LakehouseHealthResponse>("/lakehouse/health", { signal });
 }
 
+export function fetchNetworkTelemetry(
+  signal?: AbortSignal,
+): Promise<NetworkTelemetryResponse> {
+  return fetchJson<NetworkTelemetryResponse>("/network/telemetry", { signal });
+}
+
 export function getContractPageImageUrl(pdfId: string, pageNumber: number): string {
   const safePdf = encodeURIComponent(pdfId);
   return `${getApiBaseUrl()}/contracts/${safePdf}/page/${pageNumber}`;
@@ -82,6 +89,7 @@ export function openScenarioSseStream(params: {
   scenarioId: ScenarioId;
   incidentId: string;
   mode: "replay" | "live";
+  threadId?: string;
   adminApiKey?: string;
   signal?: AbortSignal;
   onOpen?: () => void;
@@ -89,12 +97,18 @@ export function openScenarioSseStream(params: {
   onError?: (error: Error) => void;
   onComplete?: () => void;
 }) {
+  const uniqueThreadId =
+    params.threadId ??
+    `thread-${params.incidentId}-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+
   return streamControlTowerEvents({
-    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/stream`,
+    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/run`,
     method: "POST",
     body: {
-      scenario_id: params.scenarioId,
-      mode: params.mode,
+      thread_id: uniqueThreadId,
+      branch_id: "v1",
     },
     adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
     signal: params.signal,
@@ -108,6 +122,7 @@ export function openScenarioSseStream(params: {
 export function openTimeTravelForkStream(params: {
   incidentId: string;
   threadId: string;
+  parentBranchId?: string;
   nlConstraint?: string;
   unlockWaiverId?: string;
   mode: "replay" | "live";
@@ -118,15 +133,24 @@ export function openTimeTravelForkStream(params: {
   onError?: (error: Error) => void;
   onComplete?: () => void;
 }) {
+  const body: Record<string, unknown> = {
+    thread_id: params.threadId,
+    parent_branch_id: params.parentBranchId ?? "v1",
+  };
+  if (params.nlConstraint) {
+    body.nl_command = params.nlConstraint;
+  }
+  if (params.unlockWaiverId) {
+    body.structured_unlock_action = {
+      move_type: "APPLY_WAIVER",
+      unlock_id: params.unlockWaiverId,
+    };
+  }
+
   return streamControlTowerEvents({
     url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/time-travel`,
     method: "POST",
-    body: {
-      thread_id: params.threadId,
-      nl_constraint: params.nlConstraint ?? null,
-      unlock_waiver_id: params.unlockWaiverId ?? null,
-      mode: params.mode,
-    },
+    body,
     adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
     signal: params.signal,
     onOpen: params.onOpen,

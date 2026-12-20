@@ -22,6 +22,10 @@ import psycopg
 
 from control_tower.config import Settings
 from control_tower.db.postgres import apply_migrations, connect
+from control_tower.domain.force_majeure import (
+    DEFAULT_WAVE_THRESHOLD_M,
+    DEFAULT_WIND_GUST_THRESHOLD_KMH,
+)
 from control_tower.evals.chaos import ChaosReport
 from control_tower.evals.metrics import AblationRow, EvalReport, MetricResult
 from control_tower.evals.runner import (
@@ -29,6 +33,9 @@ from control_tower.evals.runner import (
     build_incident_problem,
     contract_specs_from_ground_truth,
 )
+from control_tower.external.dgt_datex2 import DgtTrafficClient
+from control_tower.external.open_meteo import OpenMeteoClient
+from control_tower.external.osrm import OsrmRouteClient
 from control_tower.graph.builder import GraphDependencies
 from control_tower.graph.decision_engine import (
     DeterministicDecisionEngine,
@@ -82,12 +89,18 @@ from .schemas import (
     AblationResponse,
     ContractClauseBox,
     ContractPageMetadata,
+    DgtIncidentPinView,
+    GeospatialTelemetryProvenance,
     IncidentListResponse,
     IncidentSummary,
     LakehouseDeltaDiffResponse,
     NetworkBounds,
     NetworkNodeView,
     NetworkResponse,
+    NetworkTelemetryResponse,
+    NodeInventoryBaselineView,
+    NodeWeatherView,
+    OsrmRouteView,
     SplitFilter,
 )
 
@@ -218,6 +231,8 @@ class ApiRuntime:
             self.llm = resolve_llm_client(self.settings)
         self._contracts_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+        self._telemetry_cache: NetworkTelemetryResponse | None = None
         self._reserved_threads: set[str] = set()
         self._reserved_branches: dict[str, set[str]] = {}
 
@@ -322,6 +337,157 @@ class ApiRuntime:
                 "skus": len(NETWORK.skus),
             },
         )
+
+    def network_telemetry(
+        self,
+        *,
+        max_dgt_pins: int = 80,
+    ) -> NetworkTelemetryResponse:
+        """Return cached real OSRM polylines, Open-Meteo, DGT pins and stock."""
+        with self._telemetry_lock:
+            if self._telemetry_cache is not None:
+                return self._telemetry_cache
+
+            feed_mode: Literal["live", "snapshot"] = (
+                "snapshot"
+                if self.settings.app_mode == "replay"
+                else self.settings.external_feeds_mode
+            )
+
+            osrm_snap = OsrmRouteClient(snapshot_dir=self.snapshot_dir).fetch(
+                mode=feed_mode
+            )
+            meteo_snap = OpenMeteoClient(snapshot_dir=self.snapshot_dir).fetch(
+                mode=feed_mode
+            )
+            dgt_snap = DgtTrafficClient(snapshot_dir=self.snapshot_dir).fetch(
+                mode=feed_mode
+            )
+
+            osrm_routes = tuple(
+                OsrmRouteView(
+                    route_id=route.route_id,
+                    source_node_id=route.source_node_id,
+                    target_node_id=route.target_node_id,
+                    corridor=route.corridor,
+                    distance_km=route.distance_km,
+                    duration_hours=route.duration_hours,
+                    coordinates=tuple(
+                        (float(coord[0]), float(coord[1]))
+                        for coord in route.geometry.coordinates
+                    ),
+                )
+                for route in osrm_snap.records
+            )
+
+            marine_weather = tuple(
+                NodeWeatherView(
+                    node_id=obs.node_id,
+                    wave_height_m=obs.wave_height_m,
+                    wind_gusts_kmh=obs.wind_gusts_kmh,
+                    wind_speed_kmh=obs.wind_speed_kmh,
+                    temperature_c=obs.temperature_c,
+                    precipitation_mm=obs.precipitation_mm,
+                    storm_alert=bool(
+                        (
+                            obs.wave_height_m is not None
+                            and obs.wave_height_m >= DEFAULT_WAVE_THRESHOLD_M
+                        )
+                        or (
+                            obs.wind_gusts_kmh is not None
+                            and obs.wind_gusts_kmh >= DEFAULT_WIND_GUST_THRESHOLD_KMH
+                        )
+                    ),
+                )
+                for obs in meteo_snap.records
+            )
+
+            alert_rank = {
+                "NEGRO": 0,
+                "ROJO": 1,
+                "NARANJA": 2,
+                "AMARILLO": 3,
+                "BLANCO": 4,
+            }
+            sorted_dgt = sorted(
+                dgt_snap.incidents,
+                key=lambda item: (
+                    0 if item.force_majeure_eligible else 1,
+                    0 if item.is_full_closure else (1 if item.is_closure else 2),
+                    alert_rank.get(item.alert_level, 5),
+                    item.distance_to_corridor_km,
+                    item.incident_id,
+                ),
+            )
+            dgt_pins = tuple(
+                DgtIncidentPinView(
+                    incident_id=item.incident_id,
+                    road_name=item.road_name,
+                    corridor_id=item.corridor_id,
+                    latitude=item.latitude,
+                    longitude=item.longitude,
+                    province=item.province,
+                    municipality=item.municipality,
+                    cause_type=item.cause_type,
+                    alert_level=item.alert_level,
+                    is_closure=item.is_closure,
+                    is_full_closure=item.is_full_closure,
+                    force_majeure_eligible=item.force_majeure_eligible,
+                    telemetry_sha256=item.telemetry_sha256,
+                )
+                for item in sorted_dgt[:max_dgt_pins]
+            )
+
+            by_node_sku: dict[str, dict[str, float]] = {}
+            for row in self.dataset.erp_baseline.inventory:
+                node_bucket = by_node_sku.setdefault(row.node_id, {})
+                node_bucket[row.sku_id] = round(
+                    node_bucket.get(row.sku_id, 0.0) + float(row.quantity_t),
+                    2,
+                )
+
+            storage_specs: list[tuple[str, float]] = [
+                *((term.node_id, 500.0) for term in NETWORK.terminals),
+                *((hub.node_id, 360.0) for hub in NETWORK.hubs),
+            ]
+            node_inventories = tuple(
+                NodeInventoryBaselineView(
+                    node_id=node_id,
+                    total_tonnes=round(
+                        sum(by_node_sku.get(node_id, {}).values(), 0.0),
+                        2,
+                    ),
+                    capacity_tonnes=capacity_t,
+                    by_sku_tonnes=dict(sorted(by_node_sku.get(node_id, {}).items())),
+                )
+                for node_id, capacity_t in storage_specs
+            )
+
+            effective_mode: Literal["live", "snapshot"] = (
+                "live"
+                if osrm_snap.mode == "live"
+                and meteo_snap.mode == "live"
+                and dgt_snap.mode == "live"
+                else "snapshot"
+            )
+            telemetry = NetworkTelemetryResponse(
+                osrm_routes=osrm_routes,
+                marine_weather=marine_weather,
+                dgt_incidents=dgt_pins,
+                dgt_total_count=len(dgt_snap.incidents),
+                dgt_force_majeure_count=sum(
+                    1 for item in dgt_snap.incidents if item.force_majeure_eligible
+                ),
+                node_inventories=node_inventories,
+                provenance=GeospatialTelemetryProvenance(
+                    mode=effective_mode,
+                    osrm_sha256=osrm_snap.snapshot_sha256,
+                    open_meteo_sha256=meteo_snap.snapshot_sha256,
+                    dgt_sha256=dgt_snap.snapshot_sha256,
+                ),
+            )
+            self._telemetry_cache = telemetry
+            return telemetry
 
     # --- Lakehouse -----------------------------------------------------------
     def delta_diff(self) -> LakehouseDeltaDiffResponse:

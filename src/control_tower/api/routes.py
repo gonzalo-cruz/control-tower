@@ -44,6 +44,7 @@ from .schemas import (
     IncidentListResponse,
     LakehouseDeltaDiffResponse,
     NetworkResponse,
+    NetworkTelemetryResponse,
     RunIncidentRequest,
     SplitFilter,
     ThreadStateResponse,
@@ -418,6 +419,12 @@ async def thread_state(
 def network(request: Request) -> NetworkResponse:
     """Return synthetic Iberian terminals, hubs, customers, SKUs and edges."""
     return _runtime(request).network()
+
+
+@router.get("/network/telemetry", response_model=NetworkTelemetryResponse)
+def network_telemetry(request: Request) -> NetworkTelemetryResponse:
+    """Return OSRM polylines, Open-Meteo marine, DGT pins and node stock."""
+    return _runtime(request).network_telemetry()
 
 
 # --- Lakehouse --------------------------------------------------------------

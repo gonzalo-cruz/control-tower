@@ -135,10 +135,10 @@ export const IBERIA_INITIAL_CAMERA = {
  * Kept in one isolated module so React/CSS surfaces never embed literal color codes.
  */
 export const MAP_PAINT_TOKENS = {
-  landBase: "rgba(215, 222, 232, 0.36)",
-  landActive: "rgba(96, 188, 240, 0.88)",
-  seaBase: "rgba(96, 188, 240, 0.52)",
-  seaFractured: "rgba(239, 68, 68, 0.94)",
+  landBase: "rgba(215, 222, 232, 0.24)",
+  landActive: "rgba(96, 188, 240, 0.52)",
+  seaBase: "rgba(96, 188, 240, 0.28)",
+  seaFractured: "rgba(239, 68, 68, 0.56)",
   terminalFill: "#EFF0EE",
   hubFill: "#60BCF0",
   disruptedFill: "#EF4444",
@@ -147,3 +147,120 @@ export const MAP_PAINT_TOKENS = {
   labelInk: "#E2E6EC",
   labelDisrupted: "#FCA5A5",
 } as const;
+
+export type RgbaTuple = [number, number, number, number];
+
+/**
+ * Isolated RGBA WebGL color tokens for Deck.gl layers (Surgical Carbon / Rim).
+ * Keeps React/CSS components free of hardcoded color literals.
+ */
+export const DECK_COLOR_TOKENS: Record<string, RgbaTuple> = {
+  osrmTrackBase: [188, 198, 212, 42],
+  osrmTrackActive: [96, 188, 240, 118],
+  osrmTrackDisrupted: [239, 68, 68, 95],
+  tripTruckNominal: [228, 233, 240, 220],
+  tripTruckSurge: [245, 166, 35, 245],
+  tripRailActive: [96, 188, 240, 245],
+  tripForkActive: [52, 211, 153, 245],
+  tripDisrupted: [239, 68, 68, 150],
+  seaArcCalmSource: [56, 162, 224, 215],
+  seaArcCalmTarget: [148, 218, 255, 235],
+  seaArcWarnSource: [245, 158, 11, 225],
+  seaArcWarnTarget: [251, 191, 36, 215],
+  seaArcFractureSource: [239, 68, 68, 248],
+  seaArcFractureTarget: [245, 158, 11, 235],
+  seaArcFractureBridge: [239, 68, 68, 78],
+  columnTerminal: [212, 220, 232, 195],
+  columnHub: [96, 188, 240, 205],
+  columnDepleted: [245, 158, 11, 232],
+  columnCritical: [239, 68, 68, 242],
+  columnForkHealthy: [52, 211, 153, 225],
+  columnStroke: [10, 12, 16, 240],
+  dgtNegro: [239, 68, 68, 248],
+  dgtRojo: [245, 158, 11, 240],
+  dgtNaranja: [251, 191, 36, 185],
+  dgtAmarillo: [148, 163, 184, 138],
+  dgtBlanco: [148, 163, 184, 110],
+  dgtPulseRing: [239, 68, 68, 160],
+  dgtPulseRingSoft: [245, 158, 11, 125],
+  dgtStroke: [8, 9, 11, 235],
+};
+
+export interface SeaCabotageArcSpec {
+  id: string;
+  label: string;
+  basin: "MEDITERRANEAN" | "ATLANTIC";
+  sourceNodeId: string;
+  targetNodeId: string;
+  sourcePosition: [number, number];
+  targetPosition: [number, number];
+  /** Offshore fracture endpoints when Open-Meteo storm breaks the sea arc */
+  fracturePointA: [number, number];
+  fracturePointB: [number, number];
+  tilt: number;
+  height: number;
+}
+
+export const SEA_CABOTAGE_ARCS: readonly SeaCabotageArcSpec[] = [
+  {
+    id: "SEA-CAR-VAL",
+    label: "Cartagena -> Valencia Cabotage",
+    basin: "MEDITERRANEAN",
+    sourceNodeId: "TERM-CAR",
+    targetNodeId: "HUB-VAL",
+    sourcePosition: [-0.986, 37.605],
+    targetPosition: [-0.228, 39.654],
+    fracturePointA: [0.34, 38.22],
+    fracturePointB: [0.46, 39.02],
+    tilt: 26,
+    height: 0.46,
+  },
+  {
+    id: "SEA-VAL-TAR",
+    label: "Valencia -> Tarragona Cabotage",
+    basin: "MEDITERRANEAN",
+    sourceNodeId: "HUB-VAL",
+    targetNodeId: "TERM-TAR",
+    sourcePosition: [-0.228, 39.654],
+    targetPosition: [1.245, 41.118],
+    fracturePointA: [0.76, 40.06],
+    fracturePointB: [1.14, 40.64],
+    tilt: 24,
+    height: 0.42,
+  },
+  {
+    id: "SEA-HUE-ATL-SOUTH",
+    label: "Huelva -> Cape Finisterre Atlantic Leg",
+    basin: "ATLANTIC",
+    sourceNodeId: "TERM-HUE",
+    targetNodeId: "TERM-BIL",
+    sourcePosition: [-6.944, 37.261],
+    targetPosition: [-9.65, 42.95],
+    fracturePointA: [-9.45, 39.4],
+    fracturePointB: [-9.85, 41.4],
+    tilt: -38,
+    height: 0.36,
+  },
+  {
+    id: "SEA-ATL-NORTH-BIL",
+    label: "Cape Finisterre -> Bilbao Cantabrian Leg",
+    basin: "ATLANTIC",
+    sourceNodeId: "TERM-HUE",
+    targetNodeId: "TERM-BIL",
+    sourcePosition: [-9.65, 42.95],
+    targetPosition: [-2.935, 43.263],
+    fracturePointA: [-7.4, 43.75],
+    fracturePointB: [-5.1, 43.85],
+    tilt: 32,
+    height: 0.34,
+  },
+] as const;
+
+/** Scenario-to-corridor map for SSE-reactive DGT DATEX II pin pulsing. */
+export const SCENARIO_DGT_CORRIDORS: Record<ScenarioId, readonly string[]> = {
+  S1: ["AP-7", "A-30", "A-3", "A-4"],
+  S2: ["AP-7", "AP-2", "A-2", "AP-68"],
+  S3: ["A-4", "A-3", "A-2", "A-42"],
+  S4: ["A-66", "A-5", "A-4"],
+  S5: ["AP-68", "AP-1", "A-1", "A-2"],
+};

@@ -241,6 +241,90 @@ class NetworkResponse(BaseModel):
     counts: dict[str, int]
 
 
+class OsrmRouteView(BaseModel):
+    """Real OSRM motorway polyline for Deck.gl TripsLayer convoy routing."""
+
+    model_config = _FROZEN
+
+    route_id: str
+    source_node_id: str
+    target_node_id: str
+    corridor: str
+    distance_km: float = Field(gt=0.0)
+    duration_hours: float = Field(gt=0.0)
+    coordinates: tuple[tuple[float, float], ...] = Field(min_length=2)
+
+
+class NodeWeatherView(BaseModel):
+    """Open-Meteo marine and wind telemetry observation at an Iberian node."""
+
+    model_config = _FROZEN
+
+    node_id: str
+    wave_height_m: float | None = None
+    wind_gusts_kmh: float | None = None
+    wind_speed_kmh: float | None = None
+    temperature_c: float | None = None
+    precipitation_mm: float | None = None
+    storm_alert: bool = False
+
+
+class DgtIncidentPinView(BaseModel):
+    """Geocoded DGT DATEX II highway incident pin for the 2.5D theatre."""
+
+    model_config = _FROZEN
+
+    incident_id: str
+    road_name: str
+    corridor_id: str
+    latitude: float
+    longitude: float
+    province: str | None = None
+    municipality: str | None = None
+    cause_type: str | None = None
+    alert_level: Literal["NEGRO", "ROJO", "NARANJA", "AMARILLO", "BLANCO"]
+    is_closure: bool
+    is_full_closure: bool
+    force_majeure_eligible: bool
+    telemetry_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class NodeInventoryBaselineView(BaseModel):
+    """Baseline ERP stock height for Deck.gl 3D ColumnLayer at each node."""
+
+    model_config = _FROZEN
+
+    node_id: str
+    total_tonnes: float = Field(ge=0.0)
+    capacity_tonnes: float = Field(gt=0.0)
+    by_sku_tonnes: dict[str, float]
+
+
+class GeospatialTelemetryProvenance(BaseModel):
+    """SHA-256 provenance digests for geospatial map layers."""
+
+    model_config = _FROZEN
+
+    mode: Literal["live", "snapshot"]
+    osrm_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    open_meteo_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    dgt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class NetworkTelemetryResponse(BaseModel):
+    """Real OSRM routes, Open-Meteo marine/wind, DGT pins and 8-node inventory."""
+
+    model_config = _FROZEN
+
+    osrm_routes: tuple[OsrmRouteView, ...]
+    marine_weather: tuple[NodeWeatherView, ...]
+    dgt_incidents: tuple[DgtIncidentPinView, ...]
+    dgt_total_count: int = Field(ge=0)
+    dgt_force_majeure_count: int = Field(ge=0)
+    node_inventories: tuple[NodeInventoryBaselineView, ...]
+    provenance: GeospatialTelemetryProvenance
+
+
 class HealthResponse(BaseModel):
     """Public liveness payload (never exposes secrets)."""
 
@@ -361,6 +445,8 @@ __all__ = [
     "BranchListResponse",
     "ContractClauseBox",
     "ContractPageMetadata",
+    "DgtIncidentPinView",
+    "GeospatialTelemetryProvenance",
     "HealthResponse",
     "HitlPayloadResponse",
     "HitlResumeRequest",
@@ -370,6 +456,10 @@ __all__ = [
     "NetworkBounds",
     "NetworkNodeView",
     "NetworkResponse",
+    "NetworkTelemetryResponse",
+    "NodeInventoryBaselineView",
+    "NodeWeatherView",
+    "OsrmRouteView",
     "RunIncidentRequest",
     "StructuredUnlockAction",
     "ThreadStateResponse",

@@ -202,6 +202,19 @@ def test_health_incidents_network_pdf_png_and_bbox(api_env: dict[str, Any]) -> N
     )
     assert net["bounds"]["min_latitude"] <= 37.605 <= net["bounds"]["max_latitude"]
 
+    telemetry_resp = client.get("/network/telemetry")
+    assert telemetry_resp.status_code == 200
+    tel = telemetry_resp.json()
+    assert len(tel["osrm_routes"]) == 17
+    assert len(tel["osrm_routes"][0]["coordinates"]) >= 2
+    assert len(tel["marine_weather"]) == 8
+    assert tel["dgt_total_count"] > 0
+    assert len(tel["dgt_incidents"]) > 0
+    assert len(tel["node_inventories"]) == 8
+    assert all(inv["total_tonnes"] > 0 for inv in tel["node_inventories"])
+    assert len(tel["provenance"]["osrm_sha256"]) == 64
+    assert len(tel["provenance"]["dgt_sha256"]) == 64
+
     meta_response = client.get("/contracts/CTR-IBERPLAST-2026-ADD/page/4/metadata")
     assert meta_response.status_code == 200
     meta = meta_response.json()

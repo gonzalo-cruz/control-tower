@@ -1,9 +1,18 @@
 import type {
+  ContradictionRecord,
   ControlTowerSseEvent,
   ControlTowerSseEventName,
+  InventoryTrajectoryPoint,
+  ParetoAnchor,
+  ParetoPointSummary,
+  SolverFlowRecord,
+  SolverStatus,
+  UnlockMoveSummary,
 } from "@/types/control-tower";
 
 const KNOWN_EVENTS: ReadonlySet<ControlTowerSseEventName> = new Set([
+  "run_started",
+  "run_completed",
   "node_started",
   "node_completed",
   "contradiction_detected",
@@ -14,6 +23,241 @@ const KNOWN_EVENTS: ReadonlySet<ControlTowerSseEventName> = new Set([
   "erp_committed",
   "error",
 ]);
+
+const NODE_ID_ALIASES: Record<string, string> = {
+  intake: "intake_node",
+  optimizer: "optimizer_node",
+  waiver_arbitrage: "waiver_arbitrage_node",
+};
+
+function normalizeNodeId(raw: unknown): string {
+  const id = typeof raw === "string" ? raw : "unknown";
+  return NODE_ID_ALIASES[id] ?? id;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function normalizeParetoPoints(record: Record<string, unknown>): {
+  status: SolverStatus;
+  points: ParetoPointSummary[];
+  recommendedPlanId: string | null;
+  exposureEur: number | null;
+} {
+  if (Array.isArray(record.points)) {
+    return {
+      status: (typeof record.status === "string"
+        ? record.status
+        : "OPTIMAL") as SolverStatus,
+      points: record.points as ParetoPointSummary[],
+      recommendedPlanId:
+        typeof record.recommended_plan_id === "string"
+          ? record.recommended_plan_id
+          : null,
+      exposureEur:
+        typeof record.exposure_at_risk_eur === "number"
+          ? record.exposure_at_risk_eur
+          : null,
+    };
+  }
+
+  const frontier = asRecord(record.pareto_frontier);
+  const rawPlans = Array.isArray(frontier?.plans) ? frontier.plans : [];
+  const points: ParetoPointSummary[] = [];
+
+  for (const rawPlan of rawPlans) {
+    const plan = asRecord(rawPlan);
+    if (!plan) {
+      continue;
+    }
+    const metrics = asRecord(plan.metrics);
+    const rawFlows = Array.isArray(plan.flows)
+      ? (plan.flows as SolverFlowRecord[])
+      : undefined;
+    const rawInv = Array.isArray(plan.inventory_trajectory)
+      ? (plan.inventory_trajectory as InventoryTrajectoryPoint[])
+      : undefined;
+
+    points.push({
+      plan_id: typeof plan.plan_id === "string" ? plan.plan_id : `plan-${points.length}`,
+      anchor: (typeof plan.anchor === "string"
+        ? plan.anchor
+        : "BALANCED") as ParetoAnchor,
+      total_cost_eur: asNumber(metrics?.total_cost_eur ?? plan.total_cost_eur),
+      total_delay_hours: asNumber(
+        metrics?.total_delay_hours ?? plan.total_delay_hours,
+      ),
+      total_scope3_tco2e: asNumber(
+        metrics?.scope3_tco2e ?? plan.total_scope3_tco2e,
+      ),
+      vip_cliffs_triggered: asNumber(
+        metrics?.vip_cliffs_triggered ?? plan.vip_cliffs_triggered,
+      ),
+      cliff_penalty_eur: asNumber(metrics?.cliff_penalty_eur),
+      sla_penalty_eur: asNumber(metrics?.sla_penalty_eur),
+      status: (typeof plan.status === "string"
+        ? plan.status
+        : "OPTIMAL") as SolverStatus,
+      flows: rawFlows,
+      inventory_trajectory: rawInv,
+    });
+  }
+
+  const selectedPlanId =
+    typeof record.selected_plan_id === "string"
+      ? record.selected_plan_id
+      : points[0]?.plan_id ?? null;
+
+  const selected =
+    points.find((pt) => pt.plan_id === selectedPlanId) ?? points[0] ?? null;
+  const maxCost =
+    points.length > 0
+      ? Math.max(...points.map((pt) => pt.total_cost_eur))
+      : null;
+
+  return {
+    status: (typeof frontier?.status === "string"
+      ? frontier.status
+      : typeof record.plan_status === "string"
+        ? record.plan_status
+        : "OPTIMAL") as SolverStatus,
+    points,
+    recommendedPlanId: selectedPlanId,
+    exposureEur: selected ? selected.total_cost_eur : maxCost,
+  };
+}
+
+function normalizeContradiction(raw: unknown): ContradictionRecord | null {
+  const item = asRecord(raw);
+  if (!item) {
+    return null;
+  }
+  const nestedCitation = asRecord(item.citation);
+  const rawBbox =
+    (Array.isArray(nestedCitation?.bbox) ? nestedCitation.bbox : null) ??
+    (Array.isArray(item.bbox_json) ? item.bbox_json : null) ??
+    (Array.isArray(item.bbox) ? item.bbox : null) ?? [0, 0, 0, 0];
+  const bbox: [number, number, number, number] = [
+    asNumber(rawBbox[0]),
+    asNumber(rawBbox[1]),
+    asNumber(rawBbox[2]),
+    asNumber(rawBbox[3]),
+  ];
+
+  return {
+    contradiction_id:
+      typeof item.contradiction_id === "string"
+        ? item.contradiction_id
+        : "CONTRA-UNKNOWN",
+    severity: (typeof item.severity === "string"
+      ? item.severity
+      : "CONTRADICTION_CRITICAL") as ContradictionRecord["severity"],
+    trap_class:
+      typeof item.trap_class === "string"
+        ? item.trap_class
+        : typeof item.category === "string"
+          ? item.category
+          : "CONTRACT_CONFLICT",
+    erp_table: typeof item.erp_table === "string" ? item.erp_table : "erp.orders",
+    erp_row_pk:
+      typeof item.erp_row_pk === "string"
+        ? item.erp_row_pk
+        : typeof item.entity_id === "string"
+          ? item.entity_id
+          : "—",
+    erp_value:
+      typeof item.erp_value === "string"
+        ? item.erp_value
+        : String(item.erp_value ?? "—"),
+    contract_value:
+      typeof item.contract_value === "string"
+        ? item.contract_value
+        : String(item.contract_value ?? "—"),
+    financial_delta_eur:
+      typeof item.financial_delta_eur === "number"
+        ? item.financial_delta_eur
+        : null,
+    citation: {
+      pdf_id:
+        typeof nestedCitation?.pdf_id === "string"
+          ? nestedCitation.pdf_id
+          : typeof item.pdf_id === "string"
+            ? item.pdf_id
+            : "CONTRACT",
+      page_number: asNumber(nestedCitation?.page_number ?? item.page_number, 1),
+      clause_id:
+        typeof nestedCitation?.clause_id === "string"
+          ? nestedCitation.clause_id
+          : typeof item.clause_id === "string"
+            ? item.clause_id
+            : "—",
+      bbox,
+      verbatim_quote:
+        typeof nestedCitation?.verbatim_quote === "string"
+          ? nestedCitation.verbatim_quote
+          : typeof item.verbatim_quote === "string"
+            ? item.verbatim_quote
+            : "",
+    },
+  };
+}
+
+function normalizeUnlockMoves(rawList: unknown): UnlockMoveSummary[] {
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+  const normalized: UnlockMoveSummary[] = [];
+  for (const raw of rawList) {
+    const item = asRecord(raw);
+    if (!item) {
+      continue;
+    }
+    normalized.push({
+      waiver_id:
+        typeof item.waiver_id === "string"
+          ? item.waiver_id
+          : typeof item.unlock_id === "string"
+            ? item.unlock_id
+            : `unlock-${normalized.length}`,
+      title:
+        typeof item.title === "string"
+          ? item.title
+          : typeof item.description === "string"
+            ? item.description
+            : typeof item.move_type === "string"
+              ? item.move_type
+              : "Contractual unlock move",
+      mechanism:
+        typeof item.mechanism === "string"
+          ? item.mechanism
+          : typeof item.move_type === "string"
+            ? item.move_type
+            : "APPLY_WAIVER",
+      clause_id: typeof item.clause_id === "string" ? item.clause_id : "—",
+      fee_eur: asNumber(item.fee_eur),
+      gross_savings_eur: asNumber(item.gross_savings_eur),
+      net_roi_eur: asNumber(item.net_roi_eur),
+      roi_multiple:
+        typeof item.roi_multiple === "number" ? item.roi_multiple : null,
+      telemetry_sha256:
+        typeof item.telemetry_sha256 === "string"
+          ? item.telemetry_sha256
+          : null,
+      notice_deadline_hours:
+        typeof item.notice_deadline_hours === "number"
+          ? item.notice_deadline_hours
+          : null,
+    });
+  }
+  return normalized;
+}
 
 export interface SseStreamOptions {
   url: string;
@@ -134,18 +378,137 @@ export function decodeControlTowerEvent(
     return null;
   }
 
-  const normalized: Record<string, unknown> = {
-    incident_id: typeof record.incident_id === "string" ? record.incident_id : "unknown",
-    branch_id: typeof record.branch_id === "string" ? record.branch_id : "v1",
+  const base: Record<string, unknown> = {
+    incident_id:
+      typeof record.incident_id === "string" ? record.incident_id : "unknown",
+    thread_id:
+      typeof record.thread_id === "string" ? record.thread_id : undefined,
+    branch_id:
+      typeof record.branch_id === "string" ? record.branch_id : "v1",
     timestamp_utc:
       typeof record.timestamp_utc === "string"
         ? record.timestamp_utc
-        : new Date().toISOString(),
-    ...record,
+        : typeof record.timestamp === "string"
+          ? record.timestamp
+          : new Date().toISOString(),
+    sequence:
+      typeof record.seq === "number"
+        ? record.seq
+        : typeof record.sequence === "number"
+          ? record.sequence
+          : undefined,
     event: candidateEvent,
   };
 
-  return normalized as unknown as ControlTowerSseEvent;
+  if (candidateEvent === "node_started" || candidateEvent === "node_completed") {
+    return {
+      ...record,
+      ...base,
+      node: normalizeNodeId(record.node),
+      cached:
+        Boolean(record.cached) ||
+        record.status === "skipped",
+    } as unknown as ControlTowerSseEvent;
+  }
+
+  if (candidateEvent === "pareto_ready") {
+    const normalizedPareto = normalizeParetoPoints(record);
+    return {
+      ...record,
+      ...base,
+      status: normalizedPareto.status,
+      points: normalizedPareto.points,
+      recommended_plan_id: normalizedPareto.recommendedPlanId,
+      exposure_at_risk_eur: normalizedPareto.exposureEur,
+    } as unknown as ControlTowerSseEvent;
+  }
+
+  if (candidateEvent === "contradiction_detected") {
+    const contradiction = normalizeContradiction(record.contradiction);
+    if (!contradiction) {
+      return null;
+    }
+    return {
+      ...record,
+      ...base,
+      contradiction,
+    } as unknown as ControlTowerSseEvent;
+  }
+
+  if (candidateEvent === "unlock_moves_ready") {
+    return {
+      ...record,
+      ...base,
+      unlock_moves: normalizeUnlockMoves(record.unlock_moves),
+    } as unknown as ControlTowerSseEvent;
+  }
+
+  if (candidateEvent === "interrupt_waiting") {
+    const payload = asRecord(record.payload);
+    const dryRun = asRecord(payload?.dry_run_artifact);
+    return {
+      ...record,
+      ...base,
+      checkpoint_id:
+        typeof record.checkpoint_id === "string"
+          ? record.checkpoint_id
+          : typeof payload?.checkpoint_id === "string"
+            ? payload.checkpoint_id
+            : "hitl",
+      idempotency_key:
+        typeof record.idempotency_key === "string"
+          ? record.idempotency_key
+          : typeof dryRun?.idempotency_key === "string"
+            ? dryRun.idempotency_key
+            : typeof payload?.idempotency_key === "string"
+              ? payload.idempotency_key
+              : `${base.incident_id}:${base.branch_id}`,
+      diff_sha256:
+        typeof record.diff_sha256 === "string"
+          ? record.diff_sha256
+          : typeof dryRun?.diff_sha256 === "string"
+            ? dryRun.diff_sha256
+            : null,
+      legal_notice_sha256:
+        typeof record.legal_notice_sha256 === "string"
+          ? record.legal_notice_sha256
+          : typeof dryRun?.legal_notice_sha256 === "string"
+            ? dryRun.legal_notice_sha256
+            : null,
+    } as unknown as ControlTowerSseEvent;
+  }
+
+  if (candidateEvent === "erp_committed") {
+    const receipt = asRecord(record.receipt);
+    return {
+      ...record,
+      ...base,
+      idempotency_key:
+        typeof record.idempotency_key === "string"
+          ? record.idempotency_key
+          : typeof receipt?.idempotency_key === "string"
+            ? receipt.idempotency_key
+            : "committed",
+      diff_sha256:
+        typeof record.diff_sha256 === "string"
+          ? record.diff_sha256
+          : typeof receipt?.diff_sha256 === "string"
+            ? receipt.diff_sha256
+            : "",
+      legal_notice_sha256:
+        typeof record.legal_notice_sha256 === "string"
+          ? record.legal_notice_sha256
+          : typeof receipt?.legal_notice_sha256 === "string"
+            ? receipt.legal_notice_sha256
+            : null,
+      rows_affected: asNumber(record.rows_affected ?? receipt?.rows_affected),
+    } as unknown as ControlTowerSseEvent;
+  }
+
+  return {
+    ...record,
+    ...base,
+  } as unknown as ControlTowerSseEvent;
 }
 
 /**

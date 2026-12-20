@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import type * as maplibregl from "maplibre-gl";
 import {
   GRAPH_PIPELINE_NODES,
   HEADLINE_SCENARIOS,
@@ -12,6 +13,7 @@ import {
   type DataRegionState,
   type InspectorTab,
   type LakehouseHealthResponse,
+  type NetworkTelemetryResponse,
   type NodeRunStatus,
   type ParetoPointSummary,
   type ScenarioId,
@@ -20,6 +22,7 @@ import {
 } from "@/types/control-tower";
 import {
   fetchLakehouseHealth,
+  fetchNetworkTelemetry,
   getApiBaseUrl,
   openScenarioSseStream,
   openTimeTravelForkStream,
@@ -27,6 +30,7 @@ import {
 import { buildFeedTickers } from "@/lib/feeds";
 import { CommandRail } from "@/components/shell/CommandRail";
 import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
+import { IberianDeckOverlay } from "@/components/map/IberianDeckOverlay";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
@@ -74,11 +78,14 @@ export function ControlTowerShell() {
   );
   const [pipelineExpanded, setPipelineExpanded] = useState(false);
 
-  /* Lakehouse health + 5 Iberian feeds state */
+  /* Lakehouse health + 5 Iberian feeds + Deck.gl geospatial telemetry state */
   const [lakehouseHealth, setLakehouseHealth] =
     useState<LakehouseHealthResponse | null>(null);
   const [lakehouseState, setLakehouseState] = useState<DataRegionState>("loading");
   const [lakehouseError, setLakehouseError] = useState<string | null>(null);
+  const [networkTelemetry, setNetworkTelemetry] =
+    useState<NetworkTelemetryResponse | null>(null);
+  const [mapInstance, setMapInstance] = useState<maplibregl.Map | null>(null);
 
   /* Live SSE execution state */
   const streamHandleRef = useRef<{ cancel: () => void } | null>(null);
@@ -91,6 +98,7 @@ export function ControlTowerShell() {
   );
   const [contradictions, setContradictions] = useState<ContradictionRecord[]>([]);
   const [paretoPoints, setParetoPoints] = useState<ParetoPointSummary[]>([]);
+  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [unlockMoves, setUnlockMoves] = useState<UnlockMoveSummary[]>([]);
   const [exposureEur, setExposureEur] = useState<number | null>(null);
   const [hitlReceipt, setHitlReceipt] = useState<{
@@ -116,6 +124,18 @@ export function ControlTowerShell() {
     () => buildFeedTickers(lakehouseHealth),
     [lakehouseHealth],
   );
+
+  const activePlan = useMemo(
+    () =>
+      paretoPoints.find((point) => point.plan_id === selectedPlanId) ??
+      paretoPoints[0] ??
+      null,
+    [paretoPoints, selectedPlanId],
+  );
+
+  const handleMapReady = useCallback((map: maplibregl.Map) => {
+    setMapInstance(map);
+  }, []);
 
   const completedNodesCount = useMemo(
     () =>
@@ -172,19 +192,28 @@ export function ControlTowerShell() {
     setLakehouseState("loading");
     setLakehouseError(null);
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 3500);
+    const timeout = window.setTimeout(() => controller.abort(), 5000);
     try {
-      const payload = await fetchLakehouseHealth(controller.signal);
-      setLakehouseHealth(payload);
-      setLakehouseState("ready");
-    } catch (err) {
-      setLakehouseHealth(null);
-      setLakehouseState("error");
-      setLakehouseError(
-        err instanceof Error
-          ? `${err.message} (${getApiBaseUrl()}/lakehouse/health)`
-          : "Unable to query /lakehouse/health.",
-      );
+      const [healthResult, telemetryResult] = await Promise.allSettled([
+        fetchLakehouseHealth(controller.signal),
+        fetchNetworkTelemetry(controller.signal),
+      ]);
+      if (telemetryResult.status === "fulfilled") {
+        setNetworkTelemetry(telemetryResult.value);
+      }
+      if (healthResult.status === "fulfilled") {
+        setLakehouseHealth(healthResult.value);
+        setLakehouseState("ready");
+      } else {
+        setLakehouseHealth(null);
+        setLakehouseState("error");
+        const err = healthResult.reason;
+        setLakehouseError(
+          err instanceof Error
+            ? `${err.message} (${getApiBaseUrl()}/lakehouse/health)`
+            : "Unable to query /lakehouse/health.",
+        );
+      }
     } finally {
       window.clearTimeout(timeout);
     }
@@ -227,6 +256,9 @@ export function ControlTowerShell() {
         break;
       case "pareto_ready":
         setParetoPoints(event.points);
+        setSelectedPlanId(
+          event.recommended_plan_id ?? event.points[0]?.plan_id ?? null,
+        );
         if (typeof event.exposure_at_risk_eur === "number") {
           setExposureEur(event.exposure_at_risk_eur);
         }
@@ -270,6 +302,18 @@ export function ControlTowerShell() {
           committed: true,
         });
         break;
+      case "run_started":
+        setStreamState("streaming");
+        break;
+      case "run_completed":
+        if (event.interrupt) {
+          setStreamState("interrupted");
+        } else {
+          setStreamState((prev) =>
+            prev === "interrupted" || prev === "error" ? prev : "completed",
+          );
+        }
+        break;
       case "error":
         setStreamState("error");
         setStreamError(`${event.code}: ${event.message}`);
@@ -288,6 +332,7 @@ export function ControlTowerShell() {
     setNodeStatuses(initialNodeStatuses());
     setContradictions([]);
     setParetoPoints([]);
+    setSelectedPlanId(null);
     setUnlockMoves([]);
     setExposureEur(null);
     setHitlReceipt(null);
@@ -332,6 +377,7 @@ export function ControlTowerShell() {
       const handle = openTimeTravelForkStream({
         incidentId: selectedScenario.incidentId,
         threadId: activeThreadId,
+        parentBranchId: activeBranchId,
         nlConstraint: trimmed,
         mode: runtimeMode,
         adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
@@ -341,10 +387,14 @@ export function ControlTowerShell() {
           setStreamState("error");
           setStreamError(err.message);
         },
+        onComplete: () => {
+          setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
+        },
       });
       streamHandleRef.current = handle;
     },
     [
+      activeBranchId,
       activeThreadId,
       adminApiKey,
       handleSseEvent,
@@ -390,10 +440,21 @@ export function ControlTowerShell() {
             aria-label="Iberian 2.5D Operations Theatre"
             className="relative bg-paper-3 border-b lg:border-b-0 lg:border-r border-rule min-h-[540px] lg:min-h-0 overflow-hidden"
           >
-            {/* Full-bleed MapLibre GL 2.5D Iberia base map */}
+            {/* Full-bleed MapLibre GL 2.5D Iberia base map + Deck.gl WebGL overlay */}
             <IberianMapCanvas
               selectedScenarioId={selectedScenario.id}
               disruptedNodeId={selectedScenario.code}
+              onMapReady={handleMapReady}
+            />
+            <IberianDeckOverlay
+              map={mapInstance}
+              telemetry={networkTelemetry}
+              selectedScenarioId={selectedScenario.id}
+              disruptedNodeId={selectedScenario.code}
+              streamState={streamState}
+              activeBranchId={activeBranchId}
+              activePlan={activePlan}
+              contradictions={contradictions}
             />
 
             {/* Top-Left Perimeter Overlay: Heroic Scale-Jump Financial Bleed HUD (Rim L-ticks) */}
@@ -703,21 +764,30 @@ export function ControlTowerShell() {
                           Pareto frontier (EUR / Delay h / Scope 3 tCO2e)
                         </p>
                         <div className="divide-y divide-rule border-t border-b border-rule">
-                          {paretoPoints.map((pt) => (
-                            <div
-                              key={pt.plan_id}
-                              className="flex items-center justify-between py-xs"
-                            >
-                              <span className="text-xs font-medium text-ink">
-                                {pt.anchor}
-                              </span>
-                              <span className="ct-measure text-xs text-ink-2">
-                                {EUR_FORMATTER.format(pt.total_cost_eur)} /{" "}
-                                {pt.total_delay_hours.toFixed(1)} h /{" "}
-                                {pt.total_scope3_tco2e.toFixed(1)} t
-                              </span>
-                            </div>
-                          ))}
+                          {paretoPoints.map((pt) => {
+                            const isSelectedPlan = pt.plan_id === activePlan?.plan_id;
+                            return (
+                              <button
+                                key={pt.plan_id}
+                                type="button"
+                                onClick={() => setSelectedPlanId(pt.plan_id)}
+                                className={`w-full flex items-center justify-between py-xs px-xs text-left transition-colors duration-micro ease-ct-out cursor-pointer ${
+                                  isSelectedPlan
+                                    ? "bg-paper-2 border-l-2 border-l-accent-2"
+                                    : "bg-transparent hover:bg-paper-2"
+                                }`}
+                              >
+                                <span className="text-xs font-medium text-ink">
+                                  {pt.anchor}
+                                </span>
+                                <span className="ct-measure text-xs text-ink-2">
+                                  {EUR_FORMATTER.format(pt.total_cost_eur)} /{" "}
+                                  {pt.total_delay_hours.toFixed(1)} h /{" "}
+                                  {pt.total_scope3_tco2e.toFixed(1)} t
+                                </span>
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 

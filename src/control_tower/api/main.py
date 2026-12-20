@@ -7,7 +7,10 @@ wrong keys return 403 (see :mod:`control_tower.api.security`).
 
 from __future__ import annotations
 
+import os
+
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from control_tower.config import Settings
 
@@ -15,6 +18,19 @@ from .routes import public_router, router
 from .runtime import ApiRuntime
 
 API_VERSION = "2.0.0"
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+)
+
+
+def _resolve_cors_origins() -> list[str]:
+    """Parse ``CORS_ALLOW_ORIGINS`` env var or default to local Next.js."""
+    raw = os.environ.get("CORS_ALLOW_ORIGINS", "").strip()
+    if not raw:
+        return list(DEFAULT_CORS_ORIGINS)
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or list(DEFAULT_CORS_ORIGINS)
 
 
 def create_app(
@@ -41,6 +57,13 @@ def create_app(
             "ablation and chaos reports."
         ),
         version=API_VERSION,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_resolve_cors_origins(),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["*"],
     )
     app.state.settings = resolved_settings
     app.state.runtime = resolved_runtime
