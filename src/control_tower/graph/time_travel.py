@@ -10,6 +10,7 @@ guaranteed 0 re-executions on every fork.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 
 from langgraph.graph.state import CompiledStateGraph
@@ -68,6 +69,22 @@ class ForkResult(BaseModel):
     resume_config: dict[str, Any]
     state: dict[str, Any]
     interrupts: list[Any] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedFork:
+    """Fork checkpoint written at ``evidence_join`` before resuming execution."""
+
+    thread_id: str
+    branch_id: str
+    parent_branch_id: str
+    branch_kind: BranchKind
+    source_checkpoint_id: str
+    fork_checkpoint_id: str
+    fork_config: dict[str, Any]
+    fork_reason: str | None = None
+    sql_executions: int = 0
+    rag_executions: int = 0
 
 
 def _snapshot_checkpoint_id(snapshot: StateSnapshot) -> str:
@@ -425,7 +442,7 @@ def fork_from_evidence_join(
     )
 
 
-async def afork_from_evidence_join(
+async def aprepare_evidence_join_fork(
     graph: CompiledStateGraph[Any, Any, Any, Any],
     thread_id: str,
     *,
@@ -436,12 +453,13 @@ async def afork_from_evidence_join(
     extra_available_unlocks: Sequence[Mapping[str, Any]] | None = None,
     inherit_nl_constraints: bool = False,
     fork_reason: str | None = None,
-) -> ForkResult:
-    """Create and execute a Time-Travel fork from ``evidence_join`` (async, D6).
+) -> PreparedFork:
+    """Write the immutable ``evidence_join`` fork checkpoint without resuming.
 
-    Calls ``await graph.aupdate_state(..., as_node='evidence_join')`` and
-    resumes via ``await graph.ainvoke(None, fork_config)`` directly from
-    ``constraint_parser`` with 0 re-calls to SQL/RAG.
+    Callers that want to stream a fork via ``astream_events`` prepare the fork
+    here, emit ``fork_created`` and then stream ``None`` under
+    ``prepared.fork_config`` (resuming at ``constraint_parser`` with 0 SQL/RAG
+    re-executions).
     """
     history = [
         snapshot
@@ -477,17 +495,67 @@ async def afork_from_evidence_join(
         if isinstance(raw_configurable, Mapping)
         else ""
     )
-    output = await graph.ainvoke(None, cast(Any, fork_config))
-    out_map = dict(output) if isinstance(output, Mapping) else {}
-    latest = await graph.aget_state(make_thread_config(thread_id))
-    return ForkResult(
+    counts = source_values.get("node_execution_counts") or {}
+    sql_executions = (
+        int(counts.get("impact_sql_agent", 0)) if isinstance(counts, Mapping) else 0
+    )
+    rag_executions = (
+        int(counts.get("contracts_rag_agent", 0)) if isinstance(counts, Mapping) else 0
+    )
+    return PreparedFork(
         thread_id=thread_id,
         branch_id=branch_id,
         parent_branch_id=parent_branch_id,
         branch_kind=branch_kind,
         source_checkpoint_id=source_checkpoint_id,
         fork_checkpoint_id=fork_checkpoint_id,
-        fork_config=fork_config,
+        fork_config=dict(fork_config),
+        fork_reason=fork_reason,
+        sql_executions=sql_executions,
+        rag_executions=rag_executions,
+    )
+
+
+async def afork_from_evidence_join(
+    graph: CompiledStateGraph[Any, Any, Any, Any],
+    thread_id: str,
+    *,
+    branch_id: str,
+    parent_branch_id: str = DEFAULT_BRANCH_ID,
+    pending_nl_constraints: Sequence[str] | None = None,
+    structured_unlock_action: Mapping[str, Any] | None = None,
+    extra_available_unlocks: Sequence[Mapping[str, Any]] | None = None,
+    inherit_nl_constraints: bool = False,
+    fork_reason: str | None = None,
+) -> ForkResult:
+    """Create and execute a Time-Travel fork from ``evidence_join`` (async, D6).
+
+    Calls ``await graph.aupdate_state(..., as_node='evidence_join')`` and
+    resumes via ``await graph.ainvoke(None, fork_config)`` directly from
+    ``constraint_parser`` with 0 re-calls to SQL/RAG.
+    """
+    prepared = await aprepare_evidence_join_fork(
+        graph,
+        thread_id,
+        branch_id=branch_id,
+        parent_branch_id=parent_branch_id,
+        pending_nl_constraints=pending_nl_constraints,
+        structured_unlock_action=structured_unlock_action,
+        extra_available_unlocks=extra_available_unlocks,
+        inherit_nl_constraints=inherit_nl_constraints,
+        fork_reason=fork_reason,
+    )
+    output = await graph.ainvoke(None, cast(Any, prepared.fork_config))
+    out_map = dict(output) if isinstance(output, Mapping) else {}
+    latest = await graph.aget_state(make_thread_config(thread_id))
+    return ForkResult(
+        thread_id=prepared.thread_id,
+        branch_id=prepared.branch_id,
+        parent_branch_id=prepared.parent_branch_id,
+        branch_kind=prepared.branch_kind,
+        source_checkpoint_id=prepared.source_checkpoint_id,
+        fork_checkpoint_id=prepared.fork_checkpoint_id,
+        fork_config=prepared.fork_config,
         resume_config=dict(latest.config),
         state={k: v for k, v in out_map.items() if k != "__interrupt__"},
         interrupts=_extract_interrupts(out_map),
@@ -498,10 +566,12 @@ __all__ = [
     "EVIDENCE_JOIN_NODE",
     "BranchRecord",
     "ForkResult",
+    "PreparedFork",
     "TimeTravelError",
     "afind_evidence_join_checkpoint",
     "afork_from_evidence_join",
     "alist_branches",
+    "aprepare_evidence_join_fork",
     "find_evidence_join_checkpoint",
     "fork_from_evidence_join",
     "list_branches",
