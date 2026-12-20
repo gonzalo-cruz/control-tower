@@ -2,8 +2,11 @@
 
 The wire envelope is standard SSE (``id`` / ``event`` / ``data`` lines) where
 the JSON payload validates against a strict discriminated Pydantic union. Every
-event carries the incident/thread/branch identity, a monotonic sequence number
-and a UTC timestamp so the frontend can replay and de-duplicate deterministically.
+event carries the incident/thread/branch identity, a unique per-stream
+``stream_id``, a monotonic sequence number within that stream and a UTC
+timestamp. Dedup/reconnect clients must scope ``seq`` by ``stream_id`` (the SSE
+``id`` line is ``<stream_id>:<seq>``); this API streams live executions and does
+not implement a Last-Event-ID replay buffer.
 """
 
 from __future__ import annotations
@@ -52,6 +55,7 @@ class SSEBase(BaseModel):
     model_config = _FROZEN
 
     event: str
+    stream_id: str = Field(min_length=1)
     seq: int = Field(ge=1)
     timestamp: datetime
     incident_id: str = Field(min_length=1)
@@ -181,7 +185,9 @@ def format_sse_event(event: SSEEvent) -> str:
         separators=(",", ":"),
         sort_keys=True,
     )
-    return f"id: {event.seq}\nevent: {event.event}\ndata: {payload}\n\n"
+    return (
+        f"id: {event.stream_id}:{event.seq}\nevent: {event.event}\ndata: {payload}\n\n"
+    )
 
 
 __all__ = [

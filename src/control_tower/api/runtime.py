@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -205,6 +206,58 @@ class ApiRuntime:
         self.llm: LLMClient | None = None
         if self.settings.app_mode == "live" and self.settings.llm_api_key is not None:
             self.llm = resolve_llm_client(self.settings)
+        self._contracts_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._reserved_threads: set[str] = set()
+        self._reserved_branches: dict[str, set[str]] = {}
+
+    def try_reserve_thread(self, thread_id: str) -> bool:
+        """Reserve a fresh thread id so concurrent runs cannot interleave."""
+        with self._state_lock:
+            if thread_id in self._reserved_threads:
+                return False
+            self._reserved_threads.add(thread_id)
+            return True
+
+    def release_thread(self, thread_id: str) -> None:
+        """Release a thread reservation after its SSE stream terminates."""
+        with self._state_lock:
+            self._reserved_threads.discard(thread_id)
+
+    def reserve_fork_branch(
+        self,
+        thread_id: str,
+        existing: set[str],
+        requested_branch_id: str | None,
+    ) -> str:
+        """Atomically reserve the next ``fork-N`` name for a thread."""
+        with self._state_lock:
+            reserved = self._reserved_branches.setdefault(thread_id, set())
+            taken = existing | reserved
+            if requested_branch_id is not None:
+                if requested_branch_id in taken:
+                    raise FileExistsError(
+                        f"Branch {requested_branch_id!r} already exists for "
+                        f"thread {thread_id!r}"
+                    )
+                reserved.add(requested_branch_id)
+                return requested_branch_id
+            index = 1
+            while f"fork-{index}" in taken:
+                index += 1
+            branch_id = f"fork-{index}"
+            reserved.add(branch_id)
+            return branch_id
+
+    def release_fork_branch(self, thread_id: str, branch_id: str) -> None:
+        """Release a branch reservation after its SSE stream terminates."""
+        with self._state_lock:
+            reserved = self._reserved_branches.get(thread_id)
+            if reserved is None:
+                return
+            reserved.discard(branch_id)
+            if not reserved:
+                self._reserved_branches.pop(thread_id, None)
 
     # --- Incidents & network -------------------------------------------------
     def list_incidents(self, split: SplitFilter = "dev") -> IncidentListResponse:
@@ -279,7 +332,7 @@ class ApiRuntime:
         )
         return LakehouseDeltaDiffResponse(
             bronze_dir=delta.bronze_dir,
-            versions=tuple(versions) or delta.expected_versions,
+            versions=tuple(versions),
             latest_version=delta.latest_version,
             tables=delta.tables,
             transitions=delta.transitions,
@@ -424,25 +477,26 @@ class ApiRuntime:
     # --- Contracts RAG corpus readiness -------------------------------------
     def ensure_contracts(self) -> None:
         """Build the contract corpus when absent and index missing chunks."""
-        manifest_path = self.pdf_dir / MANIFEST_FILENAME
-        if not manifest_path.is_file():
-            specs = contract_specs_from_ground_truth(
-                self.dataset.ground_truth.contract_documents
+        with self._contracts_lock:
+            manifest_path = self.pdf_dir / MANIFEST_FILENAME
+            if not manifest_path.is_file():
+                specs = contract_specs_from_ground_truth(
+                    self.dataset.ground_truth.contract_documents
+                )
+                build_contract_corpus(self.pdf_dir, specs)
+            manifest = ContractManifest.model_validate_json(
+                manifest_path.read_text(encoding="utf-8")
             )
-            build_contract_corpus(self.pdf_dir, specs)
-        manifest = ContractManifest.model_validate_json(
-            manifest_path.read_text(encoding="utf-8")
-        )
-        expected_pdf_ids = {entry.pdf_id for entry in manifest.pdfs}
-        with connect(self.database_url) as conn:
-            apply_migrations(conn)
-            rows = conn.execute(
-                "SELECT DISTINCT pdf_id FROM rag.contract_chunks"
-            ).fetchall()
-            conn.commit()
-        present_pdf_ids = {str(row[0]) for row in rows}
-        if not expected_pdf_ids <= present_pdf_ids:
-            ingest_directory(self.pdf_dir, database_url=self.database_url)
+            expected_pdf_ids = {entry.pdf_id for entry in manifest.pdfs}
+            with connect(self.database_url) as conn:
+                apply_migrations(conn)
+                rows = conn.execute(
+                    "SELECT DISTINCT pdf_id FROM rag.contract_chunks"
+                ).fetchall()
+                conn.commit()
+            present_pdf_ids = {str(row[0]) for row in rows}
+            if not expected_pdf_ids <= present_pdf_ids:
+                ingest_directory(self.pdf_dir, database_url=self.database_url)
 
     # --- Graph state & dependencies -----------------------------------------
     def initial_state(
@@ -608,12 +662,12 @@ class ApiRuntime:
         incident_id = str(state_map.get("incident_id") or "")
         thread_id = str(state_map.get("thread_id") or f"thread-{incident_id}")
         branch_id = str(state_map.get("branch_id") or "v1")
-        selected_plan = state_map.get("selected_plan") or state_map.get("plan") or {}
-        plan_id = str(
-            selected_plan.get("plan_id")
-            if isinstance(selected_plan, Mapping)
-            else "INFEASIBLE"
-        )
+        selected_plan = state_map.get("selected_plan") or state_map.get("plan")
+        plan_id = "INFEASIBLE"
+        if isinstance(selected_plan, Mapping):
+            raw_plan_id = selected_plan.get("plan_id")
+            if raw_plan_id:
+                plan_id = str(raw_plan_id)
         notice_type: Literal["INVOKE_FORCE_MAJEURE", "APPLY_WAIVER"] = (
             "INVOKE_FORCE_MAJEURE"
             if primary_move is not None

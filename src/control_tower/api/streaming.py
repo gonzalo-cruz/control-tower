@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, Interrupt
+from starlette.concurrency import run_in_threadpool
 
 from control_tower.domain.models import ParetoFrontierResult
 from control_tower.domain.sensitivity import SensitivityReport
@@ -78,11 +80,13 @@ class _EventFactory:
         self._incident_id = incident_id
         self._thread_id = thread_id
         self._branch_id = branch_id
+        self._stream_id = uuid.uuid4().hex
         self._seq = 0
 
     def base(self) -> dict[str, Any]:
         self._seq += 1
         return {
+            "stream_id": self._stream_id,
             "seq": self._seq,
             "timestamp": datetime.now(tz=UTC),
             "incident_id": self._incident_id,
@@ -425,6 +429,7 @@ async def _stream_with_error_envelope(
         else:
             base: dict[str, Any] = {
                 "timestamp": datetime.now(tz=UTC),
+                "stream_id": last_event.stream_id,
                 "incident_id": last_event.incident_id,
                 "thread_id": last_event.thread_id,
                 "branch_id": last_event.branch_id,
@@ -479,7 +484,7 @@ def stream_incident_run(
 
     async def _events() -> AsyncIterator[SSEEvent]:
         incident = runtime.get_incident(incident_id)
-        runtime.ensure_contracts()
+        await run_in_threadpool(runtime.ensure_contracts)
         async with open_async_postgres_checkpointer(runtime.database_url) as saver:
             graph = build_control_tower_graph(
                 runtime.graph_dependencies(),
@@ -521,7 +526,7 @@ def stream_incident_time_travel(
     """Stream an immutable ``evidence_join`` Time-Travel fork as SSE frames."""
 
     async def _events() -> AsyncIterator[SSEEvent]:
-        runtime.ensure_contracts()
+        await run_in_threadpool(runtime.ensure_contracts)
         async with open_async_postgres_checkpointer(runtime.database_url) as saver:
             graph = build_control_tower_graph(
                 runtime.graph_dependencies(),
