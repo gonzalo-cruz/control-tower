@@ -283,3 +283,137 @@ test("multi-branch Git forks (v1 -> fork-1 -> fork-2) freeze SQL/RAG at 0 ms and
   const unchanged = stateMod.selectBranch(store, "does-not-exist");
   assert.equal(unchanged.activeBranchId, "fork-1");
 });
+
+test("wire contracts: erp_committed already_executed, frame.id dedup fallback, and child-first mergeBackendBranches", () => {
+  let store = stateMod.createInitialGraphStore("INC-F1-01");
+
+  // Seed v1 prefix telemetry so child branches can inherit it
+  const seedSql = makeEvent({
+    event: "node_completed",
+    stream_id: "s-v1",
+    seq: 1,
+    node: "impact_sql_agent",
+    duration_ms: 128.4,
+    output_keys: ["sql_impact"],
+  });
+  store = stateMod.applySseEventToGraphStore(store, seedSql);
+
+  // Real ErpExecutionResult wire shape uses already_executed (not duplicate_prevented)
+  const freshCommit = makeEvent({
+    event: "erp_committed",
+    stream_id: "s-v1",
+    seq: 2,
+    receipt: {
+      idempotency_key: "idem-001",
+      applied: true,
+      already_executed: false,
+      rows_affected: 4,
+      diff_sha256: "a".repeat(64),
+      legal_notice_sha256: "b".repeat(64),
+      selected_plan: "plan-v1",
+      executed_by: "operator",
+      executed_at: "2026-12-20T12:01:00Z",
+    },
+  });
+  store = stateMod.applySseEventToGraphStore(store, freshCommit);
+  assert.equal(store.branches.v1.hitlReceipt.duplicatePrevented, false);
+  assert.equal(store.branches.v1.hitlReceipt.rowsAffected, 4);
+
+  const dupCommit = makeEvent({
+    event: "erp_committed",
+    stream_id: "s-v1",
+    seq: 3,
+    receipt: {
+      idempotency_key: "idem-001",
+      applied: false,
+      already_executed: true,
+      rows_affected: 0,
+      diff_sha256: "a".repeat(64),
+      legal_notice_sha256: "b".repeat(64),
+      selected_plan: "plan-v1",
+      executed_by: "operator",
+      executed_at: "2026-12-20T12:02:00Z",
+    },
+  });
+  store = stateMod.applySseEventToGraphStore(store, dupCommit);
+  assert.equal(store.branches.v1.hitlReceipt.duplicatePrevented, true);
+  assert.equal(store.branches.v1.hitlReceipt.rowsAffected, 0);
+
+  // Frame id fallback backfills stream_id & seq when omitted/empty in JSON payload
+  const fromFrameId = sseMod.decodeControlTowerEvent({
+    eventName: "node_started",
+    id: "s-hdr:7",
+    retryMs: null,
+    data: JSON.stringify({
+      incident_id: "INC-F1-01",
+      thread_id: "thread-s1-test",
+      branch_id: "v1",
+      stream_id: "",
+      seq: null,
+      node: "optimizer",
+    }),
+  });
+  assert.equal(fromFrameId.stream_id, "s-hdr");
+  assert.equal(fromFrameId.seq, 7);
+  const countBefore = store.totalEventCount;
+  store = stateMod.applySseEventToGraphStore(store, fromFrameId);
+  store = stateMod.applySseEventToGraphStore(store, fromFrameId);
+  assert.equal(store.totalEventCount, countBefore + 1);
+
+  // Child-before-parent records from backend still inherit v1 frozen prefix telemetry
+  const merged = stateMod.mergeBackendBranches(store, [
+    {
+      thread_id: "thread-s1-test",
+      branch_id: "fork-2",
+      parent_branch_id: "fork-1",
+      branch_kind: "unlock_move",
+      checkpoint_id: "chk-f2",
+      parent_checkpoint_id: "chk-ej",
+      next_nodes: [],
+      fork_reason: "Waiver W-4.1",
+      status: "OPTIMAL",
+      total_cost_eur: 98000,
+      total_delay_hours: 2.0,
+      total_co2_t: 9.8,
+      sql_executions: 1,
+      rag_executions: 1,
+    },
+    {
+      thread_id: "thread-s1-test",
+      branch_id: "fork-1",
+      parent_branch_id: "v1",
+      branch_kind: "nl_constraint",
+      checkpoint_id: "chk-f1",
+      parent_checkpoint_id: "chk-ej",
+      next_nodes: [],
+      fork_reason: "Exclude HUB-VAL",
+      status: "OPTIMAL",
+      total_cost_eur: 152500,
+      total_delay_hours: 6.0,
+      total_co2_t: 14.0,
+      sql_executions: 1,
+      rag_executions: 1,
+    },
+    {
+      thread_id: "thread-s1-test",
+      branch_id: "v1",
+      parent_branch_id: null,
+      branch_kind: "baseline",
+      checkpoint_id: "chk-v1",
+      parent_checkpoint_id: null,
+      next_nodes: [],
+      fork_reason: null,
+      status: "OPTIMAL",
+      total_cost_eur: 140000,
+      total_delay_hours: 4.5,
+      total_co2_t: 12.1,
+      sql_executions: 1,
+      rag_executions: 1,
+    },
+  ]);
+
+  assert.equal(merged.branches["fork-1"].nodes.impact_sql_agent.originalDurationMs, 128.4);
+  assert.deepEqual(merged.branches["fork-1"].nodes.impact_sql_agent.outputKeys, ["sql_impact"]);
+  assert.equal(merged.branches["fork-2"].nodes.impact_sql_agent.originalDurationMs, 128.4);
+  assert.deepEqual(merged.branches["fork-2"].nodes.impact_sql_agent.outputKeys, ["sql_impact"]);
+});

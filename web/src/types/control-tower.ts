@@ -410,8 +410,19 @@ export interface ErpCommittedEvent extends SseEventBase {
   diff_sha256?: string;
   legal_notice_sha256?: string | null;
   rows_affected?: number;
-  duplicate_prevented?: boolean;
-  receipt?: Record<string, unknown>;
+  already_executed?: boolean;
+  receipt?: {
+    idempotency_key?: string;
+    applied?: boolean;
+    already_executed?: boolean;
+    rows_affected?: number;
+    diff_sha256?: string;
+    legal_notice_sha256?: string | null;
+    selected_plan?: string;
+    executed_by?: string;
+    executed_at?: string;
+    [key: string]: unknown;
+  };
 }
 
 export interface RunCompletedEvent extends SseEventBase {

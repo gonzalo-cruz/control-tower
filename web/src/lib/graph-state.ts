@@ -467,7 +467,9 @@ function dedupKeyForEvent(event: ControlTowerSseEvent): string | null {
  * into the immutable multi-branch GraphStoreState.
  *
  * Guarantees:
- * - `stream_id:seq` deduplication prevents double-counting on reconnects.
+ * - Events carrying both `stream_id` and numeric `seq` (guaranteed by backend `SSEBase`)
+ *   are deduplicated via `stream_id:seq`; events missing either are applied unconditionally
+ *   because they carry no stable identity.
  * - `fork_created` freezes parent SQL/RAG/evidence_join nodes at `0 ms · CACHED CHECKPOINT`
  *   without mutating the parent branch.
  * - Downstream events update only their own `branch_id` lane.
@@ -719,7 +721,7 @@ export function applySseEventToGraphStore(
           rowsAffected:
             finiteNumber(event.rows_affected) ?? finiteNumber(receipt.rows_affected),
           duplicatePrevented: Boolean(
-            event.duplicate_prevented ?? receipt.duplicate_prevented,
+            receipt.already_executed ?? event.already_executed,
           ),
         },
       };
@@ -766,9 +768,44 @@ export function applySseEventToGraphStore(
   };
 }
 
+function sortBranchesParentFirst(
+  records: readonly BranchRecordApi[],
+): BranchRecordApi[] {
+  const byId = new Map<string, BranchRecordApi>();
+  for (const record of records) {
+    byId.set(record.branch_id, record);
+  }
+  const ordered: BranchRecordApi[] = [];
+  const state = new Map<string, "visiting" | "visited">();
+
+  const visit = (record: BranchRecordApi) => {
+    const current = state.get(record.branch_id);
+    if (current === "visited" || current === "visiting") {
+      return;
+    }
+    state.set(record.branch_id, "visiting");
+    if (record.parent_branch_id) {
+      const parent = byId.get(record.parent_branch_id);
+      if (parent) {
+        visit(parent);
+      }
+    }
+    state.set(record.branch_id, "visited");
+    ordered.push(record);
+  };
+
+  for (const record of records) {
+    visit(record);
+  }
+  return ordered;
+}
+
 /**
  * Hydrate backend BranchRecordApi records from GET /incidents/{id}/branches/{threadId}
  * without overwriting richer live SSE execution telemetry.
+ *
+ * Topologically orders parent records before children so forked branches always inherit
+ * their parent's frozen-prefix telemetry regardless of API response order.
  */
 export function mergeBackendBranches(
   store: GraphStoreState,
@@ -780,7 +817,7 @@ export function mergeBackendBranches(
   const branches: Record<string, BranchGraphState> = { ...store.branches };
   const branchOrder = [...store.branchOrder];
 
-  for (const record of records) {
+  for (const record of sortBranchesParentFirst(records)) {
     const existing = branches[record.branch_id];
     if (!existing) {
       const parent = record.parent_branch_id

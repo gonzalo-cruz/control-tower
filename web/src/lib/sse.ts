@@ -142,20 +142,37 @@ export function decodeControlTowerEvent(
       : typeof record.timestamp === "string"
         ? record.timestamp
         : new Date().toISOString();
-  const seq =
+  let streamId =
+    typeof record.stream_id === "string" && record.stream_id
+      ? record.stream_id
+      : undefined;
+  let seq =
     typeof record.seq === "number"
       ? record.seq
       : typeof record.sequence === "number"
         ? record.sequence
         : undefined;
 
+  if (frame.id && (!streamId || seq === undefined)) {
+    const sep = frame.id.lastIndexOf(":");
+    if (sep > 0) {
+      const idStream = frame.id.slice(0, sep);
+      const idSeq = Number.parseInt(frame.id.slice(sep + 1), 10);
+      if (idStream && Number.isInteger(idSeq) && idSeq >= 1) {
+        streamId = streamId ?? idStream;
+        seq = seq ?? idSeq;
+      }
+    }
+  }
+
   const normalized: Record<string, unknown> = {
     incident_id: typeof record.incident_id === "string" ? record.incident_id : "unknown",
     branch_id: typeof record.branch_id === "string" ? record.branch_id : "v1",
     timestamp_utc: timestamp,
     timestamp,
-    ...(seq !== undefined ? { seq, sequence: seq } : {}),
     ...record,
+    ...(streamId ? { stream_id: streamId } : {}),
+    ...(seq !== undefined ? { seq, sequence: seq } : {}),
     event: candidateEvent,
   };
 
