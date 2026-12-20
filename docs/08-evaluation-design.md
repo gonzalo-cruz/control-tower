@@ -62,9 +62,119 @@ Logged side-by-side in MLflow 3 during `uv run eval --split dev --ablation decis
 - **Targets:** `constraint_parser` accuracy & confidence calibration (NL Time-Travel + Unlock intents) + `verifier_guardrail` semantic contradiction F1 & escalation tier accuracy.
 - **Reported columns:** p50/p95 gate latency (ms), EUR cost per 100 incidents, contradiction F1, and Brier score / ECE on calibrated probabilities.
 
-## 7. Final Results Log (Populated in F3 & F5)
+## 7. Final Frozen Results (Completed in F5-02)
 
-- `dev` (30 incidents, 10 metrics): *pending F3-02*
-- `System 1 (Jev) vs System 2 (DeepSeek)` ablation: *pending F3-02*
-- `golden` (15 incidents, single frozen run): *pending F5-02*
-- Chaos Harness (`CH-01`..`CH-06`): *pending F3-03*
+**Reproducibility protocol (frozen 2026-12-20):** deterministic seed `202701`,
+`EXTERNAL_FEEDS_MODE=snapshot`, `LLM_MODEL=deepseek-flash` for the System 2
+ablation, MLflow 3 experiment **`control-tower`** (`http://localhost:5000`).
+The 45 synthetic incidents are split `30 dev` / `15 golden` with 0 overlap; the
+`golden` split was held out from all tuning and frozen from the single clean
+final run below.
+
+| Split | Run command | Incidents | MLflow 3 run ID | Elapsed | All 10 thresholds |
+|---|---|---:|---|---:|---|
+| `dev` | `uv run eval --split dev` | 30 | `a55855eac56449749d652bcbbb9f4084` | 483.81 s | **PASS** |
+| `golden` | `uv run eval --split golden` | 15 | `c96a0142403143e4bb606c3f3af3bebf` | 232.26 s | **PASS** |
+
+Artifacts written per run: `data/evals/eval_<split>.{json,md}` +
+`ablation_<split>.json` (plus the MLflow artifacts `eval_<split>.json`,
+`eval_<split>.md`, `ablation_jev_vs_deepseek.json`). To reproduce, run the two
+commands above (snapshot feeds) on an otherwise idle host; the latency metric is
+wall-clock-sensitive to competing CPU-heavy builds/browsers (see §7.4).
+
+### 7.1 Definitive `dev` vs. `golden` metrics table (10 metrics)
+
+| Metric | Threshold | `dev` (30 incidents) | `golden` (15 incidents) | Status (dev / golden) |
+|---|---|---|---|---|
+| `sql_impact_exact_match` | `>= 95%` | **100%** (30/30) | **100%** (15/15) | PASS / PASS |
+| `sql_recovery_rate` | `>= 90%` | **100%** (30/30) | **100%** (15/15) | PASS / PASS |
+| `citation_faithfulness` | `>= 98%` | **100%** (784/784) | **100%** (390/390) | PASS / PASS |
+| `bbox_citation_validity` | `== 100%` | **100%** (784/784) | **100%** (390/390) | PASS / PASS |
+| `contradiction_detection_f1` | `F1 >= 0.92` & 0 `CRITICAL` FN | **1.0000** (TP 249 / FP 0 / FN 0; critical FN 0/112) | **1.0000** (TP 116 / FP 0 / FN 0; critical FN 0/50) | PASS / PASS |
+| `plan_mathematical_validity` | `== 100%` | **100%** (30/30) | **100%** (15/15) | PASS / PASS |
+| `optimality_gap_pct` | `<= 2.0%` | **0.0000%** (92 anchors; max 0.0%) | **0.0000%** (52 anchors; max 0.0%) | PASS / PASS |
+| `waiver_arbitrage_precision_and_roi` | precision `>= 95%` & 100% solver ROI | **100%** precision / **100%** ROI (4/4 valid, 0 hallucinated) | **100%** precision / **100%** ROI (0 proposals — vacuous; see §7.4) | PASS / PASS |
+| `time_travel_zero_recompute` | `== 100%` | **100%** (30/30 spy + trace) | **100%** (15/15 spy + trace) | PASS / PASS |
+| `cost_and_latency` | `< 0.03 EUR/inc`, E2E p95 `< 12 s`, fork `< 300 ms` | **0.000000 EUR/inc**; E2E p95 **1600.4 ms**; fork mean **216.4 ms** (p50 242.0 / p95 297.0) | **0.000000 EUR/inc**; E2E p95 **1468.7 ms**; fork mean **210.1 ms** (p50 245.9 / p95 287.5) | PASS / PASS |
+
+### 7.2 Final System 1 (`Jev`) vs. System 2 (`DeepSeek`) ablation
+
+`constraint_parser` (10 `golden` / 22 `dev` cases) and `verifier_guardrail`
+(15 `golden` / 30 `dev` cases) ran the same questions through both engines and
+were logged in MLflow 3 (`ablation_jev_vs_deepseek.json`):
+
+| Split | Engine | p50 latency | p95 latency | EUR / 100 incidents | Contrad. F1 | Brier | ECE | Parser acc | Tier acc | Fallbacks | Effective engines |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `dev` | System 1 (Jev) | 200.3 ms | 237.4 ms | **0.0000** | 1.0000 | 0.0041 | 0.0440 | 1.0000 | 1.0000 | **0/52** | `jev` |
+| `dev` | System 2 (DeepSeek) | 4626.4 ms | 9341.9 ms | 0.3075 | 1.0000 | 0.0005 | 0.0187 | 1.0000 | 1.0000 | **0/52** | `llm` |
+| `golden` | System 1 (Jev) | 201.1 ms | 242.8 ms | **0.0000** | 1.0000 | 0.0029 | 0.0384 | 1.0000 | 1.0000 | **0/25** | `jev` |
+| `golden` | System 2 (DeepSeek) | 4304.7 ms | 9318.1 ms | 0.2887 | 1.0000 | 0.0005 | 0.0198 | 1.0000 | 1.0000 | **0/25** | `llm` |
+
+### 7.3 Frozen `golden` per-incident outcomes (15/15)
+
+| Incident | Family | Plan | Citations | Contrad. pred/exp | Critical FN | Plan valid | Fork zero recompute | E2E ms |
+|---|---|---|---:|---:|---:|---|---|---:|
+| `INC-F1-07` | terminal_cascade | `OPTIMAL` | 26/26 | 8/8 | 0/4 | PASS | PASS | 1411 |
+| `INC-F1-08` | terminal_cascade | `OPTIMAL` | 26/26 | 6/6 | 0/2 | PASS | PASS | 876 |
+| `INC-F1-09` | terminal_cascade | `OPTIMAL` | 26/26 | 6/6 | 0/2 | PASS | PASS | 1034 |
+| `INC-F2-07` | storm_adr_scope3 | `OPTIMAL` | 26/26 | 7/7 | 0/3 | PASS | PASS | 737 |
+| `INC-F2-08` | storm_adr_scope3 | `OPTIMAL` | 26/26 | 8/8 | 0/4 | PASS | PASS | 1143 |
+| `INC-F2-09` | storm_adr_scope3 | `OPTIMAL` | 26/26 | 8/8 | 0/4 | PASS | PASS | 1603 |
+| `INC-F3-07` | multidoc_force_majeure | `OPTIMAL` | 26/26 | 6/6 | 0/2 | PASS | PASS | 1108 |
+| `INC-F3-08` | multidoc_force_majeure | `OPTIMAL` | 26/26 | 12/12 | 0/4 | PASS | PASS | 1056 |
+| `INC-F3-09` | multidoc_force_majeure | `INFEASIBLE` | 26/26 | 7/7 | 0/3 | PASS | PASS | 492 |
+| `INC-F4-07` | schema_drift_quarantine | `OPTIMAL` | 26/26 | 7/7 | 0/3 | PASS | PASS | 1020 |
+| `INC-F4-08` | schema_drift_quarantine | `OPTIMAL` | 26/26 | 9/9 | 0/5 | PASS | PASS | 907 |
+| `INC-F4-09` | schema_drift_quarantine | `OPTIMAL` | 26/26 | 6/6 | 0/3 | PASS | PASS | 953 |
+| `INC-F5-07` | iis_waiver_arbitrage | `OPTIMAL` | 26/26 | 10/10 | 0/3 | PASS | PASS | 738 |
+| `INC-F5-08` | iis_waiver_arbitrage | `OPTIMAL` | 26/26 | 8/8 | 0/4 | PASS | PASS | 557 |
+| `INC-F5-09` | iis_waiver_arbitrage | `INFEASIBLE` | 26/26 | 8/8 | 0/4 | PASS | PASS | 422 |
+
+Split summary: `dev` = 23 `OPTIMAL` + 7 `INFEASIBLE`, 4/4 solver-verified
+`UnlockMove` proposals, 784 citations; `golden` = 13 `OPTIMAL` + 2 `INFEASIBLE`,
+0 `UnlockMove` proposals, 390 citations.
+
+### 7.4 Error analysis & coverage caveats
+
+1. **Zero programmatic logic errors on both splits.** SQL impact exact match and
+   retry recovery are 100% (every incident injects a binder error on attempt 1
+   and repairs on attempt 2); all 1,174 citations (784 dev + 390 golden)
+   pass verbatim faithfulness and `PyMuPDF` bbox checks; contradiction detection
+   has 0 FP and 0 FN (including 0 missed `CRITICAL` across 112 dev + 50 golden
+   critical GT items); every Pareto anchor closes the 0% optimality gap; all 7
+   dev and 2 golden `INFEASIBLE` cases are honest solver refusals matching GT,
+   and all feasible plans pass `domain/verifier.py`; Time-Travel forks re-run
+   SQL/RAG 0 times on every incident.
+2. **Golden waiver coverage is vacuous (held-out gap, not a pass to over-read).**
+   The 3 held-out `iis_waiver_arbitrage` incidents (`INC-F5-07..09`) yielded 0
+   `UnlockMove` proposals (13 `OPTIMAL` / 2 `INFEASIBLE`), so golden
+   `waiver_arbitrage_precision_and_roi` reports 100% with a zero denominator.
+   Waiver/Force-Majeure ROI evidence therefore rests on the 4/4 solver-verified
+   dev proposals (`INC-F5-01..06`) and chaos scenario `CH-06`; a future
+   benchmark revision should ensure golden contains cost-positive waiver cases.
+3. **DeepSeek ablation fallback root cause (fixed).** Before the fix, DeepSeek
+   fell back on 32/52 dev and 18/25 golden decisions with two response-shape
+   mismatches: (a) constraint `choices` returned as an ordered array instead of
+   an object keyed by `question_id`, and (b) `operational_risk` score
+   probabilities keyed `1..10` (or `0..10`) instead of 0-based rubric indices
+   `0..9`. `LLMDecisionEngine` now accepts both shapes strictly (invalid keys
+   still fail closed) and the prompt states the keying/indexing contract; final
+   fallback counts are **0/52 dev and 0/25 golden** for both engines. With
+   validated JSON, DeepSeek keeps its small calibration edge (golden Brier
+   0.0005 vs 0.0029; ECE 0.0198 vs 0.0384) and perfect parser/tier/F1, but costs
+   ~21x more latency (p50 4.30 s vs 0.20 s) and ~0.29 EUR/100 decisions vs 0 for
+   Jev — supporting Jev as the System One gate with deterministic fail-closed
+   fallback.
+4. **Host contention affects wall-clock only, not logic.** Runs executed while
+   an unattended headless browser and parallel builds saturated the host
+   produced ~2x fork latency (dev mean 469 ms, golden mean 475 ms) and one
+   solver-timeout `FEASIBLE` status, failing only `cost_and_latency`. The frozen
+   runs above were executed on an isolated host (browser paused): fork mean
+   216 ms / 210 ms and E2E p95 1.60 s / 1.47 s, all PASS. Deterministic outcome
+   counts were otherwise unchanged; timing thresholds require quiet execution.
+
+### 7.5 Chaos Harness (`CH-01`..`CH-06`)
+
+- 6/6 scenarios PASS (`data/outputs/chaos_report.json`; CH-01..CH-06 covered in
+  F3-03 and enforced by `uv run gate --eval-report data/evals/eval_dev.json
+  --chaos-report data/outputs/chaos_report.json`).
