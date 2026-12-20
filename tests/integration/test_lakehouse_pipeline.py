@@ -190,7 +190,7 @@ def test_snapshot_pipeline_e2e_under_15s(tmp_path: Path) -> None:
     try:
         assert con.execute("select count(*) from silver.orders").fetchone() == (432,)
         assert con.execute("select count(*) from silver.inventory").fetchone() == (29,)
-        assert con.execute("select count(*) from silver.shipments").fetchone() == (862,)
+        assert con.execute("select count(*) from silver.shipments").fetchone() == (864,)
         assert con.execute("select count(*) from silver.grid_carbon").fetchone() == (
             72,
         )

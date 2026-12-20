@@ -22,7 +22,7 @@ services:
       start_period: 3s
 
   mlflow:
-    image: ghcr.io/mlflow/mlflow:v3.5.1
+    image: ghcr.io/mlflow/mlflow:v3.18.2
     restart: unless-stopped
     command:
       - mlflow
@@ -31,11 +31,16 @@ services:
       - 0.0.0.0
       - --port
       - "5000"
+      - --workers
+      - "1"
       - --backend-store-uri
       - sqlite:////mlflow/mlflow.db
       - --artifacts-destination
       - /mlflow/artifacts
       - --serve-artifacts
+    environment:
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+      MLFLOW_DISABLE_TELEMETRY: "true"
     ports:
       - "${MLFLOW_PORT:-5000}:5000"
     volumes:

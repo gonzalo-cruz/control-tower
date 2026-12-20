@@ -829,13 +829,17 @@ def _apply_corrupt_record(
         orders.append(corrupted)
         return
     if rejection_rule == "invalid_enum_mode":
-        row = _find_row(shipments, shipment_id=record_pk)
+        original = _find_row(shipments, shipment_id=record_pk)
         match = re.search(r"mode='([^']+)'", detail)
         if match is None:
             raise ValueError(
                 f"invalid_enum_mode detail for {record_pk} lacks mode='...': {detail!r}"
             )
-        row["mode"] = match.group(1)
+        # Append a corrupt duplicate so Silver quarantines the bad row without
+        # destroying the clean shipment route needed by Gold analytics.
+        corrupted = dict(original)
+        corrupted["mode"] = match.group(1)
+        shipments.append(corrupted)
         return
     if rejection_rule == "negative_reserved":
         node_id, sku_id = _split_record_pk(record_pk)
@@ -843,13 +847,15 @@ def _apply_corrupt_record(
         row["reserved_t"] = corrupt_value if corrupt_value is not None else -25.0
         return
     if rejection_rule == "eta_before_depart":
-        row = _find_row(shipments, shipment_id=record_pk)
-        depart_at = row.get("depart_at")
+        original = _find_row(shipments, shipment_id=record_pk)
+        depart_at = original.get("depart_at")
         if not isinstance(depart_at, datetime):
             raise TypeError(
                 f"Shipment {record_pk} depart_at is not a datetime: {depart_at!r}"
             )
-        row["eta_at"] = depart_at - timedelta(hours=2)
+        corrupted = dict(original)
+        corrupted["eta_at"] = depart_at - timedelta(hours=2)
+        shipments.append(corrupted)
         return
     raise AssertionError(f"Unhandled corrupt record rule {rejection_rule!r}")
 

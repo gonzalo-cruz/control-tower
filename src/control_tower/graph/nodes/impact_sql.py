@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import re
+import time as perf_time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
@@ -38,6 +39,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from control_tower.config import OpenAICompatibleConfig, Settings
+from control_tower.graph.llm import estimate_cost_breakdown_eur
+from control_tower.graph.tracing import record_llm_usage, trace_llm_call
 from control_tower.synthetic.generator import BASE_TIME
 
 logger = logging.getLogger(__name__)
@@ -401,25 +404,59 @@ class LlmSqlProposer:
             "Content-Type": "application/json",
         }
         url = f"{self._config.base_url.rstrip('/')}/chat/completions"
-        try:
-            with httpx.Client(
-                timeout=self._timeout_seconds,
-                transport=self._transport,
-            ) as client:
-                response = client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                body = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise SqlProposerError(f"LLM SQL proposal failed: {exc}") from exc
-        try:
-            content = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise SqlProposerError(
-                "LLM response is missing choices[0].message.content"
-            ) from exc
-        if not isinstance(content, str) or not content.strip():
-            raise SqlProposerError("LLM returned an empty SQL proposal")
-        return content
+        started = perf_time.perf_counter()
+        with trace_llm_call(
+            "llm.sql_proposer",
+            attributes={
+                "model": self._config.model,
+                "provider": self._config.provider,
+            },
+        ) as span:
+            try:
+                with httpx.Client(
+                    timeout=self._timeout_seconds,
+                    transport=self._transport,
+                ) as client:
+                    response = client.post(url, json=payload, headers=headers)
+                    response.raise_for_status()
+                    body = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise SqlProposerError(f"LLM SQL proposal failed: {exc}") from exc
+            latency_ms = round((perf_time.perf_counter() - started) * 1000.0, 2)
+            try:
+                content = body["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise SqlProposerError(
+                    "LLM response is missing choices[0].message.content"
+                ) from exc
+            if not isinstance(content, str) or not content.strip():
+                raise SqlProposerError("LLM returned an empty SQL proposal")
+            usage = body.get("usage") if isinstance(body, Mapping) else None
+            prompt_tokens = (
+                max(0, int(usage.get("prompt_tokens", 0)))
+                if isinstance(usage, Mapping)
+                else 0
+            )
+            completion_tokens = (
+                max(0, int(usage.get("completion_tokens", 0)))
+                if isinstance(usage, Mapping)
+                else 0
+            )
+            input_cost, output_cost, total_cost = estimate_cost_breakdown_eur(
+                prompt_tokens, completion_tokens
+            )
+            record_llm_usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_eur=total_cost,
+                input_cost_eur=input_cost,
+                output_cost_eur=output_cost,
+                latency_ms=latency_ms,
+                model=str(body.get("model") or self._config.model),
+                provider=self._config.provider,
+                span=span,
+            )
+            return content
 
 
 def resolve_sql_proposer(settings: Settings | None = None) -> SqlProposer:

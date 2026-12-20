@@ -16,12 +16,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
+import mlflow
 import pytest
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SecretStr
 
-from control_tower.config import Settings
+from control_tower.config import OpenAICompatibleConfig, Settings
 from control_tower.db.postgres import apply_migrations, connect
 from control_tower.domain.force_majeure import (
     ForceMajeureEvaluation,
@@ -45,6 +47,7 @@ from control_tower.graph import (
     FakeLLM,
     GraphDependencies,
     LLMError,
+    OpenAICompatibleLLM,
     TimeTravelError,
     afork_from_evidence_join,
     alist_branches,
@@ -73,6 +76,7 @@ from control_tower.graph.nodes.impact_sql import (
     SqlGenerationRequest,
 )
 from control_tower.graph.nodes.waiver_arbitrage import WaiverArbitrageConfig
+from control_tower.graph.tracing import is_mlflow_tracing_active
 from control_tower.lakehouse.ingest import run_pipeline
 from control_tower.rag.ingest_pdfs import ingest_directory
 from control_tower.synthetic.generator import generate_dataset
@@ -1132,3 +1136,308 @@ def test_s2_s3_s4_s5_closed_loop_and_idempotency(e2e_env: dict[str, Any]) -> Non
                 (receipt["idempotency_key"],),
             )
             assert cur.fetchone() == (1,)
+
+
+def test_mlflow_tracing_hierarchy_branches_tokens_cost_and_roi(
+    e2e_env: dict[str, Any], tmp_path: Path
+) -> None:
+    """Local MLflow 3 traces expose branch hierarchy, tokens, EUR cost and ROI."""
+    url: str = e2e_env["url"]
+    s1 = e2e_env["incidents"]["S1"]
+    tag = uuid.uuid4().hex[:8]
+    thread_id = f"thread-f301-trace-{tag}"
+    mlruns_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+
+    def _completion(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
+        return httpx.Response(
+            200,
+            json={
+                "model": "deepseek-chat",
+                "choices": [{"message": {"content": CANONICAL_GOLD_SQL}}],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "total_tokens": 150,
+                },
+            },
+        )
+
+    llm = OpenAICompatibleLLM(
+        OpenAICompatibleConfig(
+            provider="deepseek",
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-chat",
+            api_key=SecretStr("unit-test-token"),
+        ),
+        transport=httpx.MockTransport(_completion),
+    )
+    settings = Settings(
+        mlflow_tracking_uri=mlruns_uri,
+        external_feeds_mode="snapshot",
+    )
+    deps = GraphDependencies(
+        warehouse_path=e2e_env["warehouse_path"],
+        llm=llm,
+        rag_conn=e2e_env["rag_conn"],
+        pdf_dir=e2e_env["corpus_dir"],
+        arbitrage_config=WaiverArbitrageConfig(max_re_solves=3),
+        database_url=url,
+        snapshot_dir=SNAPSHOT_DIR,
+        settings=settings,
+    )
+    initial_state: ControlTowerState = {
+        "incident": s1.model_dump(mode="json"),
+        "incident_id": s1.incident_id,
+        "thread_id": thread_id,
+        "branch_id": "v1",
+        "pdf_dir": str(e2e_env["corpus_dir"]),
+        "base_solver_problem": _s1_cliff_problem(s1.incident_id).model_dump(
+            mode="json"
+        ),
+        "force_majeure_evaluations": [
+            _fm_wave_eval(
+                incident_id=s1.incident_id,
+                node_id="TERM-CAR",
+                wave_height_m=3.8,
+                entity_id="CUST-IBERPLAST",
+            ).model_dump(mode="json")
+        ],
+    }
+    with open_postgres_checkpointer(url) as saver:
+        graph = build_control_tower_graph(deps, checkpointer=saver)
+        assert is_mlflow_tracing_active()
+        v1_out = graph.invoke(initial_state, make_thread_config(thread_id))
+        assert "__interrupt__" in v1_out
+        assert v1_out["unlock_moves"]
+        fm_move = next(
+            move
+            for move in v1_out["unlock_moves"]
+            if move["move_type"] == "INVOKE_FORCE_MAJEURE"
+        )
+        fork1 = fork_from_evidence_join(
+            graph,
+            thread_id,
+            branch_id="fork-1",
+            parent_branch_id="v1",
+            pending_nl_constraints=["No uses el almacen de Valencia"],
+        )
+        fork2 = fork_from_evidence_join(
+            graph,
+            thread_id,
+            branch_id="fork-2",
+            parent_branch_id="v1",
+            structured_unlock_action={
+                "move_type": "INVOKE_FORCE_MAJEURE",
+                "unlock_id": fm_move["unlock_id"],
+                "clause_id": fm_move["clause_id"],
+            },
+        )
+        assert fork1.interrupts
+        assert fork2.interrupts
+
+    mlflow.flush_trace_async_logging()
+    experiment = mlflow.get_experiment_by_name("control-tower")
+    assert experiment is not None
+    traces = mlflow.search_traces(
+        locations=[experiment.experiment_id],
+        filter_string=f"tags.thread_id = '{thread_id}'",
+        return_type="list",
+        include_spans=True,
+        max_results=10,
+    )
+    by_branch = {trace.info.tags.get("branch_id"): trace for trace in traces}
+    assert {"v1", "fork-1", "fork-2"} <= set(by_branch)
+
+    expected_unit_cost = round((120 / 1000.0) * 0.00025 + (30 / 1000.0) * 0.0010, 8)
+    expected_v1_roi = max(float(m["net_roi_eur"]) for m in v1_out["unlock_moves"])
+
+    for branch in ("v1", "fork-1", "fork-2"):
+        trace = by_branch[branch]
+        assert trace.info.tags.get("incident_id") == s1.incident_id
+        assert trace.info.trace_metadata.get("mlflow.trace.session") == thread_id
+        assert trace.info.tags.get("unlock_roi_eur")
+        roots = [span for span in trace.data.spans if span.parent_id is None]
+        assert len(roots) == 1
+        root = roots[0]
+        assert root.name == f"incident:{s1.incident_id}:{branch}"
+        root_attrs = dict(root.attributes or {})
+        assert root_attrs["branch_id"] == branch
+        assert root_attrs["incident_id"] == s1.incident_id
+        assert float(root_attrs["latency_ms"]) > 0.0
+        for key in (
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "cost_eur",
+            "unlock_roi_eur",
+        ):
+            assert key in root_attrs
+        if branch in {"v1", "fork-1"}:
+            assert float(root_attrs["unlock_roi_eur"]) == pytest.approx(expected_v1_roi)
+        else:
+            assert float(root_attrs["unlock_roi_eur"]) == pytest.approx(
+                float(fm_move["net_roi_eur"])
+            )
+
+        node_spans = {
+            str((span.attributes or {}).get("node")): span
+            for span in trace.data.spans
+            if (span.attributes or {}).get("node")
+        }
+        if branch == "v1":
+            assert {
+                "intake",
+                "evidence_join",
+                "optimizer",
+                "waiver_arbitrage",
+                "hitl_approval",
+            } <= set(node_spans)
+        else:
+            assert {
+                "constraint_parser",
+                "optimizer",
+                "waiver_arbitrage",
+                "hitl_approval",
+            } <= set(node_spans)
+        for node_span in node_spans.values():
+            attrs = dict(node_span.attributes or {})
+            assert attrs["branch_id"] == branch
+            assert float(attrs["latency_ms"]) >= 0.0
+            for key in (
+                "prompt_tokens",
+                "completion_tokens",
+                "cost_eur",
+                "unlock_roi_eur",
+            ):
+                assert key in attrs
+
+        if branch == "v1":
+            assert {"impact_sql_agent", "contracts_rag_agent"} <= set(node_spans)
+            sql_attrs = dict(node_spans["impact_sql_agent"].attributes or {})
+            assert sql_attrs["prompt_tokens"] == 120
+            assert sql_attrs["completion_tokens"] == 30
+            assert float(sql_attrs["cost_eur"]) == pytest.approx(expected_unit_cost)
+            assert root_attrs["prompt_tokens"] == 120
+            assert root_attrs["completion_tokens"] == 30
+            assert float(root_attrs["cost_eur"]) == pytest.approx(expected_unit_cost)
+            assert trace.info.token_usage == {
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "total_tokens": 150,
+            }
+            llm_spans = [span for span in trace.data.spans if span.span_type == "LLM"]
+            assert len(llm_spans) == 1
+            llm_attrs = dict(llm_spans[0].attributes or {})
+            assert llm_attrs["prompt_tokens"] == 120
+            assert llm_attrs["completion_tokens"] == 30
+            assert float(llm_attrs["cost_eur"]) == pytest.approx(expected_unit_cost)
+            assert "mlflow.chat.tokenUsage" in llm_attrs
+            assert "mlflow.llm.cost" in llm_attrs
+            assert trace.info.cost is not None
+            assert float(trace.info.cost["total_cost"]) == pytest.approx(
+                expected_unit_cost
+            )
+        else:
+            # Time-Travel forks must never re-run SQL or RAG spans (D6).
+            assert "impact_sql_agent" not in node_spans
+            assert "contracts_rag_agent" not in node_spans
+            assert trace.info.token_usage == {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+            }
+
+
+def test_mlflow_tracing_async_ainvoke_and_fork(
+    e2e_env: dict[str, Any], tmp_path: Path
+) -> None:
+    """TracedGraph.ainvoke and async Time-Travel forks persist traced spans."""
+
+    async def _run() -> None:
+        url: str = e2e_env["url"]
+        s1 = e2e_env["incidents"]["S1"]
+        tag = uuid.uuid4().hex[:8]
+        thread_id = f"thread-f301-async-{tag}"
+        settings = Settings(
+            mlflow_tracking_uri=f"sqlite:///{tmp_path / 'mlflow_async.db'}",
+            external_feeds_mode="snapshot",
+        )
+        fake_llm = FakeLLM(default_response=CANONICAL_GOLD_SQL)
+        deps = GraphDependencies(
+            warehouse_path=e2e_env["warehouse_path"],
+            llm=fake_llm,
+            rag_conn=e2e_env["rag_conn"],
+            pdf_dir=e2e_env["corpus_dir"],
+            arbitrage_config=WaiverArbitrageConfig(max_re_solves=3),
+            database_url=url,
+            snapshot_dir=SNAPSHOT_DIR,
+            settings=settings,
+        )
+        initial_state: ControlTowerState = {
+            "incident": s1.model_dump(mode="json"),
+            "incident_id": s1.incident_id,
+            "thread_id": thread_id,
+            "branch_id": "v1",
+            "pdf_dir": str(e2e_env["corpus_dir"]),
+            "base_solver_problem": _s1_cliff_problem(s1.incident_id).model_dump(
+                mode="json"
+            ),
+            "force_majeure_evaluations": [
+                _fm_wave_eval(
+                    incident_id=s1.incident_id,
+                    node_id="TERM-CAR",
+                    wave_height_m=3.8,
+                    entity_id="CUST-IBERPLAST",
+                ).model_dump(mode="json")
+            ],
+        }
+        async with open_async_postgres_checkpointer(url) as saver:
+            graph = build_control_tower_graph(deps, checkpointer=saver)
+            assert is_mlflow_tracing_active()
+            v1_out = await graph.ainvoke(initial_state, make_thread_config(thread_id))
+            assert "__interrupt__" in v1_out
+            fork = await afork_from_evidence_join(
+                graph,
+                thread_id,
+                branch_id="fork-1",
+                parent_branch_id="v1",
+                pending_nl_constraints=["No uses el almacen de Valencia"],
+            )
+            assert fork.interrupts
+
+        mlflow.flush_trace_async_logging()
+        experiment = mlflow.get_experiment_by_name("control-tower")
+        assert experiment is not None
+        traces = mlflow.search_traces(
+            locations=[experiment.experiment_id],
+            filter_string=f"tags.thread_id = '{thread_id}'",
+            return_type="list",
+            include_spans=True,
+            max_results=10,
+        )
+        by_branch = {trace.info.tags.get("branch_id"): trace for trace in traces}
+        assert {"v1", "fork-1"} <= set(by_branch)
+        for branch in ("v1", "fork-1"):
+            trace = by_branch[branch]
+            assert trace.info.trace_metadata.get("mlflow.trace.session") == thread_id
+            roots = [span for span in trace.data.spans if span.parent_id is None]
+            assert len(roots) == 1
+            assert roots[0].name == f"incident:{s1.incident_id}:{branch}"
+            node_spans = {
+                str((span.attributes or {}).get("node")): span
+                for span in trace.data.spans
+                if (span.attributes or {}).get("node")
+            }
+            for node_span in node_spans.values():
+                attrs = dict(node_span.attributes or {})
+                assert attrs["branch_id"] == branch
+                assert float(attrs["latency_ms"]) >= 0.0
+                assert "cost_eur" in attrs
+            if branch == "v1":
+                assert {"impact_sql_agent", "contracts_rag_agent"} <= set(node_spans)
+            else:
+                assert "impact_sql_agent" not in node_spans
+                assert "contracts_rag_agent" not in node_spans
+
+    asyncio.run(_run())

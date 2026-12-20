@@ -35,6 +35,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typesafe_sdk import Choice, Noul, NoulCriteria, Score, TypeSafeClient
 
 from control_tower.config import OpenAICompatibleConfig, Settings
+from control_tower.graph.llm import estimate_cost_breakdown_eur
+from control_tower.graph.tracing import record_llm_usage, trace_llm_call
 
 logger = logging.getLogger(__name__)
 
@@ -1228,26 +1230,60 @@ class LLMDecisionEngine:
         }
         url = f"{self._config.base_url.rstrip('/')}/chat/completions"
         try:
-            with httpx.Client(
-                timeout=self._timeout_seconds,
-                transport=self._transport,
-            ) as client:
-                response = client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                body = response.json()
-            content = body["choices"][0]["message"]["content"]
-            if not isinstance(content, str) or not content.strip():
-                raise DecisionResponseError("LLM returned an empty decision response")
-            choices, nouls, scores = self._parse_content(content, questions)
-            return DecisionResult(
-                requested_engine=self._NAME,
-                engine=self._NAME,
-                model=self._config.model,
-                latency_ms=_elapsed_ms(start),
-                choices=choices,
-                nouls=nouls,
-                scores=scores,
-            )
+            with trace_llm_call(
+                "llm.decision_engine",
+                attributes={
+                    "model": self._config.model,
+                    "provider": self._config.provider,
+                },
+            ) as span:
+                with httpx.Client(
+                    timeout=self._timeout_seconds,
+                    transport=self._transport,
+                ) as client:
+                    response = client.post(url, json=payload, headers=headers)
+                    response.raise_for_status()
+                    body = response.json()
+                content = body["choices"][0]["message"]["content"]
+                if not isinstance(content, str) or not content.strip():
+                    raise DecisionResponseError(
+                        "LLM returned an empty decision response"
+                    )
+                usage = body.get("usage") if isinstance(body, Mapping) else None
+                prompt_tokens = (
+                    max(0, int(usage.get("prompt_tokens", 0)))
+                    if isinstance(usage, Mapping)
+                    else 0
+                )
+                completion_tokens = (
+                    max(0, int(usage.get("completion_tokens", 0)))
+                    if isinstance(usage, Mapping)
+                    else 0
+                )
+                input_cost, output_cost, total_cost = estimate_cost_breakdown_eur(
+                    prompt_tokens, completion_tokens
+                )
+                record_llm_usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_eur=total_cost,
+                    input_cost_eur=input_cost,
+                    output_cost_eur=output_cost,
+                    latency_ms=_elapsed_ms(start),
+                    model=str(body.get("model") or self._config.model),
+                    provider=self._config.provider,
+                    span=span,
+                )
+                choices, nouls, scores = self._parse_content(content, questions)
+                return DecisionResult(
+                    requested_engine=self._NAME,
+                    engine=self._NAME,
+                    model=self._config.model,
+                    latency_ms=_elapsed_ms(start),
+                    choices=choices,
+                    nouls=nouls,
+                    scores=scores,
+                )
         except Exception as exc:
             logger.warning("LLM decision call failed; using fallback: %s", exc)
             return _fallback_result(
