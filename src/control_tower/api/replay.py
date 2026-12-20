@@ -1059,6 +1059,9 @@ class ReplayEngine:
         self._lock = threading.RLock()
         self._sessions: dict[str, ReplaySession] = {}
         self._solver_lock = threading.Lock()
+        # Serialize OR-Tools solves: concurrent SCIP instances contend and
+        # roughly double each fork's latency instead of overlapping usefully.
+        self._compute_lock = threading.Lock()
         self._solver_cache: dict[
             str,
             Future[
@@ -1093,7 +1096,8 @@ class ReplayEngine:
         problem: SolverProblem,
     ) -> None:
         try:
-            result = _solve_frontier_and_sensitivity(problem)
+            with self._compute_lock:
+                result = _solve_frontier_and_sensitivity(problem)
         except Exception as exc:
             with self._solver_lock:
                 if self._solver_cache.get(key) is future:
@@ -1240,14 +1244,17 @@ class ReplayEngine:
         if isinstance(raw_base, Mapping):
             try:
                 base_problem = SolverProblem.model_validate(raw_base)
-                raw_moves = state.get("unlock_moves") or []
-                if isinstance(raw_moves, Sequence) and not isinstance(
-                    raw_moves, str | bytes
-                ):
-                    self.warm_unlock_variants(
-                        base_problem,
-                        [item for item in raw_moves if isinstance(item, Mapping)],
-                    )
+                # Recorded interrupt payloads can overwrite ``unlock_moves`` with
+                # an empty list while ``available_unlocks`` retains the moves.
+                warm_moves: list[Mapping[str, Any]] = []
+                for pool_key in ("unlock_moves", "available_unlocks"):
+                    pool = state.get(pool_key) or []
+                    if isinstance(pool, Sequence) and not isinstance(pool, str | bytes):
+                        warm_moves.extend(
+                            item for item in pool if isinstance(item, Mapping)
+                        )
+                if warm_moves:
+                    self.warm_unlock_variants(base_problem, warm_moves)
             except Exception as exc:  # pragma: no cover - defensive warmup
                 logger.debug("Replay baseline warmup skipped: %s", exc)
         events = _baseline_events(trace, factory, branch, incident_id)
@@ -1260,6 +1267,25 @@ class ReplayEngine:
         if session is None:
             raise LookupError(f"Replay thread {thread_id!r} not found")
         return session
+
+    def branch_ids(
+        self,
+        thread_id: str,
+        *,
+        expected_incident_id: str | None = None,
+    ) -> tuple[str, ...]:
+        """Return existing branch ids without materializing full branch state."""
+        session = self.get_session(thread_id)
+        if (
+            expected_incident_id is not None
+            and session.incident_id != expected_incident_id
+        ):
+            raise LookupError(
+                f"Thread {thread_id!r} belongs to incident "
+                f"{session.incident_id!r}, not {expected_incident_id!r}"
+            )
+        with self._lock:
+            return tuple(session.order)
 
     def branch_records(self, thread_id: str) -> tuple[BranchRecord, ...]:
         """Return immutable branch records for a replay thread."""

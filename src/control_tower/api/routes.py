@@ -295,9 +295,11 @@ async def time_travel(
     try:
         runtime.get_incident(incident_id)
         if is_replay_session:
-            state = runtime.replay.inspect_thread_state(
-                body.thread_id,
-                expected_incident_id=incident_id,
+            existing = set(
+                runtime.replay.branch_ids(
+                    body.thread_id,
+                    expected_incident_id=incident_id,
+                )
             )
         else:
             state = await inspect_thread_state(
@@ -305,9 +307,9 @@ async def time_travel(
                 body.thread_id,
                 expected_incident_id=incident_id,
             )
+            existing = {record.branch_id for record in state.branches}
     except (KeyError, LookupError) as exc:
         raise _not_found(str(exc)) from exc
-    existing = {record.branch_id for record in state.branches}
     if body.parent_branch_id not in existing:
         raise _conflict(
             f"Parent branch {body.parent_branch_id!r} not found for "
