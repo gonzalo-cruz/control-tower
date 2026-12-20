@@ -9,6 +9,7 @@ import {
   type AppRuntimeMode,
   type BranchSnapshot,
   type CascadeCompareMode,
+  type ContradictionInput,
   type ContradictionRecord,
   type ControlTowerSseEvent,
   type ControlTowerView,
@@ -19,7 +20,7 @@ import {
   type NodeRunStatus,
   type ScenarioId,
   type StreamConnectionState,
-  type UnlockMoveSummary,
+  type UnlockMoveInput,
 } from "@/types/control-tower";
 import {
   ApiClientError,
@@ -30,6 +31,11 @@ import {
   openTimeTravelForkStream,
 } from "@/lib/api";
 import { buildFeedTickers } from "@/lib/feeds";
+import {
+  getUnlockMoveId,
+  getUnlockMoveLabel,
+  isBackendUnlockMove,
+} from "@/lib/forensics";
 import {
   CASCADE_BUCKET_COUNT,
   clampBucketIndex,
@@ -42,6 +48,7 @@ import { IberianDeckOverlay } from "@/components/map/IberianDeckOverlay";
 import { BleedHud } from "@/components/map/BleedHud";
 import { CascadeScrubber } from "@/components/map/CascadeScrubber";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
+import { ForensicEvidencePanel } from "@/components/inspector/ForensicEvidencePanel";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
 const EUR_FORMATTER = new Intl.NumberFormat("en-IE", {
@@ -60,6 +67,12 @@ interface PendingForkMeta {
   expectedWaiverSavingsEur: number;
   parentBranchId: string;
   recomputedEvidenceCalls: number;
+}
+
+function isContradictionRecord(
+  item: ContradictionInput,
+): item is ContradictionRecord {
+  return "citation" in item && "erp_value" in item;
 }
 
 function parseViewParam(raw: string | null): ControlTowerView {
@@ -120,14 +133,14 @@ export function ControlTowerShell() {
   const [nodeStatuses, setNodeStatuses] = useState<Record<string, NodeRunStatus>>(
     initialNodeStatuses,
   );
-  const [contradictions, setContradictions] = useState<ContradictionRecord[]>([]);
+  const [contradictions, setContradictions] = useState<ContradictionInput[]>([]);
   const [branchSnapshots, setBranchSnapshots] = useState<
     Record<string, BranchSnapshot>
   >({});
   const [selectedPlanByBranch, setSelectedPlanByBranch] = useState<
     Record<string, string | null>
   >({});
-  const [unlockMoves, setUnlockMoves] = useState<UnlockMoveSummary[]>([]);
+  const [unlockMoves, setUnlockMoves] = useState<UnlockMoveInput[]>([]);
   const [hitlReceipt, setHitlReceipt] = useState<{
     idempotencyKey: string;
     diffSha256: string | null;
@@ -628,7 +641,7 @@ export function ControlTowerShell() {
   const triggerForkStream = useCallback(
     (options: {
       nlConstraint?: string;
-      unlockMove?: UnlockMoveSummary;
+      unlockMove?: UnlockMoveInput;
       label: string;
       parentBranchId?: string;
     }) => {
@@ -658,8 +671,16 @@ export function ControlTowerShell() {
         threadId: activeThreadId,
         parentBranchId: parentId,
         nlConstraint: options.nlConstraint,
-        unlockWaiverId: options.unlockMove?.waiver_id,
-        unlockMoveType: options.unlockMove?.mechanism,
+        unlockWaiverId: options.unlockMove
+          ? isBackendUnlockMove(options.unlockMove)
+            ? options.unlockMove.unlock_id
+            : options.unlockMove.waiver_id
+          : undefined,
+        unlockMoveType: options.unlockMove
+          ? isBackendUnlockMove(options.unlockMove)
+            ? options.unlockMove.move_type
+            : options.unlockMove.mechanism
+          : undefined,
         mode: runtimeMode,
         adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
         onOpen: () => setStreamState("streaming"),
@@ -795,7 +816,7 @@ export function ControlTowerShell() {
                 cascadeMode === "no_action" ? "v1" : displayedBranchSnapshot?.branchId ?? activeBranchId
               }
               activePlan={activePlan}
-              contradictions={contradictions}
+              contradictions={contradictions.filter(isContradictionRecord)}
               activeBucketIndex={activeBucketIndex}
               cascadeMode={cascadeMode}
               v1BaselinePlan={v1BaselinePlan}
@@ -1108,12 +1129,12 @@ export function ControlTowerShell() {
                           <div className="divide-y divide-rule border-t border-b border-success">
                             {unlockMoves.map((move) => (
                               <div
-                                key={move.waiver_id}
+                                key={getUnlockMoveId(move)}
                                 className="py-sm flex items-center justify-between gap-sm"
                               >
                                 <div>
                                   <p className="text-xs font-medium text-ink">
-                                    {move.title}
+                                    {getUnlockMoveLabel(move)}
                                   </p>
                                   <p className="ct-measure text-xs text-success">
                                     Clause {move.clause_id} / Net{" "}
@@ -1144,38 +1165,16 @@ export function ControlTowerShell() {
 
               {activeTab === "forensics" ? (
                 <div id="forensic-evidence-slot">
-                  <CtStateFrame
-                    state={inspectorDataState}
-                    emptyTitle="No legal contradictions flagged"
-                    emptyDescription="Verified PyMuPDF bounding-box citations and contradicting Postgres erp.* rows appear here once contracts_rag_agent finishes."
+                  <ForensicEvidencePanel
+                    contradictions={contradictions}
+                    unlockMoves={unlockMoves}
+                    scenarioId={selectedScenario.id}
+                    scenarioTitle={selectedScenario.title}
+                    dataState={inspectorDataState}
                     errorMessage={streamError}
                     onRetry={launchScenarioStream}
-                  >
-                    <div className="divide-y divide-rule">
-                      {contradictions.map((item) => (
-                        <article
-                          key={item.contradiction_id}
-                          className="p-md flex flex-col gap-xs"
-                        >
-                          <div className="flex items-center justify-between gap-sm">
-                            <span className="ct-measure text-xs font-medium text-error">
-                              {item.severity}
-                            </span>
-                            <span className="ct-measure text-xs text-muted">
-                              {item.citation.pdf_id} p.{item.citation.page_number}
-                            </span>
-                          </div>
-                          <p className="text-sm text-ink">
-                            ERP {item.erp_value} vs Contract {item.contract_value}
-                          </p>
-                          <p className="ct-measure text-xs text-muted">
-                            Clause {item.citation.clause_id} / bbox [
-                            {item.citation.bbox.map((v) => v.toFixed(2)).join(", ")}]
-                          </p>
-                        </article>
-                      ))}
-                    </div>
-                  </CtStateFrame>
+                    adminApiKey={runtimeMode === "live" ? adminApiKey : undefined}
+                  />
                 </div>
               ) : null}
 

@@ -12,7 +12,7 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/lib/__tests__/*.test.ts"
+    "test": "tsx --test src/lib/__tests__/*.test.ts && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@deck.gl/core": "^9.4.2",

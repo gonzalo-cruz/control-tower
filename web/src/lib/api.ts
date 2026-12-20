@@ -3,6 +3,7 @@ import type {
   ApiHealthResponse,
   BranchListResponseApi,
   ChaosReportResponse,
+  ContractPageMetadataApi,
   ControlTowerSseEvent,
   FeedFreshnessReportResponse,
   LakehouseDeltaDiffResponse,
@@ -169,9 +170,71 @@ export function fetchChaosReport(
   return fetchJson<ChaosReportResponse>("/chaos", { signal });
 }
 
-export function getContractPageImageUrl(pdfId: string, pageNumber: number): string {
+export function getContractPageImageUrl(
+  pdfId: string,
+  pageNumber: number,
+  dpi?: number,
+): string {
   const safePdf = encodeURIComponent(pdfId);
-  return `${getApiBaseUrl()}/contracts/${safePdf}/page/${pageNumber}`;
+  const query = dpi !== undefined ? `?dpi=${encodeURIComponent(String(dpi))}` : "";
+  return `${getApiBaseUrl()}/contracts/${safePdf}/page/${pageNumber}${query}`;
+}
+
+export function fetchContractPageMetadata(
+  pdfId: string,
+  pageNumber: number,
+  options?: {
+    dpi?: number;
+    adminApiKey?: string;
+    signal?: AbortSignal;
+  },
+): Promise<ContractPageMetadataApi> {
+  const safePdf = encodeURIComponent(pdfId);
+  const query =
+    options?.dpi !== undefined
+      ? `?dpi=${encodeURIComponent(String(options.dpi))}`
+      : "";
+  return fetchJson<ContractPageMetadataApi>(
+    `/contracts/${safePdf}/page/${pageNumber}/metadata${query}`,
+    {
+      adminApiKey: options?.adminApiKey,
+      signal: options?.signal,
+    },
+  );
+}
+
+export async function fetchContractPageBlob(
+  pdfId: string,
+  pageNumber: number,
+  options?: {
+    dpi?: number;
+    adminApiKey?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{ blob: Blob; pdfSha256: string | null }> {
+  const headers: Record<string, string> = {
+    Accept: "image/png",
+  };
+  if (options?.adminApiKey) {
+    headers["X-Admin-Key"] = options.adminApiKey;
+  }
+  const response = await fetch(
+    getContractPageImageUrl(pdfId, pageNumber, options?.dpi),
+    {
+      method: "GET",
+      headers,
+      signal: options?.signal,
+      cache: "no-store",
+    },
+  );
+  if (!response.ok) {
+    const detail = await response.text().catch(() => response.statusText);
+    throw new ApiClientError(response.status, detail || response.statusText);
+  }
+  return {
+    blob: await response.blob(),
+    pdfSha256: response.headers.get("X-PDF-SHA256"),
+  };
 }
 
 export function fetchIncidentBranches(

@@ -495,6 +495,70 @@ export interface PdfBboxCitation {
   doc_type?: string;
 }
 
+export type JsonScalar = string | number | boolean | null;
+
+export interface BackendClauseCitation {
+  pdf_id: string;
+  doc_type: string;
+  entity_id: string;
+  clause_id: string;
+  page_number: number;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+}
+
+export interface ContractClauseBoxApi {
+  clause_id: string;
+  section_title: string;
+  bbox_json: [number, number, number, number];
+  pixel_bbox: [number, number, number, number];
+  verbatim_quote: string;
+}
+
+export interface ContractPageMetadataApi {
+  pdf_id: string;
+  filename: string;
+  doc_type: string | null;
+  entity_id: string | null;
+  page_number: number;
+  page_count: number | null;
+  dpi: number;
+  width_pt: number;
+  height_pt: number;
+  width_px: number;
+  height_px: number;
+  pdf_sha256: string;
+  image_url: string;
+  metadata_url: string;
+  clauses: ContractClauseBoxApi[];
+}
+
+export interface BackendContractContradiction {
+  contradiction_id: string;
+  contradiction_class:
+    | "stale_erp_vs_addendum_cliff"
+    | "hidden_carrier_surcharge_min_lot_adr"
+    | "force_majeure_eligibility"
+    | "scope3_carbon_excess_penalty"
+    | string;
+  severity: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | string;
+  requires_escalation: boolean;
+  entity_table: string;
+  entity_id: string;
+  erp_record_pk: string;
+  pdf_id: string;
+  doc_type: string;
+  page_number: number;
+  clause_id: string;
+  section_title: string;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+  erp_facts: Record<string, JsonScalar>;
+  contract_facts: Record<string, JsonScalar>;
+  description: string;
+  superseded_citation?: BackendClauseCitation | null;
+}
+
 export interface ContradictionRecord {
   contradiction_id: string;
   severity: "CONTRADICTION_CRITICAL" | "CONTRADICTION_MODERATE" | "INFO";
@@ -547,6 +611,8 @@ export interface SensitivityReportSummary {
   iis: IisConflictSummary | null;
 }
 
+export type ContradictionInput = ContradictionRecord | BackendContractContradiction;
+
 export interface ParetoPointSummary {
   plan_id: string;
   anchor: ParetoAnchor;
@@ -578,6 +644,50 @@ export interface ParetoBranchSnapshot {
   appliedReliefEur: number;
 }
 
+export interface BackendWaiverRelaxation {
+  waiver_id: string;
+  fee_eur: number;
+  waive_rail_min_lots: boolean;
+  waived_rail_edge_ids: string[];
+  lifted_constraint_ids: string[];
+  extra_terminal_supply_t: Record<string, Record<string, number>>;
+  extra_edge_capacity_pct: number;
+  sla_penalty_discount_pct: number;
+  sla_waived_customer_ids: string[];
+  cliff_waived_customer_ids: string[];
+}
+
+export interface BackendUnlockMove {
+  unlock_id: string;
+  move_type: "APPLY_WAIVER" | "INVOKE_FORCE_MAJEURE" | "SPOT_CHARTER" | string;
+  pdf_id: string;
+  doc_type: string;
+  entity_id: string;
+  clause_id: string;
+  page_number: number;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+  source_bottleneck_ids: string[];
+  waiver: BackendWaiverRelaxation;
+  fee_eur: number;
+  baseline_cost_eur: number;
+  counterfactual_cost_eur: number;
+  gross_savings_eur: number;
+  net_roi_eur: number;
+  roi_ratio: number | null;
+  exposure_basis: string;
+  rescues_infeasible: boolean;
+  unmet_avoided_tonnes: number;
+  telemetry_sha256: string | null;
+  verified: boolean;
+  roi_verified: boolean;
+  citation_verified_independently: boolean;
+  verification_issues: string[];
+  counterfactual_plan_id: string;
+  counterfactual_status: SolverStatus | string;
+  solve_time_ms: number;
+}
+
 export interface UnlockMoveSummary {
   waiver_id: string;
   move_type: UnlockMoveType;
@@ -602,6 +712,8 @@ export interface UnlockMoveSummary {
   notice_deadline_hours: number | null;
   citation?: PdfBboxCitation;
 }
+
+export type UnlockMoveInput = BackendUnlockMove | UnlockMoveSummary;
 
 /* --- Canonical Typed SSE Event Union (11 event types matching api/events.py) --- */
 
@@ -662,7 +774,7 @@ export interface NodeCompletedEvent extends SseEventBase {
 
 export interface ContradictionDetectedEvent extends SseEventBase {
   event: "contradiction_detected";
-  contradiction: ContradictionRecord | Record<string, unknown>;
+  contradiction: ContradictionInput;
 }
 
 export interface ParetoReadyEvent extends SseEventBase {
@@ -711,14 +823,14 @@ export interface BranchSnapshot {
   appliedWaiverIds: string[];
   bannedNodeIds: string[];
   infeasibleReason: string | null;
-  unlockMoves: UnlockMoveSummary[];
+  unlockMoves: UnlockMoveInput[];
   latencyMs: number | null;
   recomputedEvidenceCalls: number;
 }
 
 export interface UnlockMovesReadyEvent extends SseEventBase {
   event: "unlock_moves_ready";
-  unlock_moves: Array<UnlockMoveSummary | Record<string, unknown>>;
+  unlock_moves: UnlockMoveInput[];
 }
 
 export interface InterruptWaitingEvent extends SseEventBase {
