@@ -233,7 +233,14 @@ class LlmScriptedTransport(httpx.BaseTransport):
                 )
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": content}}]},
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                },
+            },
             request=request,
         )
 
@@ -354,6 +361,9 @@ def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None
     assert llm_valencia.engine == "llm"
     assert llm_valencia.fallback_used is False
     assert llm_valencia.operator_constraints[0].target_id == "HUB-VAL"
+    assert llm_valencia.decision.cost_eur == pytest.approx(0.000045)
+    assert llm_valencia.decision.prompt_tokens == 100
+    assert llm_valencia.decision.completion_tokens == 20
     assert llm_waiver.unlock_action is not None
     assert llm_waiver.unlock_action.clause_id == "4.1"
     assert len(llm_transport.requests) == 2

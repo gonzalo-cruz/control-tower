@@ -8,6 +8,7 @@ from pathlib import Path
 from mlflow.tracking import MlflowClient
 
 from control_tower.config import Settings
+from control_tower.db.postgres import apply_migrations, connect
 from control_tower.evals.runner import run_eval
 
 
@@ -19,16 +20,52 @@ def test_eval_harness_limit_one_logs_metrics_and_ablation_table(
         mlflow_tracking_uri=mlflow_uri,
         external_feeds_mode="snapshot",
     )
-    output_dir = tmp_path / "eval_reports"
-    report = run_eval(
-        split="dev",
-        ablation="decision-engine",
-        limit=1,
-        output_dir=output_dir,
-        settings=settings,
-        write_outputs=True,
-        log_mlflow=True,
-    )
+    sentinel_chunk = "EVAL-SENTINEL-PRESERVE-CHUNK"
+    database_url = Settings().database_url
+    with connect(database_url) as conn:
+        apply_migrations(conn)
+        conn.execute(
+            "DELETE FROM rag.contract_chunks WHERE chunk_id = %s",
+            (sentinel_chunk,),
+        )
+        conn.execute(
+            """
+            INSERT INTO rag.contract_chunks (
+                chunk_id, pdf_id, doc_type, entity_id, page_number, clause_id,
+                section_title, content, char_start, char_end, bbox_json
+            ) VALUES (
+                %s, 'CTR-SENTINEL', 'MSA', 'SENTINEL', 1, '1.1',
+                'Sentinel', 'Sentinel clause preserved across eval', 0, 12,
+                '[0.1,0.1,0.2,0.2]'::jsonb
+            )
+            """,
+            (sentinel_chunk,),
+        )
+        conn.commit()
+    try:
+        output_dir = tmp_path / "eval_reports"
+        report = run_eval(
+            split="dev",
+            ablation="decision-engine",
+            limit=1,
+            output_dir=output_dir,
+            settings=settings,
+            write_outputs=True,
+            log_mlflow=True,
+        )
+        with connect(database_url) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM rag.contract_chunks WHERE chunk_id = %s",
+                (sentinel_chunk,),
+            ).fetchone()
+        assert row is not None
+    finally:
+        with connect(database_url) as conn:
+            conn.execute(
+                "DELETE FROM rag.contract_chunks WHERE chunk_id = %s",
+                (sentinel_chunk,),
+            )
+            conn.commit()
     metric_names = {metric.name for metric in report.metrics}
     assert len(report.metrics) == 10
     assert {
@@ -67,3 +104,6 @@ def test_eval_harness_limit_one_logs_metrics_and_ablation_table(
     assert "p95_latency_ms" in columns
     assert "brier_score" in columns
     assert "ece" in columns
+    assert "effective_engines" in columns
+    assert "fallback_decisions" in columns
+    assert "cost_eur_per_100_incidents" in columns
