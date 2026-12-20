@@ -11,6 +11,7 @@
 export type ControlTowerView = "theatre" | "workbench";
 export type InspectorTab = "graph" | "pareto" | "forensics" | "commit";
 export type AppRuntimeMode = "replay" | "live";
+export type CascadeCompareMode = "no_action" | "v1" | "fork-1" | "fork-2";
 export type DataRegionState = "loading" | "empty" | "error" | "ready";
 export type StreamConnectionState =
   | "idle"
@@ -493,6 +494,29 @@ export interface ParetoReadyEvent extends SseEventBase {
   recommended_plan_id: string | null;
   exposure_at_risk_eur?: number | null;
   sensitivity?: SensitivityReportSummary | null;
+  applied_constraint_ids?: string[];
+  applied_waiver_ids?: string[];
+  infeasible_reason?: string | null;
+}
+
+export interface BranchSnapshot {
+  branchId: string;
+  parentBranchId: string | null;
+  label: string;
+  branchKind: "baseline" | "nl_constraint" | "unlock_move";
+  status: SolverStatus;
+  paretoPoints: ParetoPointSummary[];
+  selectedPlanId: string | null;
+  exposureEur: number | null;
+  /** Applied waiver/Force Majeure net savings deducted on this branch (EUR). */
+  appliedWaiverSavingsEur: number;
+  appliedConstraintIds: string[];
+  appliedWaiverIds: string[];
+  bannedNodeIds: string[];
+  infeasibleReason: string | null;
+  unlockMoves: UnlockMoveSummary[];
+  latencyMs: number | null;
+  recomputedEvidenceCalls: number;
 }
 
 export interface UnlockMovesReadyEvent extends SseEventBase {

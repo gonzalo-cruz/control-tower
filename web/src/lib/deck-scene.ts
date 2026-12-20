@@ -1,4 +1,5 @@
 import type {
+  CascadeCompareMode,
   ContradictionRecord,
   DgtIncidentPinView,
   NetworkTelemetryResponse,
@@ -16,6 +17,10 @@ import {
   SEA_CABOTAGE_ARCS,
   type RgbaTuple,
 } from "@/lib/map-theme";
+import {
+  clampBucketIndex,
+  computeNoActionNodeTonnes,
+} from "@/lib/cascade-model";
 
 export const TRIP_LOOP_LENGTH = 180;
 export const TRIP_TRAIL_LENGTH = 40;
@@ -25,6 +30,7 @@ export interface DeckLayerVisibility {
   arcs: boolean;
   columns: boolean;
   dgt: boolean;
+  ghostDiff?: boolean;
 }
 
 export interface DeckOverlaySceneInput {
@@ -36,10 +42,16 @@ export interface DeckOverlaySceneInput {
   activePlan: ParetoPointSummary | null;
   contradictions: readonly ContradictionRecord[];
   activeBucketIndex?: number;
+  /** Counterfactual comparison mode driven by CascadeScrubber. */
+  cascadeMode?: CascadeCompareMode;
+  /** Immutable v1 baseline plan used to project dashed silver Ghost v1 trails under fork-N. */
+  v1BaselinePlan?: ParetoPointSummary | null;
+  /** Nodes explicitly banned by operator constraints on the active fork (e.g. ["HUB-VAL"]). */
+  bannedNodeIds?: readonly string[];
 }
 
 export interface DeckHoverInfo {
-  kind: "convoy" | "sea_arc" | "inventory" | "dgt_pin";
+  kind: "convoy" | "sea_arc" | "inventory" | "dgt_pin" | "ghost_trail";
   title: string;
   subtitle: string;
   metrics: readonly {
@@ -74,6 +86,38 @@ export interface OsrmTrackDatum {
   path: [number, number][];
   active: boolean;
   disrupted: boolean;
+  forkHighlight: boolean;
+}
+
+export interface GhostTrailSegmentDatum {
+  id: string;
+  routeId: string;
+  corridor: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  v1Tonnes: number;
+  forkTonnes: number;
+  /** True when the corridor was active in v1 and dropped/bypassed in fork-N. */
+  removedInFork: boolean;
+  path: [number, number][];
+}
+
+export interface SpatialDiffSummary {
+  activeBranchId: string;
+  ghostCorridorCount: number;
+  removedCorridorCount: number;
+  liveForkCorridorCount: number;
+  bannedNodeIds: string[];
+}
+
+export interface CliffBeaconDatum {
+  nodeId: string;
+  city: string;
+  position: [number, number];
+  kind: "depleted" | "banned";
+  label: string;
+  radiusMeters: number;
+  color: RgbaTuple;
 }
 
 export interface SeaArcDatum {
@@ -107,8 +151,10 @@ export interface InventoryColumnDatum {
   elevationMeters: number;
   color: RgbaTuple;
   disrupted: boolean;
+  depleted: boolean;
+  banned: boolean;
   bucketHours: number;
-  sourceLabel: "MILP" | "ERP baseline";
+  sourceLabel: "MILP" | "ERP baseline" | "Sin Acción" | "BYPASSED";
 }
 
 export interface DgtPinDatum {
@@ -121,9 +167,12 @@ export interface DgtPinDatum {
 
 export interface PreparedDeckScene {
   tracks: OsrmTrackDatum[];
+  ghostTrails: GhostTrailSegmentDatum[];
+  spatialDiffSummary: SpatialDiffSummary | null;
   trips: ConvoyTripDatum[];
   seaArcs: SeaArcDatum[];
   columns: InventoryColumnDatum[];
+  cliffBeacons: CliffBeaconDatum[];
   dgtPins: DgtPinDatum[];
   dgtPulsePins: DgtPinDatum[];
   stormFracturedCount: number;
@@ -153,6 +202,69 @@ function buildArcLengthTimestamps(
   }
   const safeTotal = total > 1e-6 ? total : 1;
   return cumDist.map((d) => startOffset + (d / safeTotal) * travelSpan);
+}
+
+/**
+ * Pure geodesic polyline dash generator producing crisp alternating dash/gap
+ * sub-polylines for silver Ghost v1 trails without external Deck.gl extensions.
+ */
+export function buildDashedPolylineSegments(
+  coords: readonly [number, number][],
+  dashDeg = 0.16,
+  gapDeg = 0.12,
+): [number, number][][] {
+  if (coords.length < 2) {
+    return [];
+  }
+
+  // Build cumulative arc-length table in approximate degrees
+  const cum: number[] = [0];
+  for (let i = 1; i < coords.length; i += 1) {
+    const prev = coords[i - 1]!;
+    const curr = coords[i]!;
+    const dx =
+      (curr[0] - prev[0]) * Math.cos(((curr[1] + prev[1]) * Math.PI) / 360);
+    const dy = curr[1] - prev[1];
+    cum.push(cum[i - 1]! + Math.hypot(dx, dy));
+  }
+  const totalLen = cum[cum.length - 1] ?? 0;
+  if (totalLen <= 1e-5) {
+    return [];
+  }
+
+  const samplePoint = (dist: number): [number, number] => {
+    const clamped = Math.max(0, Math.min(totalLen, dist));
+    let idx = 1;
+    while (idx < cum.length - 1 && cum[idx]! < clamped) {
+      idx += 1;
+    }
+    const d0 = cum[idx - 1]!;
+    const d1 = cum[idx]!;
+    const span = d1 - d0;
+    const t = span > 1e-7 ? (clamped - d0) / span : 0;
+    const p0 = coords[idx - 1]!;
+    const p1 = coords[idx]!;
+    return [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t];
+  };
+
+  const segments: [number, number][][] = [];
+  const stride = Math.max(0.04, dashDeg + gapDeg);
+  for (let start = 0; start < totalLen; start += stride) {
+    const end = Math.min(totalLen, start + dashDeg);
+    if (end - start < 0.015) {
+      continue;
+    }
+    const seg: [number, number][] = [samplePoint(start)];
+    for (let i = 1; i < coords.length - 1; i += 1) {
+      const d = cum[i]!;
+      if (d > start && d < end) {
+        seg.push(coords[i]!);
+      }
+    }
+    seg.push(samplePoint(end));
+    segments.push(seg);
+  }
+  return segments;
 }
 
 /** Deterministic string hash for stable convoy phase staggering (zero flicker). */
@@ -193,38 +305,153 @@ function buildFlowIndex(activePlan: ParetoPointSummary | null): {
   return { byPair, hasFlows: byPair.size > 0 };
 }
 
-function buildOsrmTripsAndTracks(
-  osrmRoutes: readonly OsrmRouteView[],
-  disruptedNodeId: string,
-  streamState: StreamConnectionState,
-  activeBranchId: string,
-  activePlan: ParetoPointSummary | null,
-): { tracks: OsrmTrackDatum[]; trips: ConvoyTripDatum[] } {
-  const { byPair, hasFlows } = buildFlowIndex(activePlan);
-  const isForked = activeBranchId !== "v1";
-  const isStreamActive = streamState !== "idle";
+function lookupPairTonnes(
+  byPair: Map<string, { truckTonnes: number; railTonnes: number }>,
+  sourceId: string,
+  targetId: string,
+): { total: number; truck: number; rail: number } {
+  const direct = byPair.get(`${sourceId}->${targetId}`);
+  const reverse = byPair.get(`${targetId}->${sourceId}`);
+  const hit = direct ?? reverse;
+  if (!hit) {
+    return { total: 0, truck: 0, rail: 0 };
+  }
+  return {
+    total: hit.truckTonnes + hit.railTonnes,
+    truck: hit.truckTonnes,
+    rail: hit.railTonnes,
+  };
+}
+
+function buildOsrmTripsAndTracks(params: {
+  osrmRoutes: readonly OsrmRouteView[];
+  disruptedNodeId: string;
+  streamState: StreamConnectionState;
+  activeBranchId: string;
+  activePlan: ParetoPointSummary | null;
+  cascadeMode?: CascadeCompareMode;
+  v1BaselinePlan?: ParetoPointSummary | null;
+  bannedNodeIds: readonly string[];
+}): {
+  tracks: OsrmTrackDatum[];
+  trips: ConvoyTripDatum[];
+  ghostTrails: GhostTrailSegmentDatum[];
+  spatialDiffSummary: SpatialDiffSummary | null;
+} {
+  const {
+    osrmRoutes,
+    disruptedNodeId,
+    streamState,
+    activeBranchId,
+    activePlan,
+    cascadeMode,
+    v1BaselinePlan,
+    bannedNodeIds,
+  } = params;
+
+  const isNoAction = cascadeMode === "no_action";
+  const effectivePlan = isNoAction ? null : activePlan;
+  const bannedSet = new Set(isNoAction ? [] : bannedNodeIds);
+  const { byPair: rawActiveByPair, hasFlows: activeHasFlows } =
+    buildFlowIndex(effectivePlan);
+  const { byPair: v1ByPair, hasFlows: v1HasFlows } = buildFlowIndex(
+    v1BaselinePlan ?? null,
+  );
+
+  const isForked =
+    !isNoAction &&
+    (activeBranchId !== "v1" ||
+      cascadeMode === "fork-1" ||
+      cascadeMode === "fork-2");
+  const isStreamActive = streamState !== "idle" || isNoAction;
+
+  // When a fork bans a node (e.g. S1 fork-1 banning HUB-VAL -> INFEASIBLE plans:[]),
+  // derive the live bypass corridors from non-banned v1 flows so Ghost v1 (Valencia) vs
+  // Live fork-1 (inland Puertollano/Madrid/Zaragoza bypass) is visually unmistakable.
+  const useBannedBypassFallback =
+    isForked && !activeHasFlows && bannedSet.size > 0 && v1HasFlows;
 
   const tracks: OsrmTrackDatum[] = [];
   const trips: ConvoyTripDatum[] = [];
+  const ghostTrails: GhostTrailSegmentDatum[] = [];
+
+  let ghostCorridorCount = 0;
+  let removedCorridorCount = 0;
+  let liveForkCorridorCount = 0;
 
   for (const route of osrmRoutes) {
     if (route.coordinates.length < 2) {
       continue;
     }
-    const pairKey = `${route.source_node_id}->${route.target_node_id}`;
-    const reverseKey = `${route.target_node_id}->${route.source_node_id}`;
-    const pairFlow = byPair.get(pairKey) ?? byPair.get(reverseKey);
-    const totalFlowTonnes = pairFlow
-      ? pairFlow.truckTonnes + pairFlow.railTonnes
-      : 0;
+
+    const touchesBanned =
+      bannedSet.has(route.source_node_id) || bannedSet.has(route.target_node_id);
     const touchesDisrupted =
       route.source_node_id === disruptedNodeId ||
       route.target_node_id === disruptedNodeId;
+
+    const v1Flow = lookupPairTonnes(
+      v1ByPair,
+      route.source_node_id,
+      route.target_node_id,
+    );
+    const activeFlow = useBannedBypassFallback
+      ? touchesBanned
+        ? { total: 0, truck: 0, rail: 0 }
+        : v1Flow
+      : lookupPairTonnes(
+          rawActiveByPair,
+          route.source_node_id,
+          route.target_node_id,
+        );
+
+    const hasEffectiveFlows = activeHasFlows || useBannedBypassFallback;
+    const totalFlowTonnes = touchesBanned ? 0 : activeFlow.total;
+
+    // Emit dashed silver Ghost v1 trails underneath live fork-N corridors
+    const showGhostForRoute =
+      isForked &&
+      ((v1HasFlows && v1Flow.total >= 1) ||
+        (touchesBanned && !touchesDisrupted && !v1HasFlows));
+
+    if (showGhostForRoute) {
+      const removedInFork =
+        touchesBanned ||
+        (v1Flow.total >= 1 && totalFlowTonnes < v1Flow.total * 0.45);
+      ghostCorridorCount += 1;
+      if (removedInFork) {
+        removedCorridorCount += 1;
+      }
+      const dashSegs = buildDashedPolylineSegments(
+        route.coordinates,
+        removedInFork ? 0.17 : 0.13,
+        removedInFork ? 0.11 : 0.15,
+      );
+      for (let idx = 0; idx < dashSegs.length; idx += 1) {
+        ghostTrails.push({
+          id: `ghost-${route.route_id}-${idx}`,
+          routeId: route.route_id,
+          corridor: route.corridor,
+          sourceNodeId: route.source_node_id,
+          targetNodeId: route.target_node_id,
+          v1Tonnes: Math.round(v1Flow.total),
+          forkTonnes: Math.round(totalFlowTonnes),
+          removedInFork,
+          path: dashSegs[idx]!,
+        });
+      }
+    }
+
     const isDisruptedOutage =
-      touchesDisrupted && (!hasFlows || totalFlowTonnes < 1);
-    const isActiveFlow = hasFlows
+      touchesDisrupted && (!hasEffectiveFlows || totalFlowTonnes < 1);
+    const isActiveFlow = hasEffectiveFlows
       ? totalFlowTonnes >= 1
       : !touchesDisrupted || !isStreamActive;
+
+    const forkHighlight = isForked && totalFlowTonnes >= 1 && !touchesBanned;
+    if (forkHighlight) {
+      liveForkCorridorCount += 1;
+    }
 
     tracks.push({
       routeId: route.route_id,
@@ -232,23 +459,32 @@ function buildOsrmTripsAndTracks(
       sourceNodeId: route.source_node_id,
       targetNodeId: route.target_node_id,
       path: route.coordinates,
-      active: isActiveFlow && (hasFlows || touchesDisrupted),
+      active: isActiveFlow && (hasEffectiveFlows || touchesDisrupted),
       disrupted: isDisruptedOutage && isStreamActive,
+      forkHighlight,
     });
 
-    if (hasFlows && totalFlowTonnes < 1) {
+    // Suppress convoys on banned routes or zero-flow routes once MILP/bypass flows exist
+    if (touchesBanned) {
+      continue;
+    }
+    if (hasEffectiveFlows && totalFlowTonnes < 1) {
+      continue;
+    }
+    // In unmitigated Sin Acción, halted terminal corridors do not dispatch convoys
+    if (isNoAction && touchesDisrupted) {
       continue;
     }
 
-    const dominantMode: "TRUCK" | "RAIL" = pairFlow
-      ? pairFlow.railTonnes >= pairFlow.truckTonnes
+    const dominantMode: "TRUCK" | "RAIL" = hasEffectiveFlows
+      ? activeFlow.rail >= activeFlow.truck
         ? "RAIL"
         : "TRUCK"
       : route.corridor.includes("AP-2") || route.corridor.includes("AP-68")
         ? "RAIL"
         : "TRUCK";
 
-    const convoyCount = hasFlows
+    const convoyCount = hasEffectiveFlows
       ? totalFlowTonnes >= 140
         ? 4
         : totalFlowTonnes >= 45
@@ -295,7 +531,7 @@ function buildOsrmTripsAndTracks(
           durationHours: route.duration_hours,
           isForked,
           isDisrupted: isDisruptedOutage,
-          isActiveFlow: hasFlows && totalFlowTonnes >= 1,
+          isActiveFlow: hasEffectiveFlows && totalFlowTonnes >= 1,
           path: route.coordinates,
           timestamps: baseTimestamps.map((t) => t + shiftedStart),
         });
@@ -303,7 +539,18 @@ function buildOsrmTripsAndTracks(
     }
   }
 
-  return { tracks, trips };
+  const spatialDiffSummary: SpatialDiffSummary | null =
+    isForked && ghostCorridorCount > 0
+      ? {
+          activeBranchId,
+          ghostCorridorCount,
+          removedCorridorCount,
+          liveForkCorridorCount,
+          bannedNodeIds: Array.from(bannedSet),
+        }
+      : null;
+
+  return { tracks, trips, ghostTrails, spatialDiffSummary };
 }
 
 function buildSeaCabotageArcs(
@@ -447,27 +694,44 @@ function buildSeaCabotageArcs(
   return { seaArcs, stormFracturedCount };
 }
 
-function buildInventoryColumns(
-  telemetry: NetworkTelemetryResponse | null,
-  disruptedNodeId: string,
-  streamState: StreamConnectionState,
-  activeBranchId: string,
-  activePlan: ParetoPointSummary | null,
-  activeBucketIndex?: number,
-): InventoryColumnDatum[] {
+function buildInventoryColumnsAndBeacons(params: {
+  telemetry: NetworkTelemetryResponse | null;
+  selectedScenarioId: ScenarioId;
+  disruptedNodeId: string;
+  streamState: StreamConnectionState;
+  activeBranchId: string;
+  activePlan: ParetoPointSummary | null;
+  activeBucketIndex?: number;
+  cascadeMode?: CascadeCompareMode;
+  bannedNodeIds: readonly string[];
+}): { columns: InventoryColumnDatum[]; cliffBeacons: CliffBeaconDatum[] } {
+  const {
+    telemetry,
+    selectedScenarioId,
+    disruptedNodeId,
+    streamState,
+    activeBranchId,
+    activePlan,
+    activeBucketIndex,
+    cascadeMode,
+    bannedNodeIds,
+  } = params;
+
+  const isNoAction = cascadeMode === "no_action";
+  const bannedSet = new Set(isNoAction ? [] : bannedNodeIds);
   const baselineByNode = new Map(
     (telemetry?.node_inventories ?? []).map((item) => [item.node_id, item]),
   );
 
-  const trajectory = activePlan?.inventory_trajectory ?? [];
+  const trajectory = isNoAction ? [] : (activePlan?.inventory_trajectory ?? []);
   const hasSolvedTrajectory = trajectory.length > 0;
   if (baselineByNode.size === 0 && !hasSolvedTrajectory) {
-    return [];
+    return { columns: [], cliffBeacons: [] };
   }
 
   const targetBucket =
     activeBucketIndex !== undefined
-      ? Math.max(0, Math.min(11, activeBucketIndex))
+      ? clampBucketIndex(activeBucketIndex)
       : hasSolvedTrajectory
         ? 3
         : 0;
@@ -490,10 +754,12 @@ function buildInventoryColumns(
     ...Array.from(solvedByNode.values()),
   );
 
-  const isForked = activeBranchId !== "v1";
+  const isForked = !isNoAction && activeBranchId !== "v1";
   const isStreamActive = streamState !== "idle";
 
   const columns: InventoryColumnDatum[] = [];
+  const cliffBeacons: CliffBeaconDatum[] = [];
+
   for (const node of IBERIAN_NODES) {
     const baseline = baselineByNode.get(node.id);
     const solvedTonnes = solvedByNode.get(node.id);
@@ -504,25 +770,48 @@ function buildInventoryColumns(
     const capacityTonnes = baseline?.capacity_tonnes ?? maxObservedTonnes;
     const baseTonnes = baseline?.total_tonnes ?? solvedTonnes ?? 0;
     const isDisrupted = node.id === disruptedNodeId;
+    const isBanned = bannedSet.has(node.id);
 
     let tonnes = baseTonnes;
-    if (hasSolvedTrajectory && solvedTonnes !== undefined) {
+    let sourceLabel: InventoryColumnDatum["sourceLabel"] = "ERP baseline";
+
+    if (isBanned) {
+      tonnes = 0;
+      sourceLabel = "BYPASSED";
+    } else if (isNoAction) {
+      tonnes = computeNoActionNodeTonnes({
+        nodeId: node.id,
+        baseTonnes,
+        capacityTonnes,
+        scenarioId: selectedScenarioId,
+        disruptedNodeId,
+        bucketIndex: targetBucket,
+      });
+      sourceLabel = "Sin Acción";
+    } else if (hasSolvedTrajectory && solvedTonnes !== undefined) {
       tonnes = solvedTonnes;
+      sourceLabel = "MILP";
     } else if (isDisrupted && isStreamActive) {
       tonnes = Math.round(baseTonnes * 0.24);
+      sourceLabel = "ERP baseline";
     }
 
     const fillRatio = Math.max(0, Math.min(1, tonnes / capacityTonnes));
-    const elevationMeters = Math.round(8000 + fillRatio * 110000);
+    const isDepleted = !isBanned && tonnes <= 0.5;
+    const elevationMeters = isBanned
+      ? 4200
+      : isDepleted
+        ? 3600
+        : Math.round(8000 + fillRatio * 110000);
 
     let color: RgbaTuple;
-    if (isDisrupted) {
-      color = DECK_COLOR_TOKENS.columnCritical!;
-    } else if (fillRatio < 0.22) {
+    if (isBanned) {
+      color = DECK_COLOR_TOKENS.columnBanned!;
+    } else if (isDisrupted || isDepleted || fillRatio < 0.22) {
       color = DECK_COLOR_TOKENS.columnCritical!;
     } else if (fillRatio < 0.44) {
       color = DECK_COLOR_TOKENS.columnDepleted!;
-    } else if (isForked && hasSolvedTrajectory) {
+    } else if (isForked && (hasSolvedTrajectory || bannedSet.size > 0)) {
       color = DECK_COLOR_TOKENS.columnForkHealthy!;
     } else if (node.role === "hub") {
       color = DECK_COLOR_TOKENS.columnHub!;
@@ -541,12 +830,36 @@ function buildInventoryColumns(
       elevationMeters,
       color,
       disrupted: isDisrupted,
+      depleted: isDepleted,
+      banned: isBanned,
       bucketHours: targetBucket * 6,
-      sourceLabel: hasSolvedTrajectory ? "MILP" : "ERP baseline",
+      sourceLabel,
     });
+
+    if (isBanned) {
+      cliffBeacons.push({
+        nodeId: node.id,
+        city: node.city,
+        position: [node.lon, node.lat],
+        kind: "banned",
+        label: `${node.id} BYPASSED (${activeBranchId})`,
+        radiusMeters: 26000,
+        color: DECK_COLOR_TOKENS.bannedBeaconRing!,
+      });
+    } else if (isDepleted && node.role === "hub") {
+      cliffBeacons.push({
+        nodeId: node.id,
+        city: node.city,
+        position: [node.lon, node.lat],
+        kind: "depleted",
+        label: `${node.id} CLIFF 0t @ T+${targetBucket * 6}h`,
+        radiusMeters: 28000,
+        color: DECK_COLOR_TOKENS.cliffBeaconRing!,
+      });
+    }
   }
 
-  return columns;
+  return { columns, cliffBeacons };
 }
 
 function dgtColorForLevel(level: DgtIncidentPinView["alert_level"]): RgbaTuple {
@@ -637,14 +950,19 @@ export function prepareDeckScene(
 ): PreparedDeckScene {
   const osrmRoutes = input.telemetry?.osrm_routes ?? [];
   const marineWeather = input.telemetry?.marine_weather ?? [];
+  const bannedNodeIds = input.bannedNodeIds ?? [];
 
-  const { tracks, trips } = buildOsrmTripsAndTracks(
-    osrmRoutes,
-    input.disruptedNodeId,
-    input.streamState,
-    input.activeBranchId,
-    input.activePlan,
-  );
+  const { tracks, trips, ghostTrails, spatialDiffSummary } =
+    buildOsrmTripsAndTracks({
+      osrmRoutes,
+      disruptedNodeId: input.disruptedNodeId,
+      streamState: input.streamState,
+      activeBranchId: input.activeBranchId,
+      activePlan: input.activePlan,
+      cascadeMode: input.cascadeMode,
+      v1BaselinePlan: input.v1BaselinePlan,
+      bannedNodeIds,
+    });
   const { seaArcs, stormFracturedCount } = buildSeaCabotageArcs(
     marineWeather,
     input.telemetry?.thresholds?.wave_swell_warn_m ?? null,
@@ -652,14 +970,17 @@ export function prepareDeckScene(
     input.contradictions,
     input.streamState,
   );
-  const columns = buildInventoryColumns(
-    input.telemetry,
-    input.disruptedNodeId,
-    input.streamState,
-    input.activeBranchId,
-    input.activePlan,
-    input.activeBucketIndex,
-  );
+  const { columns, cliffBeacons } = buildInventoryColumnsAndBeacons({
+    telemetry: input.telemetry,
+    selectedScenarioId: input.selectedScenarioId,
+    disruptedNodeId: input.disruptedNodeId,
+    streamState: input.streamState,
+    activeBranchId: input.activeBranchId,
+    activePlan: input.activePlan,
+    activeBucketIndex: input.activeBucketIndex,
+    cascadeMode: input.cascadeMode,
+    bannedNodeIds,
+  });
   const { dgtPins, dgtPulsePins } = buildDgtPins(
     input.telemetry,
     input.selectedScenarioId,
@@ -669,9 +990,12 @@ export function prepareDeckScene(
 
   return {
     tracks,
+    ghostTrails,
+    spatialDiffSummary,
     trips,
     seaArcs,
     columns,
+    cliffBeacons,
     dgtPins,
     dgtPulsePins,
     stormFracturedCount,

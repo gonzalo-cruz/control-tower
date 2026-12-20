@@ -156,6 +156,9 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
   recommendedPlanId: string | null;
   exposureEur: number | null;
   sensitivity: SensitivityReportSummary | null;
+  appliedConstraintIds: string[];
+  appliedWaiverIds: string[];
+  infeasibleReason: string | null;
 } {
   const sensitivity = normalizeSensitivityReport(
     record.sensitivity_report ?? record.sensitivity,
@@ -189,6 +192,12 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
           ? record.exposure_at_risk_eur
           : null,
       sensitivity,
+      appliedConstraintIds: asStringArray(record.applied_constraint_ids),
+      appliedWaiverIds: asStringArray(record.applied_waiver_ids),
+      infeasibleReason:
+        typeof record.infeasible_reason === "string"
+          ? record.infeasible_reason
+          : null,
     };
   }
 
@@ -283,6 +292,12 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
     recommendedPlanId: selectedPlanId,
     exposureEur: selected ? selected.total_cost_eur : maxCost,
     sensitivity,
+    appliedConstraintIds: asStringArray(frontier?.applied_constraint_ids),
+    appliedWaiverIds: asStringArray(frontier?.applied_waiver_ids),
+    infeasibleReason:
+      typeof frontier?.infeasible_reason === "string"
+        ? frontier.infeasible_reason
+        : null,
   };
 }
 
@@ -685,6 +700,9 @@ export function decodeControlTowerEvent(
       recommended_plan_id: normalizedPareto.recommendedPlanId,
       exposure_at_risk_eur: normalizedPareto.exposureEur,
       sensitivity: normalizedPareto.sensitivity,
+      applied_constraint_ids: normalizedPareto.appliedConstraintIds,
+      applied_waiver_ids: normalizedPareto.appliedWaiverIds,
+      infeasible_reason: normalizedPareto.infeasibleReason,
     } as unknown as ControlTowerSseEvent;
   }
 
