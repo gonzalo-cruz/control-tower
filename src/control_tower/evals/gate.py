@@ -174,14 +174,30 @@ def _metric_check(
     )
 
 
-def _detail_float(metric: MetricResult, key: str) -> float:
-    raw: Any = metric.details.get(key, 0.0)
-    return float(raw) if isinstance(raw, int | float) else 0.0
+def _detail_float(metric: MetricResult, key: str) -> float | None:
+    """Return a numeric detail key or ``None`` so the gate fails closed."""
+    raw: Any = metric.details.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    return float(raw)
 
 
-def _detail_int(metric: MetricResult, key: str) -> int:
-    raw: Any = metric.details.get(key, 0)
-    return int(raw) if isinstance(raw, int) else 0
+def _detail_int(metric: MetricResult, key: str) -> int | None:
+    """Return an integer detail key or ``None`` so the gate fails closed."""
+    raw: Any = metric.details.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
+
+
+def _missing_detail_check(name: str, key: str) -> GateCheck:
+    return GateCheck(
+        name=name,
+        passed=False,
+        observed=f"missing/invalid detail {key!r}",
+        threshold=GATE_THRESHOLDS[name],
+        detail="metric details schema mismatch (fail closed)",
+    )
 
 
 def _missing_check(name: str) -> GateCheck:
@@ -224,24 +240,46 @@ def _eval_metric_checks(
     )
 
     citation = metrics.get("citation_faithfulness")
-    checks.append(
-        _metric_check(
-            metrics,
-            "citation_faithfulness",
-            passed=citation is not None and citation.value >= 98.0,
-            observed=(f"{citation.value:.4f}%" if citation is not None else "missing"),
-        )
-    )
+    if citation is None:
+        checks.append(_missing_check("citation_faithfulness"))
+    else:
+        valid = _detail_int(citation, "valid")
+        total = _detail_int(citation, "total")
+        if valid is None:
+            checks.append(_missing_detail_check("citation_faithfulness", "valid"))
+        elif total is None:
+            checks.append(_missing_detail_check("citation_faithfulness", "total"))
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "citation_faithfulness",
+                    passed=citation.value >= 98.0 and total > 0,
+                    observed=(f"{citation.value:.4f}% (citations={valid}/{total})"),
+                    detail="" if total > 0 else "zero citation coverage (vacuous)",
+                )
+            )
 
     bbox = metrics.get("bbox_citation_validity")
-    checks.append(
-        _metric_check(
-            metrics,
-            "bbox_citation_validity",
-            passed=bbox is not None and math.isclose(bbox.value, 100.0, abs_tol=1e-9),
-            observed=f"{bbox.value:.4f}%" if bbox is not None else "missing",
-        )
-    )
+    if bbox is None:
+        checks.append(_missing_check("bbox_citation_validity"))
+    else:
+        valid = _detail_int(bbox, "valid")
+        total = _detail_int(bbox, "total")
+        if valid is None:
+            checks.append(_missing_detail_check("bbox_citation_validity", "valid"))
+        elif total is None:
+            checks.append(_missing_detail_check("bbox_citation_validity", "total"))
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "bbox_citation_validity",
+                    passed=math.isclose(bbox.value, 100.0, abs_tol=1e-9) and total > 0,
+                    observed=f"{bbox.value:.4f}% (valid={valid}/{total})",
+                    detail="" if total > 0 else "zero citation coverage (vacuous)",
+                )
+            )
 
     contradiction = metrics.get("contradiction_detection_f1")
     if contradiction is None:
@@ -249,45 +287,86 @@ def _eval_metric_checks(
     else:
         critical_fn = _detail_int(contradiction, "critical_fn")
         critical_gt = _detail_int(contradiction, "critical_gt")
-        checks.append(
-            _metric_check(
-                metrics,
-                "contradiction_detection_f1",
-                passed=contradiction.value >= 0.92 and critical_fn == 0,
-                observed=f"F1={contradiction.value:.4f}, critical_fn={critical_fn}",
-                detail=f"critical_gt={critical_gt}",
+        if critical_fn is None:
+            checks.append(
+                _missing_detail_check("contradiction_detection_f1", "critical_fn")
             )
-        )
+        elif critical_gt is None:
+            checks.append(
+                _missing_detail_check("contradiction_detection_f1", "critical_gt")
+            )
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "contradiction_detection_f1",
+                    passed=(
+                        contradiction.value >= 0.92
+                        and critical_fn == 0
+                        and critical_gt > 0
+                    ),
+                    observed=(
+                        f"F1={contradiction.value:.4f}, "
+                        f"critical_fn={critical_fn}, critical_gt={critical_gt}"
+                    ),
+                    detail=(
+                        ""
+                        if critical_gt > 0
+                        else "zero CRITICAL contradiction coverage (vacuous)"
+                    ),
+                )
+            )
 
     plan = metrics.get("plan_mathematical_validity")
     if plan is None:
         checks.append(_missing_check("plan_mathematical_validity"))
     else:
-        checks.append(
-            _metric_check(
-                metrics,
-                "plan_mathematical_validity",
-                passed=math.isclose(plan.value, 100.0, abs_tol=1e-9),
-                observed=f"{plan.value:.4f}%",
-                detail=(
-                    f"valid={_detail_int(plan, 'valid')}/{_detail_int(plan, 'total')}"
-                ),
+        valid = _detail_int(plan, "valid")
+        total = _detail_int(plan, "total")
+        if valid is None:
+            checks.append(_missing_detail_check("plan_mathematical_validity", "valid"))
+        elif total is None:
+            checks.append(_missing_detail_check("plan_mathematical_validity", "total"))
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "plan_mathematical_validity",
+                    passed=(
+                        math.isclose(plan.value, 100.0, abs_tol=1e-9)
+                        and total > 0
+                        and valid == total
+                    ),
+                    observed=f"{plan.value:.4f}% valid={valid}/{total}",
+                )
             )
-        )
 
     gap = metrics.get("optimality_gap_pct")
     if gap is None:
         checks.append(_missing_check("optimality_gap_pct"))
     else:
-        checks.append(
-            _metric_check(
-                metrics,
-                "optimality_gap_pct",
-                passed=gap.value <= 2.0,
-                observed=f"{gap.value:.4f}%",
-                detail=f"max_gap_pct={_detail_float(gap, 'max_gap_pct'):.4f}",
+        anchors = _detail_int(gap, "anchors_evaluated")
+        max_gap = _detail_float(gap, "max_gap_pct")
+        if anchors is None:
+            checks.append(
+                _missing_detail_check("optimality_gap_pct", "anchors_evaluated")
             )
-        )
+        elif max_gap is None:
+            checks.append(_missing_detail_check("optimality_gap_pct", "max_gap_pct"))
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "optimality_gap_pct",
+                    passed=gap.value <= 2.0 and anchors > 0,
+                    observed=(f"{gap.value:.4f}% anchors_evaluated={anchors}"),
+                    detail=(
+                        f"max_gap_pct={max_gap:.4f}"
+                        if anchors > 0
+                        else "zero Pareto anchors evaluated (vacuous)"
+                    ),
+                )
+            )
 
     waiver = metrics.get("waiver_arbitrage_precision_and_roi")
     if waiver is None:
@@ -295,36 +374,81 @@ def _eval_metric_checks(
     else:
         precision = _detail_float(waiver, "precision_pct")
         roi = _detail_float(waiver, "solver_verified_roi_pct")
-        checks.append(
-            _metric_check(
-                metrics,
-                "waiver_arbitrage_precision_and_roi",
-                passed=precision >= 95.0 and math.isclose(roi, 100.0, abs_tol=1e-9),
-                observed=f"precision={precision:.4f}%, solver_verified_roi={roi:.4f}%",
-                detail=(
-                    f"proposals={_detail_int(waiver, 'proposals')}, "
-                    f"valid={_detail_int(waiver, 'valid')}"
-                ),
+        proposals = _detail_int(waiver, "proposals")
+        valid = _detail_int(waiver, "valid")
+        if precision is None:
+            checks.append(
+                _missing_detail_check(
+                    "waiver_arbitrage_precision_and_roi", "precision_pct"
+                )
             )
-        )
+        elif roi is None:
+            checks.append(
+                _missing_detail_check(
+                    "waiver_arbitrage_precision_and_roi",
+                    "solver_verified_roi_pct",
+                )
+            )
+        elif proposals is None:
+            checks.append(
+                _missing_detail_check("waiver_arbitrage_precision_and_roi", "proposals")
+            )
+        elif valid is None:
+            checks.append(
+                _missing_detail_check("waiver_arbitrage_precision_and_roi", "valid")
+            )
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "waiver_arbitrage_precision_and_roi",
+                    passed=(
+                        precision >= 95.0
+                        and math.isclose(roi, 100.0, abs_tol=1e-9)
+                        and proposals > 0
+                    ),
+                    observed=(
+                        f"precision={precision:.4f}%, "
+                        f"solver_verified_roi={roi:.4f}%, proposals={proposals}"
+                    ),
+                    detail=(
+                        f"valid={valid}"
+                        if proposals > 0
+                        else "zero waiver proposals (vacuous)"
+                    ),
+                )
+            )
 
     time_travel = metrics.get("time_travel_zero_recompute")
     if time_travel is None:
         checks.append(_missing_check("time_travel_zero_recompute"))
     else:
-        checks.append(
-            _metric_check(
-                metrics,
-                "time_travel_zero_recompute",
-                passed=math.isclose(time_travel.value, 100.0, abs_tol=1e-9),
-                observed=f"{time_travel.value:.4f}%",
-                detail=(
-                    "zero_recompute_incidents="
-                    f"{_detail_int(time_travel, 'zero_recompute_incidents')}/"
-                    f"{_detail_int(time_travel, 'total')}"
-                ),
+        zero_recompute = _detail_int(time_travel, "zero_recompute_incidents")
+        total = _detail_int(time_travel, "total")
+        if zero_recompute is None:
+            checks.append(
+                _missing_detail_check(
+                    "time_travel_zero_recompute", "zero_recompute_incidents"
+                )
             )
-        )
+        elif total is None:
+            checks.append(_missing_detail_check("time_travel_zero_recompute", "total"))
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "time_travel_zero_recompute",
+                    passed=(
+                        math.isclose(time_travel.value, 100.0, abs_tol=1e-9)
+                        and total > 0
+                        and zero_recompute == total
+                    ),
+                    observed=(
+                        f"{time_travel.value:.4f}% "
+                        f"zero_recompute={zero_recompute}/{total}"
+                    ),
+                )
+            )
 
     cost = metrics.get("cost_and_latency")
     if cost is None:
@@ -333,17 +457,45 @@ def _eval_metric_checks(
         mean_cost = _detail_float(cost, "mean_cost_eur_per_incident")
         e2e_p95 = _detail_float(cost, "e2e_p95_latency_ms")
         fork_mean = _detail_float(cost, "fork_mean_latency_ms")
-        checks.append(
-            _metric_check(
-                metrics,
-                "cost_and_latency",
-                passed=(mean_cost < 0.03 and e2e_p95 < 12_000.0 and fork_mean < 300.0),
-                observed=(
-                    f"cost={mean_cost:.6f}EUR/incident, "
-                    f"e2e_p95={e2e_p95:.1f}ms, fork_mean={fork_mean:.1f}ms"
-                ),
-            )
+        fork_p95 = _detail_float(cost, "fork_p95_latency_ms")
+        required: tuple[tuple[str, float | None], ...] = (
+            ("mean_cost_eur_per_incident", mean_cost),
+            ("e2e_p95_latency_ms", e2e_p95),
+            ("fork_mean_latency_ms", fork_mean),
+            ("fork_p95_latency_ms", fork_p95),
         )
+        missing_key = next((key for key, value in required if value is None), None)
+        if (
+            missing_key is not None
+            or mean_cost is None
+            or e2e_p95 is None
+            or fork_mean is None
+            or fork_p95 is None
+        ):
+            checks.append(
+                _missing_detail_check(
+                    "cost_and_latency", missing_key or "cost_and_latency"
+                )
+            )
+        else:
+            checks.append(
+                _metric_check(
+                    metrics,
+                    "cost_and_latency",
+                    passed=(
+                        mean_cost < 0.03
+                        and e2e_p95 < 12_000.0
+                        and fork_mean < 300.0
+                        and fork_p95 < 300.0
+                    ),
+                    observed=(
+                        f"cost={mean_cost:.6f}EUR/incident, "
+                        f"e2e_p95={e2e_p95:.1f}ms, "
+                        f"fork_mean={fork_mean:.1f}ms, "
+                        f"fork_p95={fork_p95:.1f}ms"
+                    ),
+                )
+            )
 
     return checks
 

@@ -12,10 +12,19 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from control_tower.evals.metrics import EvalReport, IncidentOutcome, compute_metrics
+import pytest
+
+from control_tower.evals import gate as gate_module
+from control_tower.evals.metrics import (
+    EvalReport,
+    IncidentOutcome,
+    MetricResult,
+    compute_metrics,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FAMILIES = (
@@ -235,3 +244,146 @@ def test_gate_fails_when_a_chaos_scenario_is_red(tmp_path: Path) -> None:
     assert result.returncode == 1, result.stdout + result.stderr
     assert "GATE FAIL" in result.stdout
     assert "[FAIL] chaos:CH-06" in result.stdout
+
+
+def _zero_contradictions(payload: dict[str, Any]) -> None:
+    for outcome in payload["incident_outcomes"]:
+        outcome["expected_contradiction_classes"] = []
+        outcome["predicted_contradiction_classes"] = []
+        outcome["critical_gt_count"] = 0
+        outcome["critical_fn_count"] = 0
+
+
+def _zero_waivers(payload: dict[str, Any]) -> None:
+    for outcome in payload["incident_outcomes"]:
+        outcome["waiver_total"] = 0
+        outcome["waiver_valid"] = 0
+        outcome["waiver_roi_verified"] = 0
+
+
+def _zero_citations(payload: dict[str, Any]) -> None:
+    for outcome in payload["incident_outcomes"]:
+        outcome["citation_total"] = 0
+        outcome["citation_faithful"] = 0
+        outcome["bbox_valid"] = 0
+
+
+def _zero_anchors(payload: dict[str, Any]) -> None:
+    for outcome in payload["incident_outcomes"]:
+        outcome["optimality_gaps_pct"] = []
+
+
+@pytest.mark.parametrize(
+    ("mutator", "metric_name", "observed_fragment"),
+    [
+        pytest.param(
+            _zero_contradictions,
+            "contradiction_detection_f1",
+            "critical_gt=0",
+            id="zero-critical-contradictions",
+        ),
+        pytest.param(
+            _zero_waivers,
+            "waiver_arbitrage_precision_and_roi",
+            "proposals=0",
+            id="zero-waiver-proposals",
+        ),
+        pytest.param(
+            _zero_citations,
+            "citation_faithfulness",
+            "citations=0/0",
+            id="zero-citations",
+        ),
+        pytest.param(
+            _zero_anchors,
+            "optimality_gap_pct",
+            "anchors_evaluated=0",
+            id="zero-pareto-anchors",
+        ),
+    ],
+)
+def test_gate_fails_on_vacuous_zero_coverage_metrics(
+    tmp_path: Path,
+    mutator: Callable[[dict[str, Any]], None],
+    metric_name: str,
+    observed_fragment: str,
+) -> None:
+    payload = _healthy_eval_payload()
+    mutator(payload)
+
+    result = _run_gate(tmp_path, eval_payload=payload)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "GATE FAIL" in result.stdout
+    assert f"[FAIL] {metric_name}" in result.stdout
+    assert observed_fragment in result.stdout
+
+
+def test_proven_red_fork_p95_spike_exits_one(tmp_path: Path) -> None:
+    payload = _healthy_eval_payload()
+    # 10/30 forks at 500 ms: mean stays < 300 ms (266.7) but p95 fails.
+    for outcome in payload["incident_outcomes"][:10]:
+        outcome["replay_fork_latencies_ms"] = [500.0]
+
+    result = _run_gate(tmp_path, eval_payload=payload)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "GATE FAIL" in result.stdout
+    assert "[FAIL] cost_and_latency" in result.stdout
+    assert "fork_mean=266.7ms" in result.stdout
+    assert "fork_p95=500.0ms" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("metric_name", "detail_key"),
+    [
+        ("citation_faithfulness", "total"),
+        ("bbox_citation_validity", "total"),
+        ("contradiction_detection_f1", "critical_fn"),
+        ("contradiction_detection_f1", "critical_gt"),
+        ("plan_mathematical_validity", "valid"),
+        ("optimality_gap_pct", "anchors_evaluated"),
+        ("waiver_arbitrage_precision_and_roi", "solver_verified_roi_pct"),
+        ("waiver_arbitrage_precision_and_roi", "proposals"),
+        ("time_travel_zero_recompute", "zero_recompute_incidents"),
+        ("cost_and_latency", "mean_cost_eur_per_incident"),
+        ("cost_and_latency", "e2e_p95_latency_ms"),
+        ("cost_and_latency", "fork_mean_latency_ms"),
+        ("cost_and_latency", "fork_p95_latency_ms"),
+    ],
+)
+def test_gate_fails_closed_when_metric_detail_key_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    metric_name: str,
+    detail_key: str,
+) -> None:
+    payload = _healthy_eval_payload()
+    eval_path = _write_json(tmp_path / "eval_dev.json", payload)
+    original_compute_metrics = gate_module.compute_metrics  # type: ignore[attr-defined]
+
+    def altered_compute_metrics(
+        outcomes: tuple[IncidentOutcome, ...],
+    ) -> tuple[MetricResult, ...]:
+        changed: list[MetricResult] = []
+        for metric in original_compute_metrics(outcomes):
+            if metric.name == metric_name:
+                details = dict(metric.details)
+                details.pop(detail_key, None)
+                metric = metric.model_copy(update={"details": details})
+            changed.append(metric)
+        return tuple(changed)
+
+    monkeypatch.setattr(
+        gate_module,
+        "compute_metrics",
+        altered_compute_metrics,
+    )
+
+    exit_code = gate_module.main(["--eval-report", str(eval_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    assert f"[FAIL] {metric_name}" in captured.out
+    assert "missing/invalid detail" in captured.out
