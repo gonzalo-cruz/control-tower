@@ -344,30 +344,97 @@ export interface ContradictionRecord {
   citation: PdfBboxCitation;
 }
 
+export type UnlockMoveType =
+  | "APPLY_WAIVER"
+  | "INVOKE_FORCE_MAJEURE"
+  | "SPOT_CHARTER";
+
+export interface StructuredUnlockActionPayload {
+  move_type: UnlockMoveType;
+  unlock_id?: string;
+  clause_id?: string;
+}
+
+export interface BindingBottleneckSummary {
+  constraint_id: string;
+  category: string;
+  shadow_price_eur_per_unit: number;
+  unit: string;
+  node_id: string | null;
+  edge_id: string | null;
+  sku_id: string | null;
+  mode: TransportMode | null;
+  bucket_label: string | null;
+  description: string;
+}
+
+export interface IisConflictSummary {
+  constraint_ids: string[];
+  constraint_kinds: Record<string, string>;
+  total_shortfall_tonnes: number;
+  shortfall_by_sku_t: Record<string, number>;
+  relaxation_candidates: string[];
+  explanation: string;
+}
+
+export interface SensitivityReportSummary {
+  status: "FEASIBLE" | "INFEASIBLE" | "ERROR";
+  analysis_time_ms: number | null;
+  binding_bottlenecks: BindingBottleneckSummary[];
+  iis: IisConflictSummary | null;
+}
+
 export interface ParetoPointSummary {
   plan_id: string;
   anchor: ParetoAnchor;
   total_cost_eur: number;
   total_delay_hours: number;
+  weighted_transit_hours?: number;
   total_scope3_tco2e: number;
   /** Customer IDs whose factory stoppage cliff triggered (mirrors PlanMetrics.vip_cliffs_triggered). */
   vip_cliffs_triggered: string[];
   status: SolverStatus;
+  transport_cost_eur?: number;
   cliff_penalty_eur?: number;
   sla_penalty_eur?: number;
+  waiver_fee_eur?: number;
+  truck_share_pct?: number;
+  rail_share_pct?: number;
+  sea_share_pct?: number;
+  total_delivered_tonnes?: number;
+  unmet_final_tonnes?: number;
+  vip_late_hours?: number;
   flows?: SolverFlowRecord[];
   inventory_trajectory?: InventoryTrajectoryPoint[];
 }
 
+export interface ParetoBranchSnapshot {
+  branchId: string;
+  points: ParetoPointSummary[];
+  selectedPlanId: string | null;
+  appliedReliefEur: number;
+}
+
 export interface UnlockMoveSummary {
   waiver_id: string;
+  move_type: UnlockMoveType;
   title: string;
   mechanism: "RAIL_WAIVER" | "FORCE_MAJEURE" | "SPOT_CHARTER" | string;
   clause_id: string;
+  entity_id?: string | null;
   fee_eur: number;
   gross_savings_eur: number;
   net_roi_eur: number;
   roi_multiple: number | null;
+  baseline_cost_eur?: number | null;
+  counterfactual_cost_eur?: number | null;
+  counterfactual_status?: SolverStatus | null;
+  rescues_infeasible?: boolean;
+  unmet_avoided_tonnes?: number;
+  roi_verified?: boolean;
+  verified?: boolean;
+  solve_time_ms?: number | null;
+  source_bottleneck_ids?: string[];
   telemetry_sha256: string | null;
   notice_deadline_hours: number | null;
   citation?: PdfBboxCitation;
@@ -425,6 +492,7 @@ export interface ParetoReadyEvent extends SseEventBase {
   points: ParetoPointSummary[];
   recommended_plan_id: string | null;
   exposure_at_risk_eur?: number | null;
+  sensitivity?: SensitivityReportSummary | null;
 }
 
 export interface UnlockMovesReadyEvent extends SseEventBase {
@@ -447,6 +515,9 @@ export interface ForkCreatedEvent extends SseEventBase {
   branch_kind: "nl_constraint" | "unlock_move";
   fork_reason: string;
   recomputed_evidence_calls: number;
+  zero_recompute?: boolean;
+  sql_executions?: number;
+  rag_executions?: number;
   latency_ms?: number;
 }
 

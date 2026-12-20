@@ -76,6 +76,9 @@ test("decodeControlTowerEvent decodes every recorded S1 backend SSE frame withou
   assert.ok(pareto && pareto.event === "pareto_ready");
   assert.equal(pareto.points.length, 5);
   assert.ok(Array.isArray(pareto.points[0]!.vip_cliffs_triggered));
+  assert.ok(typeof pareto.points[0]!.weighted_transit_hours === "number");
+  assert.ok(typeof pareto.points[0]!.rail_share_pct === "number");
+  assert.ok((pareto.sensitivity?.binding_bottlenecks.length ?? 0) > 0);
   assert.ok((pareto.points[0]!.flows?.length ?? 0) > 100);
   assert.ok((pareto.points[0]!.inventory_trajectory?.length ?? 0) > 100);
   assert.ok(typeof pareto.exposure_at_risk_eur === "number" && pareto.exposure_at_risk_eur > 0);
@@ -90,7 +93,9 @@ test("decodeControlTowerEvent decodes every recorded S1 backend SSE frame withou
   const unlocks = decodedEvents.find((ev) => ev.event === "unlock_moves_ready");
   assert.ok(unlocks && unlocks.event === "unlock_moves_ready");
   assert.equal(unlocks.unlock_moves.length, 1);
+  assert.equal(unlocks.unlock_moves[0]!.move_type, "INVOKE_FORCE_MAJEURE");
   assert.ok(unlocks.unlock_moves[0]!.net_roi_eur > 0);
+  assert.ok(unlocks.unlock_moves[0]!.citation?.pdf_id.length);
 
   const hitl = decodedEvents.find((ev) => ev.event === "interrupt_waiting");
   assert.ok(hitl && hitl.event === "interrupt_waiting");

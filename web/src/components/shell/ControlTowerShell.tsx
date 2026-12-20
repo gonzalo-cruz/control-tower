@@ -15,8 +15,11 @@ import {
   type LakehouseHealthResponse,
   type NetworkTelemetryResponse,
   type NodeRunStatus,
+  type ParetoBranchSnapshot,
   type ParetoPointSummary,
   type ScenarioId,
+  type SensitivityReportSummary,
+  type SolverStatus,
   type StreamConnectionState,
   type UnlockMoveSummary,
 } from "@/types/control-tower";
@@ -29,10 +32,21 @@ import {
   openTimeTravelForkStream,
 } from "@/lib/api";
 import { buildFeedTickers } from "@/lib/feeds";
+import {
+  buildStructuredUnlockAction,
+  formatAnchorLabel,
+  formatSignedEur,
+  resolveEffectiveBranchReliefEur,
+} from "@/lib/pareto-chart";
 import { CommandRail } from "@/components/shell/CommandRail";
 import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
 import { IberianDeckOverlay } from "@/components/map/IberianDeckOverlay";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
+import {
+  ParetoPanel,
+  TimeTravelCommandBar,
+  type ForkReceiptMeta,
+} from "@/components/inspector/ParetoPanel";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
 const EUR_FORMATTER = new Intl.NumberFormat("en-IE", {
@@ -101,10 +115,30 @@ export function ControlTowerShell() {
     initialNodeStatuses,
   );
   const [contradictions, setContradictions] = useState<ContradictionRecord[]>([]);
+  const [paretoStatus, setParetoStatus] = useState<SolverStatus | null>(null);
   const [paretoPoints, setParetoPoints] = useState<ParetoPointSummary[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
+  const [hoveredPlanId, setHoveredPlanId] = useState<string | null>(null);
+  const [sensitivityReport, setSensitivityReport] =
+    useState<SensitivityReportSummary | null>(null);
+  const [ghostBranch, setGhostBranch] = useState<ParetoBranchSnapshot | null>(
+    null,
+  );
   const [unlockMoves, setUnlockMoves] = useState<UnlockMoveSummary[]>([]);
+  const [appliedUnlock, setAppliedUnlock] = useState<UnlockMoveSummary | null>(
+    null,
+  );
+  const [appliedUnlockIds, setAppliedUnlockIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pendingUnlockId, setPendingUnlockId] = useState<string | null>(null);
   const [exposureEur, setExposureEur] = useState<number | null>(null);
+  const [baselineExposureEur, setBaselineExposureEur] = useState<number | null>(
+    null,
+  );
+  const [lastForkMeta, setLastForkMeta] = useState<ForkReceiptMeta | null>(null);
+  const forkStartedAtRef = useRef<number | null>(null);
+  const pendingUnlockMoveRef = useRef<UnlockMoveSummary | null>(null);
   const [hitlReceipt, setHitlReceipt] = useState<{
     idempotencyKey: string;
     diffSha256: string | null;
@@ -136,6 +170,46 @@ export function ControlTowerShell() {
       null,
     [paretoPoints, selectedPlanId],
   );
+
+  /* Live hover preview transforms the 2.5D map and Bleed HUD without overwriting locked selection */
+  const displayedPlan = useMemo(() => {
+    if (hoveredPlanId) {
+      const hovered = paretoPoints.find(
+        (point) => point.plan_id === hoveredPlanId,
+      );
+      if (hovered) {
+        return hovered;
+      }
+    }
+    return activePlan;
+  }, [activePlan, hoveredPlanId, paretoPoints]);
+
+  const appliedReliefEur = useMemo(
+    () => resolveEffectiveBranchReliefEur(paretoPoints, appliedUnlock),
+    [appliedUnlock, paretoPoints],
+  );
+
+  const displayedExposureEur = useMemo(() => {
+    if (displayedPlan) {
+      return Math.max(0, displayedPlan.total_cost_eur - appliedReliefEur);
+    }
+    if (exposureEur !== null) {
+      return Math.max(0, exposureEur - appliedReliefEur);
+    }
+    return null;
+  }, [appliedReliefEur, displayedPlan, exposureEur]);
+
+  const exposureDeltaVsBaseline = useMemo(() => {
+    if (
+      activeBranchId === "v1" ||
+      displayedExposureEur === null ||
+      baselineExposureEur === null
+    ) {
+      return null;
+    }
+    const delta = displayedExposureEur - baselineExposureEur;
+    return Math.abs(delta) >= 1 ? delta : null;
+  }, [activeBranchId, baselineExposureEur, displayedExposureEur]);
 
   const handleMapReady = useCallback((map: maplibregl.Map) => {
     setMapInstance(map);
@@ -324,20 +398,47 @@ export function ControlTowerShell() {
       case "contradiction_detected":
         setContradictions((prev) => [...prev, event.contradiction]);
         break;
-      case "pareto_ready":
+      case "pareto_ready": {
+        setParetoStatus(event.status);
         setParetoPoints(event.points);
-        setSelectedPlanId(
-          event.recommended_plan_id ?? event.points[0]?.plan_id ?? null,
-        );
-        if (typeof event.exposure_at_risk_eur === "number") {
-          setExposureEur(event.exposure_at_risk_eur);
+        setHoveredPlanId(null);
+        setSensitivityReport(event.sensitivity ?? null);
+        const nextPlanId =
+          event.recommended_plan_id ?? event.points[0]?.plan_id ?? null;
+        setSelectedPlanId(nextPlanId);
+        const resolvedExposure =
+          typeof event.exposure_at_risk_eur === "number"
+            ? event.exposure_at_risk_eur
+            : event.points[0]?.total_cost_eur ?? null;
+        setExposureEur(resolvedExposure);
+        if (event.branch_id === "v1" && resolvedExposure !== null) {
+          setBaselineExposureEur(resolvedExposure);
+        }
+        const pendingMove = pendingUnlockMoveRef.current;
+        if (event.branch_id !== "v1" && pendingMove) {
+          setAppliedUnlock(pendingMove);
+          setAppliedUnlockIds(new Set([pendingMove.waiver_id]));
+          pendingUnlockMoveRef.current = null;
+        } else if (event.branch_id === "v1") {
+          setAppliedUnlock(null);
+          setAppliedUnlockIds(new Set());
+        }
+        setPendingUnlockId(null);
+        if (forkStartedAtRef.current !== null) {
+          const elapsedMs = performance.now() - forkStartedAtRef.current;
+          forkStartedAtRef.current = null;
+          setLastForkMeta((prev) =>
+            prev ? { ...prev, latencyMs: elapsedMs } : prev,
+          );
         }
         break;
+      }
       case "unlock_moves_ready":
         setUnlockMoves(event.unlock_moves);
         break;
       case "interrupt_waiting":
         setStreamState("interrupted");
+        setPendingUnlockId(null);
         setNodeStatuses((prev) => ({ ...prev, hitl_approval: "interrupted" }));
         setHitlReceipt({
           idempotencyKey: event.idempotency_key,
@@ -346,8 +447,26 @@ export function ControlTowerShell() {
           committed: false,
         });
         break;
-      case "fork_created":
+      case "fork_created": {
         setActiveBranchId(event.branch_id);
+        const measuredMs =
+          typeof event.latency_ms === "number"
+            ? event.latency_ms
+            : forkStartedAtRef.current !== null
+              ? performance.now() - forkStartedAtRef.current
+              : null;
+        setLastForkMeta({
+          branchId: event.branch_id,
+          parentBranchId: event.parent_branch_id,
+          branchKind: event.branch_kind,
+          forkReason: event.fork_reason,
+          recomputedEvidenceCalls: event.recomputed_evidence_calls,
+          latencyMs: measuredMs,
+        });
+        if (event.branch_kind !== "unlock_move" && !pendingUnlockMoveRef.current) {
+          setAppliedUnlock(null);
+          setAppliedUnlockIds(new Set());
+        }
         setNodeStatuses((prev) => ({
           ...prev,
           impact_sql_agent: "cached",
@@ -362,6 +481,7 @@ export function ControlTowerShell() {
           erp_executor: "pending",
         }));
         break;
+      }
       case "erp_committed":
         setStreamState("completed");
         setNodeStatuses((prev) => ({ ...prev, erp_executor: "completed" }));
@@ -386,6 +506,9 @@ export function ControlTowerShell() {
         break;
       case "error":
         setStreamState("error");
+        setPendingUnlockId(null);
+        pendingUnlockMoveRef.current = null;
+        forkStartedAtRef.current = null;
         setStreamError(`${event.code}: ${event.message}`);
         break;
       default:
@@ -398,13 +521,25 @@ export function ControlTowerShell() {
     streamHandleRef.current?.cancel();
     setStreamState("connecting");
     setStreamError(null);
+    setNlError(null);
     setActiveBranchId("v1");
     setNodeStatuses(initialNodeStatuses());
     setContradictions([]);
+    setParetoStatus(null);
     setParetoPoints([]);
     setSelectedPlanId(null);
+    setHoveredPlanId(null);
+    setSensitivityReport(null);
+    setGhostBranch(null);
     setUnlockMoves([]);
+    setAppliedUnlock(null);
+    setAppliedUnlockIds(new Set());
+    setPendingUnlockId(null);
     setExposureEur(null);
+    setBaselineExposureEur(null);
+    setLastForkMeta(null);
+    pendingUnlockMoveRef.current = null;
+    forkStartedAtRef.current = null;
     setHitlReceipt(null);
     setEventCount(0);
 
@@ -427,10 +562,32 @@ export function ControlTowerShell() {
     streamHandleRef.current = handle;
   }, [adminApiKey, handleSseEvent, runtimeMode, selectedScenario]);
 
-  const submitTimeTravel = useCallback(
-    (event: React.FormEvent) => {
-      event.preventDefault();
-      const trimmed = nlInput.trim();
+  const captureGhostSnapshot = useCallback(() => {
+    if (paretoPoints.length > 0) {
+      setGhostBranch({
+        branchId: activeBranchId,
+        points: paretoPoints,
+        selectedPlanId,
+        appliedReliefEur,
+      });
+    }
+  }, [activeBranchId, appliedReliefEur, paretoPoints, selectedPlanId]);
+
+  const handleSelectPlan = useCallback(
+    (planId: string) => {
+      setSelectedPlanId(planId);
+      setHoveredPlanId(null);
+      const chosen = paretoPoints.find((pt) => pt.plan_id === planId);
+      if (chosen) {
+        setExposureEur(chosen.total_cost_eur);
+      }
+    },
+    [paretoPoints],
+  );
+
+  const executeTimeTravelCommand = useCallback(
+    (rawCommand: string) => {
+      const trimmed = rawCommand.trim();
       if (!trimmed) {
         setNlError("Enter a constraint instruction before forking.");
         return;
@@ -440,9 +597,30 @@ export function ControlTowerShell() {
         return;
       }
       setNlError(null);
+      captureGhostSnapshot();
       streamHandleRef.current?.cancel();
+      setHoveredPlanId(null);
       setStreamState("connecting");
       setStreamError(null);
+      forkStartedAtRef.current = performance.now();
+
+      /* Match NL unlock invocation (e.g. "Activa fuerza mayor 11.3") to keep curve shift synced */
+      const lower = trimmed.toLowerCase();
+      const matchedUnlock =
+        unlockMoves.find((move) => {
+          const hasClause =
+            move.clause_id &&
+            move.clause_id !== "—" &&
+            lower.includes(move.clause_id.toLowerCase());
+          const mentionsUnlock =
+            lower.includes("fuerza mayor") ||
+            lower.includes("force majeure") ||
+            lower.includes("waiver") ||
+            lower.includes("charter");
+          return Boolean(hasClause && mentionsUnlock);
+        }) ?? null;
+      pendingUnlockMoveRef.current = matchedUnlock;
+      setPendingUnlockId(matchedUnlock?.waiver_id ?? null);
 
       const handle = openTimeTravelForkStream({
         incidentId: selectedScenario.incidentId,
@@ -455,9 +633,13 @@ export function ControlTowerShell() {
         onEvent: handleSseEvent,
         onError: (err) => {
           setStreamState("error");
+          setPendingUnlockId(null);
+          pendingUnlockMoveRef.current = null;
+          forkStartedAtRef.current = null;
           setStreamError(err.message);
         },
         onComplete: () => {
+          setPendingUnlockId(null);
           setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
         },
       });
@@ -467,11 +649,73 @@ export function ControlTowerShell() {
       activeBranchId,
       activeThreadId,
       adminApiKey,
+      captureGhostSnapshot,
       handleSseEvent,
-      nlInput,
+      runtimeMode,
+      selectedScenario.incidentId,
+      unlockMoves,
+    ],
+  );
+
+  const handleApplyUnlockMove = useCallback(
+    (move: UnlockMoveSummary) => {
+      if (!activeThreadId) {
+        setNlError("Inject a disruption first to anchor evidence_join.");
+        return;
+      }
+      setNlError(null);
+      captureGhostSnapshot();
+      streamHandleRef.current?.cancel();
+      setHoveredPlanId(null);
+      setPendingUnlockId(move.waiver_id);
+      pendingUnlockMoveRef.current = move;
+      forkStartedAtRef.current = performance.now();
+      setStreamState("connecting");
+      setStreamError(null);
+
+      const handle = openTimeTravelForkStream({
+        incidentId: selectedScenario.incidentId,
+        threadId: activeThreadId,
+        parentBranchId: activeBranchId,
+        structuredUnlockAction: buildStructuredUnlockAction(move),
+        forkReason: `${move.move_type}:${move.clause_id}`,
+        mode: runtimeMode,
+        adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
+        onOpen: () => setStreamState("streaming"),
+        onEvent: handleSseEvent,
+        onError: (err) => {
+          setStreamState("error");
+          setPendingUnlockId(null);
+          pendingUnlockMoveRef.current = null;
+          forkStartedAtRef.current = null;
+          setStreamError(err.message);
+        },
+        onComplete: () => {
+          setPendingUnlockId(null);
+          setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
+        },
+      });
+      streamHandleRef.current = handle;
+    },
+    [
+      activeBranchId,
+      activeThreadId,
+      adminApiKey,
+      captureGhostSnapshot,
+      handleSseEvent,
       runtimeMode,
       selectedScenario.incidentId,
     ],
+  );
+
+  const handleNlInputChange = useCallback(
+    (value: string) => {
+      setNlInput(value);
+      if (nlError) {
+        setNlError(null);
+      }
+    },
+    [nlError],
   );
 
   const inspectorDataState: DataRegionState =
@@ -529,7 +773,7 @@ export function ControlTowerShell() {
               disruptedNodeId={selectedScenario.code}
               streamState={streamState}
               activeBranchId={activeBranchId}
-              activePlan={activePlan}
+              activePlan={displayedPlan}
               contradictions={contradictions}
             />
 
@@ -539,7 +783,13 @@ export function ControlTowerShell() {
               className="ct-ticks absolute top-md left-md z-[20] bg-paper/90 border border-rule px-md py-sm min-w-[232px]"
             >
               <div className="flex items-center justify-between gap-md">
-                <span className="text-xs text-muted">72 h exposure</span>
+                <span className="text-xs text-muted">
+                  {hoveredPlanId && displayedPlan
+                    ? `Preview · ${formatAnchorLabel(displayedPlan.anchor)}`
+                    : appliedReliefEur > 0
+                      ? "72 h net exposure"
+                      : "72 h exposure"}
+                </span>
                 <span className="ct-measure text-xs text-error">
                   {selectedScenario.code}
                 </span>
@@ -547,19 +797,36 @@ export function ControlTowerShell() {
               <div className="flex items-baseline gap-xs mt-2xs">
                 <span
                   className={`ct-measure text-hud-hero font-medium ${
-                    exposureEur !== null && exposureEur > 0
-                      ? "text-error"
-                      : "text-ink"
+                    exposureDeltaVsBaseline !== null &&
+                    exposureDeltaVsBaseline < 0
+                      ? "text-success"
+                      : displayedExposureEur !== null &&
+                          displayedExposureEur > 0
+                        ? "text-error"
+                        : "text-ink"
                   }`}
                 >
-                  {exposureEur !== null
-                    ? EUR_FORMATTER.format(exposureEur)
+                  {displayedExposureEur !== null
+                    ? EUR_FORMATTER.format(displayedExposureEur)
                     : "€ —"}
                 </span>
               </div>
-              <p className="text-xs text-muted mt-2xs">
-                {selectedScenario.corridor}
-              </p>
+              <div className="flex items-center justify-between gap-sm mt-2xs">
+                <p className="text-xs text-muted truncate">
+                  {selectedScenario.corridor}
+                </p>
+                {exposureDeltaVsBaseline !== null ? (
+                  <span
+                    className={`ct-measure text-[11px] font-medium shrink-0 ${
+                      exposureDeltaVsBaseline < 0
+                        ? "text-success"
+                        : "text-warn"
+                    }`}
+                  >
+                    {formatSignedEur(exposureDeltaVsBaseline)} vs v1
+                  </span>
+                ) : null}
+              </div>
             </div>
 
             {/* Expandable Disruption & Simulation Drawer */}
@@ -816,7 +1083,11 @@ export function ControlTowerShell() {
             </div>
 
             {/* Active Inspector Tab Body */}
-            <div className="flex-1 min-h-0 overflow-y-auto">
+            <div
+              className={`flex-1 min-h-0 ${
+                activeTab === "pareto" ? "overflow-hidden" : "overflow-y-auto"
+              }`}
+            >
               {activeTab === "graph" ? (
                 <AgentGraphPanel
                   nodeStatuses={nodeStatuses}
@@ -826,76 +1097,34 @@ export function ControlTowerShell() {
               ) : null}
 
               {activeTab === "pareto" ? (
-                <div id="pareto-unlocks-slot" className="h-full">
-                  <CtStateFrame
-                    state={inspectorDataState}
-                    emptyTitle={selectedScenario.title}
-                    emptyDescription={`${selectedScenario.primaryMechanism}. Open Disruptions or press Inject to compute the 3-axis MILP Pareto frontier and contractual waivers.`}
-                    errorMessage={streamError}
-                    onRetry={launchScenarioStream}
-                  >
-                    <div className="p-md flex flex-col gap-md">
-                      <div>
-                        <p className="text-xs text-muted mb-xs">
-                          Pareto frontier (EUR / Delay h / Scope 3 tCO2e)
-                        </p>
-                        <div className="divide-y divide-rule border-t border-b border-rule">
-                          {paretoPoints.map((pt) => {
-                            const isSelectedPlan = pt.plan_id === activePlan?.plan_id;
-                            return (
-                              <button
-                                key={pt.plan_id}
-                                type="button"
-                                onClick={() => setSelectedPlanId(pt.plan_id)}
-                                className={`w-full flex items-center justify-between py-xs px-xs text-left transition-colors duration-micro ease-ct-out cursor-pointer ${
-                                  isSelectedPlan
-                                    ? "bg-paper-2 border-l-2 border-l-accent-2"
-                                    : "bg-transparent hover:bg-paper-2"
-                                }`}
-                              >
-                                <span className="text-xs font-medium text-ink">
-                                  {pt.anchor}
-                                </span>
-                                <span className="ct-measure text-xs text-ink-2">
-                                  {EUR_FORMATTER.format(pt.total_cost_eur)} /{" "}
-                                  {pt.total_delay_hours.toFixed(1)} h /{" "}
-                                  {pt.total_scope3_tco2e.toFixed(1)} t
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {unlockMoves.length > 0 ? (
-                        <div>
-                          <p className="text-xs text-muted mb-xs">
-                            Solver-proven waiver moves
-                          </p>
-                          <div className="divide-y divide-rule border-t border-b border-success">
-                            {unlockMoves.map((move) => (
-                              <div
-                                key={move.waiver_id}
-                                className="py-sm flex items-center justify-between gap-sm"
-                              >
-                                <div>
-                                  <p className="text-xs font-medium text-ink">
-                                    {move.title}
-                                  </p>
-                                  <p className="ct-measure text-xs text-success">
-                                    Clause {move.clause_id} / Net{" "}
-                                    {EUR_FORMATTER.format(move.net_roi_eur)}
-                                  </p>
-                                </div>
-                                <CtButton variant="default">Apply fork</CtButton>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  </CtStateFrame>
-                </div>
+                <ParetoPanel
+                  dataState={inspectorDataState}
+                  scenario={selectedScenario}
+                  streamState={streamState}
+                  streamError={streamError}
+                  onRetry={launchScenarioStream}
+                  activeBranchId={activeBranchId}
+                  paretoStatus={paretoStatus}
+                  paretoPoints={paretoPoints}
+                  selectedPlanId={selectedPlanId}
+                  hoveredPlanId={hoveredPlanId}
+                  onSelectPlan={handleSelectPlan}
+                  onHoverPlan={setHoveredPlanId}
+                  ghostBranch={ghostBranch}
+                  sensitivity={sensitivityReport}
+                  unlockMoves={unlockMoves}
+                  appliedUnlock={appliedUnlock}
+                  appliedUnlockIds={appliedUnlockIds}
+                  pendingUnlockId={pendingUnlockId}
+                  onApplyUnlockMove={handleApplyUnlockMove}
+                  canFork={Boolean(activeThreadId)}
+                  nlInput={nlInput}
+                  nlError={nlError}
+                  onNlInputChange={handleNlInputChange}
+                  onSubmitTimeTravel={executeTimeTravelCommand}
+                  lastForkMeta={lastForkMeta}
+                  showTimeTravelBar
+                />
               ) : null}
 
               {activeTab === "forensics" ? (
@@ -970,47 +1199,23 @@ export function ControlTowerShell() {
               ) : null}
             </div>
 
-            {/* Pinned Time-Travel Counterfactual Fork Prompt */}
-            <form
-              onSubmit={submitTimeTravel}
-              className="border-t border-rule bg-paper-2 px-md py-sm flex flex-col gap-2xs shrink-0"
-              noValidate
-            >
-              <label
-                htmlFor="ct-time-travel-input"
-                className="text-xs text-muted"
-              >
-                Time-Travel fork (ES / EN)
-              </label>
-              <div className="flex items-stretch gap-xs">
-                <input
-                  id="ct-time-travel-input"
-                  type="text"
-                  value={nlInput}
-                  onChange={(e) => {
-                    setNlInput(e.target.value);
-                    if (nlError) {
-                      setNlError(null);
-                    }
-                  }}
-                  aria-invalid={nlError ? "true" : undefined}
-                  aria-describedby="ct-time-travel-helper"
-                  placeholder="No uses el almacén de Valencia"
-                  className="ct-input"
-                />
-                <CtButton type="submit" variant="default">
-                  Fork
-                </CtButton>
-              </div>
-              <p
-                id="ct-time-travel-helper"
-                className={`text-xs min-h-[1.125rem] ${
-                  nlError ? "text-error" : "text-muted-2"
-                }`}
-              >
-                {nlError ?? "Forks at evidence_join with 0 SQL or RAG recalls."}
-              </p>
-            </form>
+            {/* Pinned Time-Travel Counterfactual Fork Bar (rendered inside ParetoPanel when Pareto tab is active) */}
+            {activeTab !== "pareto" ? (
+              <TimeTravelCommandBar
+                scenarioId={selectedScenario.id}
+                unlockMoves={unlockMoves}
+                nlInput={nlInput}
+                nlError={nlError}
+                onNlInputChange={handleNlInputChange}
+                onSubmitCommand={executeTimeTravelCommand}
+                canFork={Boolean(activeThreadId)}
+                isBusy={
+                  streamState === "connecting" || streamState === "streaming"
+                }
+                activeBranchId={activeBranchId}
+                lastForkMeta={lastForkMeta}
+              />
+            ) : null}
           </aside>
         </main>
       ) : (

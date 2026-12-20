@@ -4,6 +4,7 @@ import type {
   LakehouseHealthResponse,
   NetworkTelemetryResponse,
   ScenarioId,
+  StructuredUnlockActionPayload,
 } from "@/types/control-tower";
 import { streamControlTowerEvents } from "@/lib/sse";
 
@@ -149,7 +150,10 @@ export function openTimeTravelForkStream(params: {
   threadId: string;
   parentBranchId?: string;
   nlConstraint?: string;
+  structuredUnlockAction?: StructuredUnlockActionPayload;
   unlockWaiverId?: string;
+  forkReason?: string;
+  inheritNlConstraints?: boolean;
   mode: "replay" | "live";
   adminApiKey?: string;
   signal?: AbortSignal;
@@ -165,11 +169,28 @@ export function openTimeTravelForkStream(params: {
   if (params.nlConstraint) {
     body.nl_command = params.nlConstraint;
   }
-  if (params.unlockWaiverId) {
+  if (params.structuredUnlockAction) {
+    const action: Record<string, string> = {
+      move_type: params.structuredUnlockAction.move_type,
+    };
+    if (params.structuredUnlockAction.unlock_id) {
+      action.unlock_id = params.structuredUnlockAction.unlock_id;
+    }
+    if (params.structuredUnlockAction.clause_id) {
+      action.clause_id = params.structuredUnlockAction.clause_id;
+    }
+    body.structured_unlock_action = action;
+  } else if (params.unlockWaiverId) {
     body.structured_unlock_action = {
       move_type: "APPLY_WAIVER",
       unlock_id: params.unlockWaiverId,
     };
+  }
+  if (params.forkReason) {
+    body.fork_reason = params.forkReason;
+  }
+  if (params.inheritNlConstraints) {
+    body.inherit_nl_constraints = true;
   }
 
   return streamControlTowerEvents({
