@@ -215,6 +215,12 @@ export interface GeospatialTelemetryProvenance {
   dgt_sha256: string;
 }
 
+export interface GeospatialThresholds {
+  wave_storm_m: number;
+  wave_swell_warn_m: number;
+  wind_gust_storm_kmh: number;
+}
+
 export interface NetworkTelemetryResponse {
   osrm_routes: OsrmRouteView[];
   marine_weather: NodeWeatherView[];
@@ -222,6 +228,7 @@ export interface NetworkTelemetryResponse {
   dgt_total_count: number;
   dgt_force_majeure_count: number;
   node_inventories: NodeInventoryBaselineView[];
+  thresholds?: GeospatialThresholds;
   provenance: GeospatialTelemetryProvenance;
 }
 
@@ -343,7 +350,8 @@ export interface ParetoPointSummary {
   total_cost_eur: number;
   total_delay_hours: number;
   total_scope3_tco2e: number;
-  vip_cliffs_triggered: number;
+  /** Customer IDs whose factory stoppage cliff triggered (mirrors PlanMetrics.vip_cliffs_triggered). */
+  vip_cliffs_triggered: string[];
   status: SolverStatus;
   cliff_penalty_eur?: number;
   sla_penalty_eur?: number;

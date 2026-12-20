@@ -5,11 +5,13 @@ import type * as maplibregl from "maplibre-gl";
 import type { MapboxOverlay } from "@deck.gl/mapbox";
 import type {
   ContradictionRecord,
+  DataRegionState,
   NetworkTelemetryResponse,
   ParetoPointSummary,
   ScenarioId,
   StreamConnectionState,
 } from "@/types/control-tower";
+import { CtButton } from "@/components/ui/Primitives";
 import {
   TRIP_LOOP_LENGTH,
   prepareDeckScene,
@@ -22,6 +24,9 @@ import type { buildDeckLayers as BuildDeckLayersFn } from "@/lib/deck-layers";
 export interface IberianDeckOverlayProps {
   map: maplibregl.Map | null;
   telemetry: NetworkTelemetryResponse | null;
+  telemetryState?: DataRegionState;
+  telemetryError?: string | null;
+  onRetryTelemetry?: () => void;
   selectedScenarioId: ScenarioId;
   disruptedNodeId: string;
   streamState: StreamConnectionState;
@@ -49,6 +54,9 @@ const ANIMATION_UNITS_PER_SECOND = 18;
 export function IberianDeckOverlay({
   map,
   telemetry,
+  telemetryState = "ready",
+  telemetryError = null,
+  onRetryTelemetry,
   selectedScenarioId,
   disruptedNodeId,
   streamState,
@@ -78,7 +86,6 @@ export function IberianDeckOverlay({
         activePlan,
         contradictions,
         activeBucketIndex,
-        visibility,
       }),
     [
       telemetry,
@@ -89,7 +96,6 @@ export function IberianDeckOverlay({
       activePlan,
       contradictions,
       activeBucketIndex,
-      visibility,
     ],
   );
 
@@ -317,6 +323,28 @@ export function IberianDeckOverlay({
           );
         })}
       </div>
+
+      {/* Visible WebGL telemetry error / auth prompt with explicit Retry */}
+      {telemetryState === "error" && !hoverInfo ? (
+        <div
+          role="alert"
+          className="ct-ticks absolute bottom-[52px] left-md z-[26] bg-paper/94 border border-error px-sm py-xs max-w-[360px] flex items-center justify-between gap-sm"
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-ink">
+              Geospatial telemetry unavailable
+            </p>
+            <p className="ct-measure text-[11px] text-muted mt-3xs truncate">
+              {telemetryError ?? "Unable to fetch /network/telemetry."}
+            </p>
+          </div>
+          {onRetryTelemetry ? (
+            <CtButton onClick={onRetryTelemetry} variant="default">
+              Retry
+            </CtButton>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Live Deck.gl WebGL feature inspection readout */}
       {hoverInfo ? (

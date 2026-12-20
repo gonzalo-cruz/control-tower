@@ -158,8 +158,9 @@ export function buildDeckLayers(
                   object.waveHeightM !== null
                     ? `${object.waveHeightM.toFixed(2)} m`
                     : "—",
-                tone:
-                  object.waveHeightM !== null && object.waveHeightM >= 3.0
+                tone: object.fractured
+                  ? "error"
+                  : object.elevatedSwell
                     ? "warn"
                     : "default",
               },

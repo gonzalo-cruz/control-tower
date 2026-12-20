@@ -182,7 +182,6 @@ export const DECK_COLOR_TOKENS: Record<string, RgbaTuple> = {
   dgtAmarillo: [148, 163, 184, 138],
   dgtBlanco: [148, 163, 184, 110],
   dgtPulseRing: [239, 68, 68, 160],
-  dgtPulseRingSoft: [245, 158, 11, 125],
   dgtStroke: [8, 9, 11, 235],
 };
 

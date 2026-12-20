@@ -212,6 +212,9 @@ def test_health_incidents_network_pdf_png_and_bbox(api_env: dict[str, Any]) -> N
     assert len(tel["dgt_incidents"]) > 0
     assert len(tel["node_inventories"]) == 8
     assert all(inv["total_tonnes"] > 0 for inv in tel["node_inventories"])
+    assert tel["thresholds"]["wave_storm_m"] == 3.5
+    assert tel["thresholds"]["wind_gust_storm_kmh"] == 90.0
+    assert 0.0 < tel["thresholds"]["wave_swell_warn_m"] < 3.5
     assert len(tel["provenance"]["osrm_sha256"]) == 64
     assert len(tel["provenance"]["dgt_sha256"]) == 64
 
@@ -680,6 +683,7 @@ def test_live_mode_blocks_missing_and_wrong_admin_key(tmp_path: Path) -> None:
     assert admin_key not in missing.text
     assert admin_key not in wrong.text
     assert client.get("/network").status_code == 401
+    assert client.get("/network/telemetry").status_code == 401
     assert (
         client.post(
             "/incidents/INC-F1-01/run",
@@ -691,6 +695,12 @@ def test_live_mode_blocks_missing_and_wrong_admin_key(tmp_path: Path) -> None:
     authorized = client.get("/incidents", headers={"X-Admin-Key": admin_key})
     assert authorized.status_code == 200
     assert authorized.json()["count"] == 30
+
+    authorized_telemetry = client.get(
+        "/network/telemetry", headers={"X-Admin-Key": admin_key}
+    )
+    assert authorized_telemetry.status_code == 200
+    assert len(authorized_telemetry.json()["osrm_routes"]) == 17
 
 
 def test_empty_delta_log_does_not_fabricate_versions(tmp_path: Path) -> None:

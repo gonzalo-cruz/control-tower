@@ -45,6 +45,13 @@ function asNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
 function normalizeParetoPoints(record: Record<string, unknown>): {
   status: SolverStatus;
   points: ParetoPointSummary[];
@@ -52,11 +59,24 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
   exposureEur: number | null;
 } {
   if (Array.isArray(record.points)) {
+    const normalizedPoints = record.points
+      .map((raw): ParetoPointSummary | null => {
+        const pt = asRecord(raw);
+        if (!pt) {
+          return null;
+        }
+        return {
+          ...(pt as unknown as ParetoPointSummary),
+          vip_cliffs_triggered: asStringArray(pt.vip_cliffs_triggered),
+        };
+      })
+      .filter((pt): pt is ParetoPointSummary => pt !== null);
+
     return {
       status: (typeof record.status === "string"
         ? record.status
         : "OPTIMAL") as SolverStatus,
-      points: record.points as ParetoPointSummary[],
+      points: normalizedPoints,
       recommendedPlanId:
         typeof record.recommended_plan_id === "string"
           ? record.recommended_plan_id
@@ -97,7 +117,7 @@ function normalizeParetoPoints(record: Record<string, unknown>): {
       total_scope3_tco2e: asNumber(
         metrics?.scope3_tco2e ?? plan.total_scope3_tco2e,
       ),
-      vip_cliffs_triggered: asNumber(
+      vip_cliffs_triggered: asStringArray(
         metrics?.vip_cliffs_triggered ?? plan.vip_cliffs_triggered,
       ),
       cliff_penalty_eur: asNumber(metrics?.cliff_penalty_eur),

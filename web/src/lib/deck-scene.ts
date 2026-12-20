@@ -36,7 +36,6 @@ export interface DeckOverlaySceneInput {
   activePlan: ParetoPointSummary | null;
   contradictions: readonly ContradictionRecord[];
   activeBucketIndex?: number;
-  visibility: DeckLayerVisibility;
 }
 
 export interface DeckHoverInfo {
@@ -91,6 +90,7 @@ export interface SeaArcDatum {
   height: number;
   tilt: number;
   fractured: boolean;
+  elevatedSwell: boolean;
   isBridgeEcho: boolean;
   waveHeightM: number | null;
   windGustsKmh: number | null;
@@ -127,9 +127,6 @@ export interface PreparedDeckScene {
   dgtPins: DgtPinDatum[];
   dgtPulsePins: DgtPinDatum[];
   stormFracturedCount: number;
-  activeConvoyCount: number;
-  highlightedDgtCount: number;
-  resolvedBucketHours: number;
 }
 
 const NODE_LOOKUP = new Map(IBERIAN_NODES.map((node) => [node.id, node]));
@@ -311,6 +308,7 @@ function buildOsrmTripsAndTracks(
 
 function buildSeaCabotageArcs(
   marineWeather: readonly NodeWeatherView[],
+  waveSwellWarnM: number | null,
   selectedScenarioId: ScenarioId,
   contradictions: readonly ContradictionRecord[],
   streamState: StreamConnectionState,
@@ -343,10 +341,9 @@ function buildSeaCabotageArcs(
     );
     const resolvedGust = windGustsKmh >= 0 ? windGustsKmh : null;
 
+    // Trust server-evaluated storm_alert (derived from domain DEFAULT_WAVE_THRESHOLD_M / DEFAULT_WIND_GUST_THRESHOLD_KMH)
     const telemetryStorm = Boolean(
-      srcWeather?.storm_alert ||
-        dstWeather?.storm_alert ||
-        (resolvedWave !== null && resolvedWave >= 3.5),
+      srcWeather?.storm_alert || dstWeather?.storm_alert,
     );
     const medScenarioFracture =
       spec.basin === "MEDITERRANEAN" &&
@@ -354,7 +351,10 @@ function buildSeaCabotageArcs(
         (hasForceMajeureContradiction && streamState !== "idle"));
     const isFractured = telemetryStorm || medScenarioFracture;
     const isElevatedSwell =
-      !isFractured && resolvedWave !== null && resolvedWave >= 2.5;
+      !isFractured &&
+      resolvedWave !== null &&
+      waveSwellWarnM !== null &&
+      resolvedWave >= waveSwellWarnM;
 
     if (isFractured) {
       stormFracturedCount += 1;
@@ -373,6 +373,7 @@ function buildSeaCabotageArcs(
           height: spec.height * 0.85,
           tilt: spec.tilt,
           fractured: true,
+          elevatedSwell: true,
           isBridgeEcho: false,
           waveHeightM: resolvedWave,
           windGustsKmh: resolvedGust,
@@ -391,6 +392,7 @@ function buildSeaCabotageArcs(
           height: spec.height * 0.85,
           tilt: spec.tilt,
           fractured: true,
+          elevatedSwell: true,
           isBridgeEcho: false,
           waveHeightM: resolvedWave,
           windGustsKmh: resolvedGust,
@@ -409,6 +411,7 @@ function buildSeaCabotageArcs(
           height: spec.height * 1.15,
           tilt: spec.tilt,
           fractured: true,
+          elevatedSwell: true,
           isBridgeEcho: true,
           waveHeightM: resolvedWave,
           windGustsKmh: resolvedGust,
@@ -433,6 +436,7 @@ function buildSeaCabotageArcs(
         height: spec.height,
         tilt: spec.tilt,
         fractured: false,
+        elevatedSwell: isElevatedSwell,
         isBridgeEcho: false,
         waveHeightM: resolvedWave,
         windGustsKmh: resolvedGust,
@@ -450,13 +454,17 @@ function buildInventoryColumns(
   activeBranchId: string,
   activePlan: ParetoPointSummary | null,
   activeBucketIndex?: number,
-): { columns: InventoryColumnDatum[]; resolvedBucketHours: number } {
+): InventoryColumnDatum[] {
   const baselineByNode = new Map(
     (telemetry?.node_inventories ?? []).map((item) => [item.node_id, item]),
   );
 
   const trajectory = activePlan?.inventory_trajectory ?? [];
   const hasSolvedTrajectory = trajectory.length > 0;
+  if (baselineByNode.size === 0 && !hasSolvedTrajectory) {
+    return [];
+  }
+
   const targetBucket =
     activeBucketIndex !== undefined
       ? Math.max(0, Math.min(11, activeBucketIndex))
@@ -476,20 +484,30 @@ function buildInventoryColumns(
     }
   }
 
+  const maxObservedTonnes = Math.max(
+    1,
+    ...Array.from(baselineByNode.values(), (row) => row.capacity_tonnes),
+    ...Array.from(solvedByNode.values()),
+  );
+
   const isForked = activeBranchId !== "v1";
   const isStreamActive = streamState !== "idle";
 
-  const columns: InventoryColumnDatum[] = IBERIAN_NODES.map((node) => {
+  const columns: InventoryColumnDatum[] = [];
+  for (const node of IBERIAN_NODES) {
     const baseline = baselineByNode.get(node.id);
-    const capacityTonnes =
-      baseline?.capacity_tonnes ?? (node.role === "terminal" ? 500 : 360);
-    const baseTonnes =
-      baseline?.total_tonnes ?? (node.role === "terminal" ? 380 : 185);
+    const solvedTonnes = solvedByNode.get(node.id);
+    if (!baseline && solvedTonnes === undefined) {
+      continue;
+    }
+
+    const capacityTonnes = baseline?.capacity_tonnes ?? maxObservedTonnes;
+    const baseTonnes = baseline?.total_tonnes ?? solvedTonnes ?? 0;
     const isDisrupted = node.id === disruptedNodeId;
 
     let tonnes = baseTonnes;
-    if (hasSolvedTrajectory && solvedByNode.has(node.id)) {
-      tonnes = solvedByNode.get(node.id)!;
+    if (hasSolvedTrajectory && solvedTonnes !== undefined) {
+      tonnes = solvedTonnes;
     } else if (isDisrupted && isStreamActive) {
       tonnes = Math.round(baseTonnes * 0.24);
     }
@@ -512,7 +530,7 @@ function buildInventoryColumns(
       color = DECK_COLOR_TOKENS.columnTerminal!;
     }
 
-    return {
+    columns.push({
       nodeId: node.id,
       city: node.city,
       role: node.role,
@@ -525,10 +543,10 @@ function buildInventoryColumns(
       disrupted: isDisrupted,
       bucketHours: targetBucket * 6,
       sourceLabel: hasSolvedTrajectory ? "MILP" : "ERP baseline",
-    };
-  });
+    });
+  }
 
-  return { columns, resolvedBucketHours: targetBucket * 6 };
+  return columns;
 }
 
 function dgtColorForLevel(level: DgtIncidentPinView["alert_level"]): RgbaTuple {
@@ -629,11 +647,12 @@ export function prepareDeckScene(
   );
   const { seaArcs, stormFracturedCount } = buildSeaCabotageArcs(
     marineWeather,
+    input.telemetry?.thresholds?.wave_swell_warn_m ?? null,
     input.selectedScenarioId,
     input.contradictions,
     input.streamState,
   );
-  const { columns, resolvedBucketHours } = buildInventoryColumns(
+  const columns = buildInventoryColumns(
     input.telemetry,
     input.disruptedNodeId,
     input.streamState,
@@ -656,8 +675,5 @@ export function prepareDeckScene(
     dgtPins,
     dgtPulsePins,
     stormFracturedCount,
-    activeConvoyCount: Math.round(trips.length / 2),
-    highlightedDgtCount: dgtPulsePins.length,
-    resolvedBucketHours,
   };
 }

@@ -21,6 +21,7 @@ import {
   type UnlockMoveSummary,
 } from "@/types/control-tower";
 import {
+  ApiClientError,
   fetchLakehouseHealth,
   fetchNetworkTelemetry,
   getApiBaseUrl,
@@ -85,6 +86,9 @@ export function ControlTowerShell() {
   const [lakehouseError, setLakehouseError] = useState<string | null>(null);
   const [networkTelemetry, setNetworkTelemetry] =
     useState<NetworkTelemetryResponse | null>(null);
+  const [telemetryState, setTelemetryState] =
+    useState<DataRegionState>("loading");
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [mapInstance, setMapInstance] = useState<maplibregl.Map | null>(null);
 
   /* Live SSE execution state */
@@ -188,40 +192,106 @@ export function ControlTowerShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeView, updateUrlParams]);
 
+  const effectiveAdminKey = useMemo(() => {
+    const trimmed = adminApiKey.trim();
+    return runtimeMode === "live" && trimmed.length > 0 ? trimmed : undefined;
+  }, [adminApiKey, runtimeMode]);
+
   const loadLakehouseHealth = useCallback(async () => {
     setLakehouseState("loading");
     setLakehouseError(null);
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 5000);
+    const timeout = window.setTimeout(() => controller.abort(), 6000);
     try {
-      const [healthResult, telemetryResult] = await Promise.allSettled([
-        fetchLakehouseHealth(controller.signal),
-        fetchNetworkTelemetry(controller.signal),
-      ]);
-      if (telemetryResult.status === "fulfilled") {
-        setNetworkTelemetry(telemetryResult.value);
-      }
-      if (healthResult.status === "fulfilled") {
-        setLakehouseHealth(healthResult.value);
-        setLakehouseState("ready");
-      } else {
-        setLakehouseHealth(null);
-        setLakehouseState("error");
-        const err = healthResult.reason;
-        setLakehouseError(
-          err instanceof Error
-            ? `${err.message} (${getApiBaseUrl()}/lakehouse/health)`
-            : "Unable to query /lakehouse/health.",
-        );
-      }
+      const payload = await fetchLakehouseHealth({
+        signal: controller.signal,
+        adminApiKey: effectiveAdminKey,
+      });
+      setLakehouseHealth(payload);
+      setLakehouseState("ready");
+    } catch (err) {
+      setLakehouseHealth(null);
+      setLakehouseState("error");
+      setLakehouseError(
+        err instanceof Error
+          ? `${err.message} (${getApiBaseUrl()}/lakehouse/health)`
+          : "Unable to query /lakehouse/health.",
+      );
     } finally {
       window.clearTimeout(timeout);
     }
-  }, []);
+  }, [effectiveAdminKey]);
+
+  const loadNetworkTelemetry = useCallback(
+    async (options?: { allowAutoRetry?: boolean }) => {
+      setTelemetryState("loading");
+      setTelemetryError(null);
+      const timeoutMs = runtimeMode === "live" ? 15000 : 10000;
+      const attemptOnce = async (): Promise<NetworkTelemetryResponse> => {
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await fetchNetworkTelemetry({
+            signal: controller.signal,
+            adminApiKey: effectiveAdminKey,
+          });
+        } finally {
+          window.clearTimeout(timeout);
+        }
+      };
+
+      try {
+        const payload = await attemptOnce();
+        setNetworkTelemetry(payload);
+        setTelemetryState("ready");
+      } catch (firstErr) {
+        const isAuthFailure =
+          firstErr instanceof ApiClientError &&
+          (firstErr.status === 401 || firstErr.status === 403);
+        if (options?.allowAutoRetry && !isAuthFailure) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 1500);
+          });
+          try {
+            const retried = await attemptOnce();
+            setNetworkTelemetry(retried);
+            setTelemetryState("ready");
+            return;
+          } catch (retryErr) {
+            setNetworkTelemetry(null);
+            setTelemetryState("error");
+            setTelemetryError(
+              retryErr instanceof Error
+                ? retryErr.message
+                : "Unable to query /network/telemetry.",
+            );
+            return;
+          }
+        }
+        setNetworkTelemetry(null);
+        setTelemetryState("error");
+        setTelemetryError(
+          isAuthFailure
+            ? "X-Admin-Key required in Live mode (open Live mode drawer)."
+            : firstErr instanceof Error
+              ? firstErr.message
+              : "Unable to query /network/telemetry.",
+        );
+      }
+    },
+    [effectiveAdminKey, runtimeMode],
+  );
 
   useEffect(() => {
-    void loadLakehouseHealth();
-  }, [loadLakehouseHealth]);
+    const timer = window.setTimeout(
+      () => {
+        void loadLakehouseHealth();
+        void loadNetworkTelemetry({ allowAutoRetry: true });
+      },
+      runtimeMode === "live" ? 350 : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [loadLakehouseHealth, loadNetworkTelemetry, runtimeMode]);
 
   useEffect(() => {
     return () => {
@@ -424,7 +494,10 @@ export function ControlTowerShell() {
         onViewChange={(view) => updateUrlParams({ view })}
         feeds={feedTickers}
         feedsLoading={lakehouseState === "loading"}
-        onRefreshFeeds={() => void loadLakehouseHealth()}
+        onRefreshFeeds={() => {
+          void loadLakehouseHealth();
+          void loadNetworkTelemetry();
+        }}
         runtimeMode={runtimeMode}
         onRuntimeModeChange={setRuntimeMode}
         adminApiKey={adminApiKey}
@@ -449,6 +522,9 @@ export function ControlTowerShell() {
             <IberianDeckOverlay
               map={mapInstance}
               telemetry={networkTelemetry}
+              telemetryState={telemetryState}
+              telemetryError={telemetryError}
+              onRetryTelemetry={() => void loadNetworkTelemetry()}
               selectedScenarioId={selectedScenario.id}
               disruptedNodeId={selectedScenario.code}
               streamState={streamState}

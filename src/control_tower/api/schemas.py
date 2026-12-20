@@ -311,6 +311,16 @@ class GeospatialTelemetryProvenance(BaseModel):
     dgt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class GeospatialThresholds(BaseModel):
+    """Domain-authoritative marine and wind alert thresholds for map layers."""
+
+    model_config = _FROZEN
+
+    wave_storm_m: float = Field(gt=0.0)
+    wave_swell_warn_m: float = Field(gt=0.0)
+    wind_gust_storm_kmh: float = Field(gt=0.0)
+
+
 class NetworkTelemetryResponse(BaseModel):
     """Real OSRM routes, Open-Meteo marine/wind, DGT pins and 8-node inventory."""
 
@@ -322,6 +332,7 @@ class NetworkTelemetryResponse(BaseModel):
     dgt_total_count: int = Field(ge=0)
     dgt_force_majeure_count: int = Field(ge=0)
     node_inventories: tuple[NodeInventoryBaselineView, ...]
+    thresholds: GeospatialThresholds
     provenance: GeospatialTelemetryProvenance
 
 
@@ -447,6 +458,7 @@ __all__ = [
     "ContractPageMetadata",
     "DgtIncidentPinView",
     "GeospatialTelemetryProvenance",
+    "GeospatialThresholds",
     "HealthResponse",
     "HitlPayloadResponse",
     "HitlResumeRequest",

@@ -64,20 +64,45 @@ async function fetchJson<T>(
   return (await response.json()) as T;
 }
 
+export interface ApiRequestOptions {
+  signal?: AbortSignal;
+  adminApiKey?: string;
+}
+
+function normalizeRequestOptions(
+  input?: AbortSignal | ApiRequestOptions,
+): ApiRequestOptions {
+  if (!input) {
+    return {};
+  }
+  if (typeof AbortSignal !== "undefined" && input instanceof AbortSignal) {
+    return { signal: input };
+  }
+  return input as ApiRequestOptions;
+}
+
 export function fetchApiHealth(signal?: AbortSignal): Promise<ApiHealthResponse> {
   return fetchJson<ApiHealthResponse>("/health", { signal });
 }
 
 export function fetchLakehouseHealth(
-  signal?: AbortSignal,
+  options?: AbortSignal | ApiRequestOptions,
 ): Promise<LakehouseHealthResponse> {
-  return fetchJson<LakehouseHealthResponse>("/lakehouse/health", { signal });
+  const { signal, adminApiKey } = normalizeRequestOptions(options);
+  return fetchJson<LakehouseHealthResponse>("/lakehouse/health", {
+    signal,
+    adminApiKey,
+  });
 }
 
 export function fetchNetworkTelemetry(
-  signal?: AbortSignal,
+  options?: AbortSignal | ApiRequestOptions,
 ): Promise<NetworkTelemetryResponse> {
-  return fetchJson<NetworkTelemetryResponse>("/network/telemetry", { signal });
+  const { signal, adminApiKey } = normalizeRequestOptions(options);
+  return fetchJson<NetworkTelemetryResponse>("/network/telemetry", {
+    signal,
+    adminApiKey,
+  });
 }
 
 export function getContractPageImageUrl(pdfId: string, pageNumber: number): string {
