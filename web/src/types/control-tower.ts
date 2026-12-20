@@ -715,6 +715,137 @@ export interface UnlockMoveSummary {
 
 export type UnlockMoveInput = BackendUnlockMove | UnlockMoveSummary;
 
+/* --- Dry-Run SQL Diff, Auto-Drafted Legal Packet & HITL Execution Contracts --- */
+
+export type LegalNoticeType = "INVOKE_FORCE_MAJEURE" | "APPLY_WAIVER";
+export type HitlDecision = "APPROVED" | "REJECTED";
+export type RunOutcome =
+  | "interrupted"
+  | "completed"
+  | "rejected"
+  | "committed"
+  | "approved_no_commit"
+  | "error";
+
+export interface ErpDryRunDiff {
+  incident_id?: string;
+  thread_id?: string;
+  branch_id?: string;
+  plan_id?: string;
+  selected_plan?: string;
+  idempotency_key: string;
+  sql_diff: string;
+  diff_sha256: string | null;
+  legal_notice_sha256: string | null;
+  mutation_count?: number;
+  rows_affected?: number;
+  affected_tables?: string[];
+}
+
+export interface LegalPacketCitation {
+  pdf_id: string;
+  doc_type: string;
+  entity_id: string;
+  clause_id: string;
+  page_number: number;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+  section_title?: string | null;
+}
+
+export interface TelemetryProofRecord {
+  feed: string;
+  filename: string;
+  sha256: string;
+  bytes: number;
+  source_url: string;
+  fetched_at: string;
+  publication_time?: string | null;
+}
+
+export interface LegalNoticePacket {
+  notice_id: string;
+  notice_type: LegalNoticeType;
+  incident_id: string;
+  thread_id: string;
+  branch_id: string;
+  plan_id: string;
+  issued_at: string;
+  entity_id: string;
+  counterparty: string;
+  subject: string;
+  unlock_id?: string | null;
+  citations: LegalPacketCitation[];
+  telemetry_proofs: TelemetryProofRecord[];
+  fee_eur: number;
+  gross_savings_eur?: number | null;
+  net_roi_eur?: number | null;
+  declaration: string;
+  notice_text: string;
+  legal_notice_sha256: string;
+}
+
+export interface HitlInterruptPayload {
+  incident_id: string;
+  thread_id: string;
+  branch_id: string;
+  branch_kind?: string;
+  parent_branch_id?: string | null;
+  idempotency_key: string;
+  infeasible?: boolean;
+  selected_plan?: Record<string, unknown> | null;
+  dry_run_diff?: ErpDryRunDiff | null;
+  legal_notice_packet?: LegalNoticePacket | null;
+  telemetry_proofs?: TelemetryProofRecord[];
+  verifier_guardrail?: Record<string, unknown> | null;
+}
+
+export interface HitlPayloadApiResponse {
+  incident_id: string;
+  thread_id: string;
+  branch_id: string;
+  checkpoint_id?: string | null;
+  next_nodes: string[];
+  payload: HitlInterruptPayload;
+}
+
+export interface ThreadPendingInterrupt {
+  interrupt_id?: string | null;
+  value?: HitlInterruptPayload;
+}
+
+export interface ThreadStateApiResponse {
+  incident_id?: string | null;
+  thread_id: string;
+  branch_id?: string | null;
+  checkpoint_id?: string | null;
+  next_nodes: string[];
+  pending_interrupts?: ThreadPendingInterrupt[];
+  branches?: unknown[];
+  state: Record<string, unknown>;
+}
+
+export interface HitlResumeRequestBody {
+  decision: HitlDecision;
+  actor: string;
+  notes: string;
+  selected_plan_id?: string | null;
+  idempotency_key_override?: string | null;
+  branch_id?: string | null;
+}
+
+export interface ErpExecutionReceipt {
+  idempotency_key: string;
+  applied: boolean;
+  already_executed: boolean;
+  rows_affected: number;
+  diff_sha256: string;
+  legal_notice_sha256: string;
+  selected_plan: string;
+  executed_by: string;
+  executed_at: string;
+}
+
 /* --- Canonical Typed SSE Event Union (11 event types matching api/events.py) --- */
 
 export interface SseEventBase {
@@ -839,7 +970,7 @@ export interface InterruptWaitingEvent extends SseEventBase {
   diff_sha256?: string | null;
   legal_notice_sha256?: string | null;
   idempotency_key?: string;
-  payload?: Record<string, unknown>;
+  payload?: HitlInterruptPayload;
 }
 
 export interface ForkCreatedEvent extends SseEventBase {
@@ -879,13 +1010,7 @@ export interface ErpCommittedEvent extends SseEventBase {
 
 export interface RunCompletedEvent extends SseEventBase {
   event: "run_completed";
-  outcome:
-    | "interrupted"
-    | "completed"
-    | "rejected"
-    | "committed"
-    | "approved_no_commit"
-    | "error";
+  outcome: RunOutcome;
   interrupt?: boolean;
   plan_status?: string | null;
   selected_plan_id?: string | null;

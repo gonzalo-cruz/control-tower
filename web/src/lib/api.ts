@@ -5,6 +5,8 @@ import type {
   ChaosReportResponse,
   ContractPageMetadataApi,
   ControlTowerSseEvent,
+  HitlPayloadApiResponse,
+  HitlResumeRequestBody,
   FeedFreshnessReportResponse,
   LakehouseDeltaDiffResponse,
   LakehouseHealthResponse,
@@ -13,6 +15,7 @@ import type {
   QuarantineRecordsResponse,
   ScenarioId,
   StructuredUnlockActionPayload,
+  ThreadStateApiResponse,
 } from "@/types/control-tower";
 import { streamControlTowerEvents } from "@/lib/sse";
 
@@ -255,7 +258,6 @@ export function openScenarioSseStream(params: {
   threadId?: string;
   branchId?: string;
   mode: "replay" | "live";
-  threadId?: string;
   adminApiKey?: string;
   signal?: AbortSignal;
   onOpen?: () => void;
@@ -347,6 +349,75 @@ export function openTimeTravelForkStream(params: {
     url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(params.incidentId)}/time-travel`,
     method: "POST",
     body,
+    adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
+    signal: params.signal,
+    onOpen: params.onOpen,
+    onEvent: params.onEvent,
+    onError: params.onError,
+    onComplete: params.onComplete,
+  });
+}
+
+export function fetchPendingHitl(params: {
+  incidentId: string;
+  threadId: string;
+  branchId?: string | null;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+}): Promise<HitlPayloadApiResponse> {
+  const query = params.branchId
+    ? `?branch_id=${encodeURIComponent(params.branchId)}`
+    : "";
+  return fetchJson<HitlPayloadApiResponse>(
+    `/incidents/${encodeURIComponent(params.incidentId)}/hitl/${encodeURIComponent(
+      params.threadId,
+    )}${query}`,
+    {
+      adminApiKey: params.adminApiKey,
+      signal: params.signal,
+    },
+  );
+}
+
+export function fetchThreadState(params: {
+  incidentId: string;
+  threadId: string;
+  branchId?: string | null;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+}): Promise<ThreadStateApiResponse> {
+  const query = params.branchId
+    ? `?branch_id=${encodeURIComponent(params.branchId)}`
+    : "";
+  return fetchJson<ThreadStateApiResponse>(
+    `/incidents/${encodeURIComponent(params.incidentId)}/state/${encodeURIComponent(
+      params.threadId,
+    )}${query}`,
+    {
+      adminApiKey: params.adminApiKey,
+      signal: params.signal,
+    },
+  );
+}
+
+export function openHitlResumeStream(params: {
+  incidentId: string;
+  threadId: string;
+  request: HitlResumeRequestBody;
+  mode: "replay" | "live";
+  adminApiKey?: string;
+  signal?: AbortSignal;
+  onOpen?: () => void;
+  onEvent: (event: ControlTowerSseEvent) => void;
+  onError?: (error: Error) => void;
+  onComplete?: () => void;
+}) {
+  return streamControlTowerEvents({
+    url: `${getApiBaseUrl()}/incidents/${encodeURIComponent(
+      params.incidentId,
+    )}/hitl/${encodeURIComponent(params.threadId)}/resume`,
+    method: "POST",
+    body: params.request,
     adminApiKey: params.mode === "live" ? params.adminApiKey : undefined,
     signal: params.signal,
     onOpen: params.onOpen,

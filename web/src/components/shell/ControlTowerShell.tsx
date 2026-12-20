@@ -14,10 +14,14 @@ import {
   type ControlTowerSseEvent,
   type ControlTowerView,
   type DataRegionState,
+  type ErpExecutionReceipt,
+  type HitlDecision,
+  type HitlInterruptPayload,
   type InspectorTab,
   type LakehouseHealthResponse,
   type NetworkTelemetryResponse,
   type NodeRunStatus,
+  type RunOutcome,
   type ScenarioId,
   type StreamConnectionState,
   type UnlockMoveInput,
@@ -26,7 +30,10 @@ import {
   ApiClientError,
   fetchLakehouseHealth,
   fetchNetworkTelemetry,
+  fetchPendingHitl,
+  fetchThreadState,
   getApiBaseUrl,
+  openHitlResumeStream,
   openScenarioSseStream,
   openTimeTravelForkStream,
 } from "@/lib/api";
@@ -48,6 +55,7 @@ import { IberianDeckOverlay } from "@/components/map/IberianDeckOverlay";
 import { BleedHud } from "@/components/map/BleedHud";
 import { CascadeScrubber } from "@/components/map/CascadeScrubber";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
+import { DiffCommitPanel } from "@/components/inspector/DiffCommitPanel";
 import { ForensicEvidencePanel } from "@/components/inspector/ForensicEvidencePanel";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
@@ -73,6 +81,57 @@ function isContradictionRecord(
   item: ContradictionInput,
 ): item is ContradictionRecord {
   return "citation" in item && "erp_value" in item;
+}
+
+function extractReceiptFromThreadState(
+  state: Record<string, unknown> | null | undefined,
+): ErpExecutionReceipt | null {
+  const raw = state?.erp_execution;
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  if (typeof record.idempotency_key !== "string" || !record.idempotency_key) {
+    return null;
+  }
+  return {
+    idempotency_key: record.idempotency_key,
+    applied: Boolean(record.applied),
+    already_executed: Boolean(record.already_executed),
+    rows_affected:
+      typeof record.rows_affected === "number" ? record.rows_affected : 0,
+    diff_sha256:
+      typeof record.diff_sha256 === "string" ? record.diff_sha256 : "",
+    legal_notice_sha256:
+      typeof record.legal_notice_sha256 === "string"
+        ? record.legal_notice_sha256
+        : "",
+    selected_plan:
+      typeof record.selected_plan === "string"
+        ? record.selected_plan
+        : "COMMITTED",
+    executed_by:
+      typeof record.executed_by === "string" ? record.executed_by : "operator",
+    executed_at:
+      typeof record.executed_at === "string" ? record.executed_at : "",
+  };
+}
+
+function extractDecisionOutcomeFromThreadState(
+  state: Record<string, unknown> | null | undefined,
+): RunOutcome | null {
+  const raw = state?.hitl_decision;
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const decision = (raw as Record<string, unknown>).decision;
+  if (decision === "REJECTED") {
+    return "rejected";
+  }
+  if (decision === "APPROVED") {
+    return "approved_no_commit";
+  }
+  return null;
 }
 
 function parseViewParam(raw: string | null): ControlTowerView {
@@ -141,12 +200,15 @@ export function ControlTowerShell() {
     Record<string, string | null>
   >({});
   const [unlockMoves, setUnlockMoves] = useState<UnlockMoveInput[]>([]);
-  const [hitlReceipt, setHitlReceipt] = useState<{
-    idempotencyKey: string;
-    diffSha256: string | null;
-    legalNoticeSha256: string | null;
-    committed: boolean;
-  } | null>(null);
+  const [pendingHitl, setPendingHitl] = useState<HitlInterruptPayload | null>(
+    null,
+  );
+  const [erpReceipt, setErpReceipt] = useState<ErpExecutionReceipt | null>(
+    null,
+  );
+  const [hitlOutcome, setHitlOutcome] = useState<RunOutcome | null>(null);
+  const [hitlSubmitting, setHitlSubmitting] = useState(false);
+  const [hitlError, setHitlError] = useState<string | null>(null);
   const [eventCount, setEventCount] = useState(0);
 
   /* 72-hour Cascade Scrubber & Counterfactual comparison state */
@@ -536,18 +598,37 @@ export function ControlTowerShell() {
         });
         break;
       }
-      case "interrupt_waiting":
+      case "interrupt_waiting": {
         setStreamState("interrupted");
+        setHitlSubmitting(false);
+        setHitlError(null);
+        setHitlOutcome("interrupted");
         setNodeStatuses((prev) => ({ ...prev, hitl_approval: "interrupted" }));
-        setHitlReceipt({
-          idempotencyKey: event.idempotency_key,
-          diffSha256: event.diff_sha256,
-          legalNoticeSha256: event.legal_notice_sha256,
-          committed: false,
-        });
+        const payload: HitlInterruptPayload = event.payload ?? {
+          incident_id: event.incident_id,
+          thread_id: event.thread_id ?? `thread-${event.incident_id}`,
+          branch_id: event.branch_id,
+          idempotency_key: event.idempotency_key ?? "",
+          dry_run_diff: event.idempotency_key
+            ? {
+                idempotency_key: event.idempotency_key,
+                sql_diff: "",
+                diff_sha256: event.diff_sha256 ?? null,
+                legal_notice_sha256: event.legal_notice_sha256 ?? null,
+              }
+            : null,
+        };
+        setPendingHitl(payload);
+        setErpReceipt(null);
         break;
+      }
       case "fork_created":
         setActiveBranchId(event.branch_id);
+        setPendingHitl(null);
+        setErpReceipt(null);
+        setHitlOutcome(null);
+        setHitlError(null);
+        setHitlSubmitting(false);
         if (pendingForkMetaRef.current) {
           pendingForkMetaRef.current = {
             ...pendingForkMetaRef.current,
@@ -572,32 +653,49 @@ export function ControlTowerShell() {
           erp_executor: "pending",
         }));
         break;
-      case "erp_committed":
+      case "erp_committed": {
         setStreamState("completed");
+        setHitlSubmitting(false);
+        setHitlError(null);
         setNodeStatuses((prev) => ({ ...prev, erp_executor: "completed" }));
-        setHitlReceipt({
-          idempotencyKey: event.idempotency_key,
-          diffSha256: event.diff_sha256,
-          legalNoticeSha256: event.legal_notice_sha256,
-          committed: true,
-        });
+        const receipt: ErpExecutionReceipt = event.receipt ?? {
+          idempotency_key: event.idempotency_key ?? "",
+          applied: !event.already_executed,
+          already_executed: Boolean(event.already_executed),
+          rows_affected: event.rows_affected ?? 0,
+          diff_sha256: event.diff_sha256 ?? "",
+          legal_notice_sha256: event.legal_notice_sha256 ?? "",
+          selected_plan: "COMMITTED",
+          executed_by: "operator",
+          executed_at: event.timestamp_utc,
+        };
+        setErpReceipt(receipt);
         break;
+      }
       case "run_started":
         setStreamState("streaming");
         break;
       case "run_completed":
-        if (event.interrupt) {
+        setHitlSubmitting(false);
+        setHitlOutcome(event.outcome);
+        if (event.outcome === "interrupted" || event.interrupt) {
           setStreamState("interrupted");
+        } else if (event.outcome === "error") {
+          setStreamState("error");
         } else {
           setStreamState((prev) =>
             prev === "interrupted" || prev === "error" ? prev : "completed",
           );
         }
         break;
-      case "error":
+      case "error": {
+        const errText = `${event.error_type ?? event.code ?? "ERROR"}: ${event.message}`;
         setStreamState("error");
-        setStreamError(`${event.code}: ${event.message}`);
+        setStreamError(errText);
+        setHitlSubmitting(false);
+        setHitlError(errText);
         break;
+      }
       default:
         break;
     }
@@ -615,7 +713,11 @@ export function ControlTowerShell() {
     setBranchSnapshots({});
     setSelectedPlanByBranch({});
     setUnlockMoves([]);
-    setHitlReceipt(null);
+    setPendingHitl(null);
+    setErpReceipt(null);
+    setHitlOutcome(null);
+    setHitlError(null);
+    setHitlSubmitting(false);
     setEventCount(0);
     setIsPlayingCascade(false);
 
@@ -637,6 +739,209 @@ export function ControlTowerShell() {
 
     streamHandleRef.current = handle;
   }, [adminApiKey, handleSseEvent, runtimeMode, selectedScenario]);
+
+  const reconcileHitlOutcome = useCallback(
+    async (params: {
+      incidentId: string;
+      threadId: string;
+      branchId?: string | null;
+      adminApiKey?: string;
+    }): Promise<boolean> => {
+      try {
+        const snapshot = await fetchThreadState({
+          incidentId: params.incidentId,
+          threadId: params.threadId,
+          branchId: params.branchId,
+          adminApiKey: params.adminApiKey,
+        });
+        const receipt = extractReceiptFromThreadState(snapshot.state);
+        if (receipt) {
+          setErpReceipt(receipt);
+          setHitlOutcome("committed");
+          setStreamState("completed");
+          setHitlSubmitting(false);
+          setHitlError(null);
+          setStreamError(null);
+          setNodeStatuses((prev) => ({
+            ...prev,
+            hitl_approval: "completed",
+            erp_executor: "completed",
+          }));
+          return true;
+        }
+        const outcome = extractDecisionOutcomeFromThreadState(snapshot.state);
+        if (outcome) {
+          setHitlOutcome(outcome);
+          setStreamState("completed");
+          setHitlSubmitting(false);
+          setHitlError(null);
+          setStreamError(null);
+          setNodeStatuses((prev) => ({
+            ...prev,
+            hitl_approval: "completed",
+          }));
+          return true;
+        }
+        const pending = snapshot.pending_interrupts?.[0]?.value;
+        if (pending) {
+          setPendingHitl(pending);
+          setStreamState("interrupted");
+          setHitlSubmitting(false);
+          setHitlError(null);
+          setStreamError(null);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
+
+  const handleHitlDecision = useCallback(
+    (params: {
+      decision: HitlDecision;
+      actor: string;
+      notes: string;
+      selectedPlanId?: string | null;
+    }) => {
+      const threadId = pendingHitl?.thread_id ?? activeThreadId;
+      const incidentId = pendingHitl?.incident_id ?? selectedScenario.incidentId;
+      const branchId = pendingHitl?.branch_id ?? activeBranchId;
+      if (!threadId) {
+        setHitlError("No active thread ID available for HITL resume.");
+        return;
+      }
+
+      streamHandleRef.current?.cancel();
+      setHitlSubmitting(true);
+      setHitlError(null);
+      setStreamError(null);
+      setStreamState("connecting");
+
+      const adminKeyForReconcile =
+        runtimeMode === "live" ? adminApiKey : undefined;
+      let terminalEventSeen = false;
+      const reconcile = () =>
+        reconcileHitlOutcome({
+          incidentId,
+          threadId,
+          branchId,
+          adminApiKey: adminKeyForReconcile,
+        });
+
+      const handle = openHitlResumeStream({
+        incidentId,
+        threadId,
+        request: {
+          decision: params.decision,
+          actor: params.actor,
+          notes: params.notes,
+          selected_plan_id: params.selectedPlanId ?? null,
+          branch_id: branchId,
+        },
+        mode: runtimeMode,
+        adminApiKey: adminKeyForReconcile,
+        onOpen: () => setStreamState("streaming"),
+        onEvent: (event) => {
+          if (
+            event.event === "erp_committed" ||
+            event.event === "run_completed" ||
+            event.event === "interrupt_waiting"
+          ) {
+            terminalEventSeen = true;
+          }
+          handleSseEvent(event);
+        },
+        onError: (err) => {
+          setHitlSubmitting(false);
+          setHitlError(err.message);
+          setStreamState("error");
+          setStreamError(err.message);
+          void reconcile();
+        },
+        onComplete: () => {
+          if (terminalEventSeen) {
+            setHitlSubmitting(false);
+            setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
+            return;
+          }
+          void reconcile().then((recovered) => {
+            if (recovered) {
+              return;
+            }
+            setHitlSubmitting(false);
+            setHitlError(
+              "HITL resume stream ended before a terminal receipt arrived.",
+            );
+            setStreamState("error");
+          });
+        },
+      });
+
+      streamHandleRef.current = handle;
+    },
+    [
+      activeBranchId,
+      activeThreadId,
+      adminApiKey,
+      handleSseEvent,
+      pendingHitl,
+      reconcileHitlOutcome,
+      runtimeMode,
+      selectedScenario.incidentId,
+    ],
+  );
+
+  const handleRetryHitl = useCallback(async () => {
+    const threadId = pendingHitl?.thread_id ?? activeThreadId;
+    const incidentId = pendingHitl?.incident_id ?? selectedScenario.incidentId;
+    if (!threadId) {
+      launchScenarioStream();
+      return;
+    }
+    setHitlError(null);
+    const branchId = pendingHitl?.branch_id ?? activeBranchId;
+    const adminKeyForRequest =
+      runtimeMode === "live" ? adminApiKey : undefined;
+    try {
+      const response = await fetchPendingHitl({
+        incidentId,
+        threadId,
+        branchId,
+        adminApiKey: adminKeyForRequest,
+      });
+      setPendingHitl(response.payload);
+      setStreamError(null);
+    } catch (err) {
+      // A 409 means the thread was already resumed (e.g. the resume stream
+      // dropped after the server committed); reconcile the ledger receipt
+      // from checkpoint state instead of leaving the operator without proof.
+      const recovered = await reconcileHitlOutcome({
+        incidentId,
+        threadId,
+        branchId,
+        adminApiKey: adminKeyForRequest,
+      });
+      if (!recovered) {
+        setHitlError(
+          err instanceof Error
+            ? err.message
+            : "Unable to reload pending HITL payload.",
+        );
+      }
+    }
+  }, [
+    activeBranchId,
+    activeThreadId,
+    adminApiKey,
+    launchScenarioStream,
+    pendingHitl,
+    reconcileHitlOutcome,
+    runtimeMode,
+    selectedScenario.incidentId,
+  ]);
 
   const triggerForkStream = useCallback(
     (options: {
@@ -1040,7 +1345,7 @@ export function ControlTowerShell() {
                   {
                     id: "commit",
                     label: "Commit",
-                    count: hitlReceipt ? 1 : 0,
+                    count: pendingHitl || erpReceipt ? 1 : 0,
                   },
                 ] as const
               ).map((tab) => (
@@ -1179,36 +1484,18 @@ export function ControlTowerShell() {
               ) : null}
 
               {activeTab === "commit" ? (
-                <div id="diff-commit-slot">
-                  <CtStateFrame
+                <div id="diff-commit-slot" className="h-full">
+                  <DiffCommitPanel
                     state={inspectorDataState}
-                    emptyTitle="No SQL diff queued"
-                    emptyDescription="Git-style Postgres dry-run diffs, Auto-Drafted Legal Notices, and idempotency_key commit receipts surface here at the HITL gate."
-                    errorMessage={streamError}
-                    onRetry={launchScenarioStream}
-                  >
-                    {hitlReceipt ? (
-                      <div className="p-md flex flex-col gap-xs">
-                        <span className="text-xs text-muted">
-                          Idempotency ledger key
-                        </span>
-                        <span className="ct-measure text-xs text-ink break-all">
-                          {hitlReceipt.idempotencyKey}
-                        </span>
-                        <span className="ct-measure text-xs text-muted">
-                          SQL diff sha256: {hitlReceipt.diffSha256 ?? "pending"}
-                        </span>
-                        <span className="ct-measure text-xs text-muted">
-                          Legal packet sha256:{" "}
-                          {hitlReceipt.legalNoticeSha256 ?? "none"}
-                        </span>
-                      </div>
-                    ) : (
-                      <p className="p-md text-xs text-muted">
-                        Stream active. Awaiting dry_run_diff and HITL interrupt payload.
-                      </p>
-                    )}
-                  </CtStateFrame>
+                    hitlPayload={pendingHitl}
+                    receipt={erpReceipt}
+                    outcome={hitlOutcome}
+                    submitting={hitlSubmitting}
+                    errorMessage={hitlError ?? streamError}
+                    onRetry={() => void handleRetryHitl()}
+                    onSubmitDecision={handleHitlDecision}
+                    onInspectCitation={() => updateUrlParams({ tab: "forensics" })}
+                  />
                 </div>
               ) : null}
             </div>
