@@ -25,13 +25,13 @@ import type {
   ContradictionInput,
   DataRegionState,
   ScenarioId,
-  UnlockMoveSummary,
+  UnlockMoveInput,
 } from "@/types/control-tower";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
 export interface ForensicEvidencePanelProps {
   contradictions: readonly ContradictionInput[];
-  unlockMoves?: readonly UnlockMoveSummary[];
+  unlockMoves?: readonly UnlockMoveInput[];
   scenarioId?: ScenarioId;
   scenarioTitle?: string;
   dataState: DataRegionState;
@@ -890,16 +890,35 @@ export function ForensicEvidencePanel({
     };
   }, [activePageNumber, activePdfId, adminApiKey, assetKey]);
 
+  const effectivePageAsset: PageAssetState = useMemo(() => {
+    if (pageAsset.key === assetKey) {
+      return pageAsset;
+    }
+    return {
+      key: assetKey,
+      status: "loading",
+      metadata: null,
+      imageSrc:
+        !adminApiKey && activePdfId !== null && activePageNumber !== null
+          ? getContractPageImageUrl(activePdfId, activePageNumber)
+          : null,
+      isBlobUrl: false,
+      errorText: null,
+    };
+  }, [activePageNumber, activePdfId, adminApiKey, assetKey, pageAsset]);
+
   const forceMajeureCertificate = useMemo(() => {
     if (active?.forceMajeure) {
       return active.forceMajeure;
     }
-    const fmContradiction = normalized.find((item) => item.forceMajeure !== null);
-    if (fmContradiction?.forceMajeure && active?.trapClass === "force_majeure_eligibility") {
-      return fmContradiction.forceMajeure;
+    if (active?.trapClass === "force_majeure_eligibility") {
+      return extractForceMajeureFromUnlockMoves(unlockMoves, {
+        clauseId: active.clauseId,
+        entityId: active.entityId,
+      });
     }
     return extractForceMajeureFromUnlockMoves(unlockMoves);
-  }, [active, normalized, unlockMoves]);
+  }, [active, unlockMoves]);
 
   const resolvedState: DataRegionState =
     dataState === "ready" && normalized.length === 0 ? "empty" : dataState;
@@ -977,7 +996,7 @@ export function ForensicEvidencePanel({
               <ForensicSplitViewer
                 active={active}
                 activeView={activeView}
-                pageAsset={pageAsset}
+                pageAsset={effectivePageAsset}
                 zoom={zoom}
                 onZoomChange={setZoom}
                 onReloadPage={() => setReloadNonce((n) => n + 1)}
@@ -1076,7 +1095,7 @@ export function ForensicEvidencePanel({
                   <ForensicSplitViewer
                     active={active}
                     activeView={activeView}
-                    pageAsset={pageAsset}
+                    pageAsset={effectivePageAsset}
                     zoom={zoom}
                     onZoomChange={setZoom}
                     onReloadPage={() => setReloadNonce((n) => n + 1)}

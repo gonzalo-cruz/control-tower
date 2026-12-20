@@ -9,11 +9,12 @@
 import type {
   BackendClauseCitation,
   BackendContractContradiction,
+  BackendUnlockMove,
   ContractClauseBoxApi,
   ContradictionInput,
   ContradictionRecord,
   JsonScalar,
-  UnlockMoveSummary,
+  UnlockMoveInput,
 } from "@/types/control-tower";
 
 export type NormalizedBbox = readonly [number, number, number, number];
@@ -398,8 +399,17 @@ function buildDeltaBadgeLabel(
   }
   const erpCarbon = erpFacts.scope3_penalty_eur_per_tco2e;
   const contractCarbon = contractFacts.scope3_penalty_eur_per_tco2e;
-  if (typeof contractCarbon === "number" && contractCarbon !== (typeof erpCarbon === "number" ? erpCarbon : 0)) {
-    return `Δ +${EUR_RATE_FMT.format(contractCarbon)}/tCO2e`;
+  const baseCarbon = typeof erpCarbon === "number" ? erpCarbon : 0;
+  if (
+    typeof contractCarbon === "number" &&
+    Math.abs(contractCarbon - baseCarbon) > 1e-9
+  ) {
+    const delta = formatNumericDelta(
+      "scope3_penalty_eur_per_tco2e",
+      baseCarbon,
+      contractCarbon,
+    ).replace(/\/t$/, "/tCO2e");
+    return `Δ ${delta}`;
   }
   if (trapClass === "force_majeure_eligibility") {
     return "Δ FM UNACK";
@@ -473,17 +483,79 @@ function extractForceMajeureFromBackend(
   };
 }
 
+export function isBackendUnlockMove(
+  move: UnlockMoveInput,
+): move is BackendUnlockMove {
+  return "move_type" in move && "unlock_id" in move;
+}
+
+export function getUnlockMoveId(move: UnlockMoveInput): string {
+  return isBackendUnlockMove(move) ? move.unlock_id : move.waiver_id;
+}
+
+export function getUnlockMoveLabel(move: UnlockMoveInput): string {
+  if (isBackendUnlockMove(move)) {
+    const kind = move.move_type.replaceAll("_", " ");
+    return `${kind} · ${move.entity_id}`;
+  }
+  return move.title;
+}
+
 export function extractForceMajeureFromUnlockMoves(
-  unlockMoves: readonly UnlockMoveSummary[],
+  unlockMoves: readonly UnlockMoveInput[],
+  scope?: { clauseId?: string; entityId?: string },
 ): ForceMajeureCertificateData | null {
-  const fmMove = unlockMoves.find(
-    (move) =>
-      move.mechanism.toUpperCase().includes("FORCE_MAJEURE") ||
-      move.clause_id === "11.3",
-  );
+  const isFmMove = (move: UnlockMoveInput): boolean => {
+    if (isBackendUnlockMove(move)) {
+      return (
+        move.move_type.toUpperCase() === "INVOKE_FORCE_MAJEURE" ||
+        move.clause_id === "11.3"
+      );
+    }
+    const mech = typeof move.mechanism === "string" ? move.mechanism.toUpperCase() : "";
+    return mech.includes("FORCE_MAJEURE") || move.clause_id === "11.3";
+  };
+
+  const matchesScope = (move: UnlockMoveInput): boolean => {
+    if (!scope?.clauseId && !scope?.entityId) {
+      return true;
+    }
+    if (scope.clauseId && move.clause_id === scope.clauseId) {
+      return true;
+    }
+    if (scope.entityId && isBackendUnlockMove(move) && move.entity_id === scope.entityId) {
+      return true;
+    }
+    return false;
+  };
+
+  const fmMove = unlockMoves.find((move) => isFmMove(move) && matchesScope(move));
   if (!fmMove) {
     return null;
   }
+
+  if (isBackendUnlockMove(fmMove)) {
+    return {
+      clauseId: fmMove.clause_id,
+      eligible: fmMove.telemetry_sha256 !== null ? true : null,
+      feedLabel: "DGT / OPEN-METEO",
+      observedDisplay: null,
+      thresholdDisplay: null,
+      nodeId: fmMove.entity_id || null,
+      telemetrySha256: fmMove.telemetry_sha256,
+      noticeWindowHours: 12,
+      triggerStartedAt: null,
+      noticeDeadlineAt: null,
+    };
+  }
+
+  const deadlineHours =
+    typeof fmMove.notice_deadline_hours === "number" &&
+    Number.isFinite(fmMove.notice_deadline_hours) &&
+    fmMove.notice_deadline_hours > 0
+      ? fmMove.notice_deadline_hours
+      : 12;
+
   return {
     clauseId: fmMove.clause_id,
     eligible: fmMove.telemetry_sha256 !== null ? true : null,
@@ -492,10 +564,7 @@ export function extractForceMajeureFromUnlockMoves(
     thresholdDisplay: null,
     nodeId: null,
     telemetrySha256: fmMove.telemetry_sha256,
-    noticeWindowHours:
-      fmMove.notice_deadline_hours !== null && fmMove.notice_deadline_hours > 0
-        ? fmMove.notice_deadline_hours
-        : 12,
+    noticeWindowHours: deadlineHours,
     triggerStartedAt: null,
     noticeDeadlineAt: null,
   };

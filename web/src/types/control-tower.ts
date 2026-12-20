@@ -331,6 +331,50 @@ export interface ParetoPointSummary {
   status: SolverStatus;
 }
 
+export interface BackendWaiverRelaxation {
+  waiver_id: string;
+  fee_eur: number;
+  waive_rail_min_lots: boolean;
+  waived_rail_edge_ids: string[];
+  lifted_constraint_ids: string[];
+  extra_terminal_supply_t: Record<string, Record<string, number>>;
+  extra_edge_capacity_pct: number;
+  sla_penalty_discount_pct: number;
+  sla_waived_customer_ids: string[];
+  cliff_waived_customer_ids: string[];
+}
+
+export interface BackendUnlockMove {
+  unlock_id: string;
+  move_type: "APPLY_WAIVER" | "INVOKE_FORCE_MAJEURE" | "SPOT_CHARTER" | string;
+  pdf_id: string;
+  doc_type: string;
+  entity_id: string;
+  clause_id: string;
+  page_number: number;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+  source_bottleneck_ids: string[];
+  waiver: BackendWaiverRelaxation;
+  fee_eur: number;
+  baseline_cost_eur: number;
+  counterfactual_cost_eur: number;
+  gross_savings_eur: number;
+  net_roi_eur: number;
+  roi_ratio: number | null;
+  exposure_basis: string;
+  rescues_infeasible: boolean;
+  unmet_avoided_tonnes: number;
+  telemetry_sha256: string | null;
+  verified: boolean;
+  roi_verified: boolean;
+  citation_verified_independently: boolean;
+  verification_issues: string[];
+  counterfactual_plan_id: string;
+  counterfactual_status: SolverStatus | string;
+  solve_time_ms: number;
+}
+
 export interface UnlockMoveSummary {
   waiver_id: string;
   title: string;
@@ -344,6 +388,8 @@ export interface UnlockMoveSummary {
   notice_deadline_hours: number | null;
   citation?: PdfBboxCitation;
 }
+
+export type UnlockMoveInput = BackendUnlockMove | UnlockMoveSummary;
 
 /* --- Canonical Typed SSE Event Union (9 event types per docs/01-project-spec.md) --- */
 
@@ -385,7 +431,7 @@ export interface ParetoReadyEvent extends SseEventBase {
 
 export interface UnlockMovesReadyEvent extends SseEventBase {
   event: "unlock_moves_ready";
-  unlock_moves: UnlockMoveSummary[];
+  unlock_moves: UnlockMoveInput[];
 }
 
 export interface InterruptWaitingEvent extends SseEventBase {

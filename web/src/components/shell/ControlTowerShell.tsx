@@ -16,7 +16,7 @@ import {
   type ParetoPointSummary,
   type ScenarioId,
   type StreamConnectionState,
-  type UnlockMoveSummary,
+  type UnlockMoveInput,
 } from "@/types/control-tower";
 import {
   fetchLakehouseHealth,
@@ -25,6 +25,7 @@ import {
   openTimeTravelForkStream,
 } from "@/lib/api";
 import { buildFeedTickers } from "@/lib/feeds";
+import { getUnlockMoveId, getUnlockMoveLabel } from "@/lib/forensics";
 import { CommandRail } from "@/components/shell/CommandRail";
 import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
@@ -92,7 +93,7 @@ export function ControlTowerShell() {
   );
   const [contradictions, setContradictions] = useState<ContradictionInput[]>([]);
   const [paretoPoints, setParetoPoints] = useState<ParetoPointSummary[]>([]);
-  const [unlockMoves, setUnlockMoves] = useState<UnlockMoveSummary[]>([]);
+  const [unlockMoves, setUnlockMoves] = useState<UnlockMoveInput[]>([]);
   const [exposureEur, setExposureEur] = useState<number | null>(null);
   const [hitlReceipt, setHitlReceipt] = useState<{
     idempotencyKey: string;
@@ -730,12 +731,12 @@ export function ControlTowerShell() {
                           <div className="divide-y divide-rule border-t border-b border-success">
                             {unlockMoves.map((move) => (
                               <div
-                                key={move.waiver_id}
+                                key={getUnlockMoveId(move)}
                                 className="py-sm flex items-center justify-between gap-sm"
                               >
                                 <div>
                                   <p className="text-xs font-medium text-ink">
-                                    {move.title}
+                                    {getUnlockMoveLabel(move)}
                                   </p>
                                   <p className="ct-measure text-xs text-success">
                                     Clause {move.clause_id} / Net{" "}
