@@ -1105,11 +1105,14 @@ class LLMDecisionEngine:
         if isinstance(raw, list):
             if not raw:
                 return {}
-            ordered_ids = [
+            # The prompt payload is serialized with ``sort_keys=True`` so the
+            # provider sees question IDs in sorted order, not dict insertion
+            # order. Zip positional answers against that same sorted order.
+            ordered_ids = sorted(
                 question_id
                 for question_id, question in questions.items()
                 if isinstance(question, expected_type)
-            ]
+            )
             if len(raw) == len(ordered_ids) and all(
                 isinstance(item, Mapping) for item in raw
             ):
@@ -1127,6 +1130,7 @@ class LLMDecisionEngine:
         question_id: str,
         question: ScoreQuestion,
         raw_probs: Mapping[str, Any],
+        score_value: float | None = None,
     ) -> dict[str, float]:
         """Normalize score-level probabilities from 0-based or 1-based keys."""
         level_count = len(question.levels)
@@ -1147,19 +1151,41 @@ class LLMDecisionEngine:
             # instead of 0-based rubric indices; map them onto the levels.
             normalized_indices = {index - 1: value for index, value in parsed}
         elif keys == set(range(0, level_count + 1)):
-            # Some completions emit both endpoints (0..N); drop the endpoint
-            # with the lower peak weight to recover N contiguous levels.
+            # Some completions emit both endpoints (0..N); drop the spurious
+            # endpoint with the lower probability mass to recover N contiguous
+            # levels. Tie-break against the reported score's rubric level.
             values_by_index = dict(parsed)
-            if values_by_index.get(level_count, 0.0) >= values_by_index.get(
-                level_count - 1, 0.0
-            ):
-                normalized_indices = {
-                    index - 1: value for index, value in parsed if index >= 1
-                }
+
+            def _weight(value: Any) -> float:
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    return 0.0
+                return float(value)
+
+            zero_based = {
+                index: value for index, value in parsed if index < level_count
+            }
+            one_based = {index - 1: value for index, value in parsed if index >= 1}
+            endpoint_zero = _weight(values_by_index[0])
+            endpoint_n = _weight(values_by_index[level_count])
+            if endpoint_zero > endpoint_n:
+                normalized_indices = zero_based
+            elif endpoint_n > endpoint_zero:
+                normalized_indices = one_based
             else:
-                normalized_indices = {
-                    index: value for index, value in parsed if index < level_count
-                }
+                expected_index: int | None = None
+                if score_value is not None:
+                    span = question.max_value - question.min_value
+                    if span > 0:
+                        ratio = (score_value - question.min_value) / span
+                        expected_index = min(
+                            level_count - 1, max(0, round(ratio * (level_count - 1)))
+                        )
+                if expected_index is not None:
+                    zero_at = _weight(values_by_index.get(expected_index, 0.0))
+                    one_at = _weight(values_by_index.get(expected_index + 1, 0.0))
+                    normalized_indices = one_based if one_at > zero_at else zero_based
+                else:
+                    normalized_indices = zero_based
         else:
             invalid = next(
                 (index for index, _ in parsed if not 0 <= index < level_count),
@@ -1285,6 +1311,7 @@ class LLMDecisionEngine:
                         question_id=question_id,
                         question=question,
                         raw_probs=cast(Mapping[str, Any], raw_probs),
+                        score_value=score_value,
                     )
                 else:
                     level_probs = _score_level_probabilities(

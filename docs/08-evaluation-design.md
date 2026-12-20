@@ -67,9 +67,14 @@ Logged side-by-side in MLflow 3 during `uv run eval --split dev --ablation decis
 **Reproducibility protocol (frozen 2026-12-20):** deterministic seed `202701`,
 `EXTERNAL_FEEDS_MODE=snapshot`, `LLM_MODEL=deepseek-flash` for the System 2
 ablation, MLflow 3 experiment **`control-tower`** (`http://localhost:5000`).
-The 45 synthetic incidents are split `30 dev` / `15 golden` with 0 overlap; the
-`golden` split was held out from all tuning and frozen from the single clean
-final run below.
+The 45 synthetic incidents are split `30 dev` / `15 golden` with 0 overlap. No
+prompts, retrieval settings or optimizer parameters were tuned against golden
+labels, but the strict single-shot golden contract was **not** met: an initial
+pre-fix golden run `c65296a4cfb24905bb8caeeedd69d150` (19:03) exposed the
+generic DeepSeek response-shape fallback defect and host-contention timing
+failure; after hardening `LLMDecisionEngine` and repeating the dev run on an
+isolated host, the frozen golden table below comes from the post-fix re-run
+`c96a0142403143e4bb606c3f3af3bebf` (19:36–19:40).
 
 | Split | Run command | Incidents | MLflow 3 run ID | Elapsed | All 10 thresholds |
 |---|---|---:|---|---:|---|
@@ -153,22 +158,26 @@ Split summary: `dev` = 23 `OPTIMAL` + 7 `INFEASIBLE`, 4/4 solver-verified
    dev proposals (`INC-F5-01..06`) and chaos scenario `CH-06`; a future
    benchmark revision should ensure golden contains cost-positive waiver cases.
 3. **DeepSeek ablation fallback root cause (fixed).** Before the fix, DeepSeek
-   fell back on 32/52 dev and 18/25 golden decisions with two response-shape
-   mismatches: (a) constraint `choices` returned as an ordered array instead of
-   an object keyed by `question_id`, and (b) `operational_risk` score
-   probabilities keyed `1..10` (or `0..10`) instead of 0-based rubric indices
-   `0..9`. `LLMDecisionEngine` now accepts both shapes strictly (invalid keys
-   still fail closed) and the prompt states the keying/indexing contract; final
-   fallback counts are **0/52 dev and 0/25 golden** for both engines. With
+   fell back on 32/52 dev and 18/25 golden decisions (the 18/25 golden count is
+   from the initial pre-fix run `c65296a4cfb24905bb8caeeedd69d150`, which was
+   used only to diagnose this parser defect, not to tune benchmark logic) with
+   two response-shape mismatches: (a) constraint `choices` returned as an
+   ordered array instead of an object keyed by `question_id`, and (b)
+   `operational_risk` score probabilities keyed `1..10` (or `0..10`) instead of
+   0-based rubric indices `0..9`. `LLMDecisionEngine` now accepts both shapes
+   strictly (invalid keys still fail closed) and the prompt states the
+   keying/indexing contract; final fallback counts are **0/52 dev and 0/25
+   golden** for both engines. With
    validated JSON, DeepSeek keeps its small calibration edge (golden Brier
    0.0005 vs 0.0029; ECE 0.0198 vs 0.0384) and perfect parser/tier/F1, but costs
    ~21x more latency (p50 4.30 s vs 0.20 s) and ~0.29 EUR/100 decisions vs 0 for
    Jev — supporting Jev as the System One gate with deterministic fail-closed
    fallback.
-4. **Host contention affects wall-clock only, not logic.** Runs executed while
-   an unattended headless browser and parallel builds saturated the host
-   produced ~2x fork latency (dev mean 469 ms, golden mean 475 ms) and one
-   solver-timeout `FEASIBLE` status, failing only `cost_and_latency`. The frozen
+4. **Host contention affects wall-clock only, not logic.** Earlier runs
+   executed while an unattended headless browser and parallel builds saturated
+   the host produced ~2x fork latency (dev mean 469 ms, initial golden mean
+   475 ms) and one solver-timeout `FEASIBLE` status, failing only
+   `cost_and_latency`. The frozen
    runs above were executed on an isolated host (browser paused): fork mean
    216 ms / 210 ms and E2E p95 1.60 s / 1.47 s, all PASS. Deterministic outcome
    counts were otherwise unchanged; timing thresholds require quiet execution.

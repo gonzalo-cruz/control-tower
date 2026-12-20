@@ -36,6 +36,7 @@ from control_tower.graph.constraint_parser import (
     run_constraint_parser,
 )
 from control_tower.graph.decision_engine import (
+    ChoiceQuestion,
     DeterministicDecisionEngine,
     JevDecisionEngine,
     LLMDecisionEngine,
@@ -484,6 +485,73 @@ def test_llm_decision_engine_accepts_deepseek_list_choices_and_one_based_levels(
     assert parsed_scores["operational_risk"].probabilities[
         probability_levels[-1]
     ] == pytest.approx(0.9)
+
+
+def test_llm_decision_parser_follows_sorted_prompt_order_and_zero_peak() -> None:
+    """Positional answers use prompt sort order; 0..N grids keep a level-0 peak."""
+
+    engine = LLMDecisionEngine(_llm_config())
+    questions = {
+        f"seg{index}_kind": ChoiceQuestion(
+            instructions="classify",
+            options=(f"opt-seg{index}_kind",),
+        )
+        for index in range(1, 12)
+    }
+    sorted_ids = sorted(questions)
+    assert sorted_ids[:3] == ["seg10_kind", "seg11_kind", "seg1_kind"]
+    ordered_answers = [
+        {"choice": f"opt-{question_id}", "confidence": 0.9}
+        for question_id in sorted_ids
+    ]
+    choices, _, _ = engine._parse_content(
+        json.dumps({"choices": ordered_answers, "nouls": {}, "scores": {}}),
+        questions,
+    )
+    for question_id in questions:
+        assert choices[question_id].choice == f"opt-{question_id}"
+
+    guardrail_questions = _build_questions()
+    score_probs = {str(level): 0.0 for level in range(0, 11)}
+    score_probs["0"] = 0.9
+    content = json.dumps(
+        {
+            "choices": {"escalation_tier": {"choice": "AUTO_SAFE", "confidence": 0.9}},
+            "nouls": {"semantic_contradiction": {"probability": 0.05}},
+            "scores": {
+                "operational_risk": {
+                    "score": 1,
+                    "confidence": 0.8,
+                    "probabilities": score_probs,
+                }
+            },
+        }
+    )
+    _, _, scores = engine._parse_content(content, guardrail_questions)
+    risk = scores["operational_risk"]
+    assert risk.probabilities[next(iter(risk.probabilities))] == pytest.approx(1.0)
+
+    tie_probs = {str(level): 0.0 for level in range(0, 11)}
+    tie_probs["5"] = 0.8
+    tie_probs["4"] = 0.2
+    tie_content = json.dumps(
+        {
+            "choices": {"escalation_tier": {"choice": "AUTO_SAFE", "confidence": 0.9}},
+            "nouls": {"semantic_contradiction": {"probability": 0.05}},
+            "scores": {
+                "operational_risk": {
+                    "score": 5,
+                    "confidence": 0.8,
+                    "probabilities": tie_probs,
+                }
+            },
+        }
+    )
+    _, _, tie_scores = engine._parse_content(tie_content, guardrail_questions)
+    tie_risk = tie_scores["operational_risk"]
+    levels = list(tie_risk.probabilities)
+    assert levels[4].startswith("5 -")
+    assert tie_risk.probabilities[levels[4]] == pytest.approx(0.8)
 
 
 def test_constraint_parser_structured_unlock_and_node_contract() -> None:
