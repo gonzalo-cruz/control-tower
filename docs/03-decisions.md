@@ -137,3 +137,41 @@ Append-only log of engineering decisions. Each entry records what was decided, w
 - **Why:** Aligns `control-tower` with `~/.agents/AGENTS.md`, `kanvas-dispatch.json`, and `neuro-tumor-board`, ensuring reviewers never waste context on lint/typing/boundary regressions and complex geometry/optimization/WebGL cards automatically get `tier2` reasoning.
 - **Rejected:** Prose-only architectural rules; untiered Kanvas cards relying on generic `Design` profile routing (`deepseek-v4.1-flash`).
 - **Revisit if:** Any `tier1` card fails twice; the dispatcher automatically escalates to `worker:tier3`.
+
+### D20 — Stochastic Event Engine (`domain/events`), Closed 10-Type Taxonomy & Seed Determinism
+- **Decision:** Implement a pure deterministic `src/control_tower/domain/events.py` generator driven by a seeded PRNG `(seed, scenario, event_rate)` with a closed 10-type disruption taxonomy (`PORT_STRIKE`, `CORRIDOR_CLOSURE_DGT`, `MARINE_STORM`, `REFINERY_OUTAGE`, `CARRIER_CAPACITY_DROP`, `DEMAND_SPIKE`, `FUEL_PRICE_SHOCK`, `CONTRACT_ADDENDUM`, `WAREHOUSE_FAULT`, `CUSTOMS_INSPECTION`). Each event emits a typed Pydantic payload including affected topology elements, duration/severity curve, `legal_trigger`, `telemetry_proof_sha256`, and deterministic cascades, persisted to Delta Bronze and streamed via `/sim/events` SSE.
+- **Why:** Reproducibility by seed enables deterministic CI, shareable permalinks, and auditable evaluations while covering every physical, legal, and cost failure mode without inflating into 20+ sparse event types.
+- **Rejected:** Unseeded random generators; 20-type unvalidated free-form event schemas.
+- **Revisit if:** External webhook plugins require custom event subtypes; extend via typed metadata rather than breaking the 10 core classes.
+
+### D21 — Iberian Digital Twin 2.0: 18–20 Hub Cap, Cached Sea-Lanes GeoJSON & Two-Speed MILP (`<300 ms` Warm-Start Fork + Async Monte Carlo P90)
+- **Decision:** Expand the synthetic Iberian network from 8 nodes to a **strict cap of 18–20 hubs** (Spain + Portugal: Sines, Lisboa, Porto, key refineries, ports, and inland depots) and 35–40 clients, with cached maritime `SEA` routes in versioned GeoJSON. Protect the `<300 ms` interactive fork SLA via a **two-speed solver architecture**:
+  1. **Synchronous interactive fork (`<300 ms` p95, benchmarked in CI):** deterministic MILP with **warm-start** from the baseline solution and active-corridor scoping.
+  2. **Asynchronous risk envelope (`<2 s` via SSE):** pure `domain/risk.py` Monte Carlo sampling (`N = 20–30` seeded scenarios) computing P50/P90 Cost, Delay, Scope 3, and `VaR` without blocking the interactive fork.
+- **Why:** v1 measured `fork_p95 = 296.6 ms` on 8 nodes; scaling naively to 30 hubs with inline Monte Carlo would violate the `<300 ms` SLA. Capping at 18–20 hubs with warm-start + async P90 delivers visual/geographical scale without sacrificing sub-300 ms responsiveness.
+- **Rejected:** Uncapped 30+ hub full-network synchronous MILP; synchronous Monte Carlo inside the fork HTTP request; straight-line maritime arcs.
+- **Revisit if:** CI `fork_p95` approaches 260 ms on 20 hubs; tighten active-corridor pruning radius or coarsen tail buckets (`T+48..72h`) to 12 h.
+
+### D22 — Proactive Watchdog, Recommendation -> Approve & Auto-Fork (`0-recompute`) & Signed Post-Mortem PDF
+- **Decision:** Add a deterministic Proactive Watchdog (threshold + EWMA over the 5 cached/live feeds and `erp.*`, with dedupe, cooldown, and persistent queue) that emits typed **Recommendation Cards** (solver-verified ROI, binding shadow price, PDF bbox citation, and evidence hashes). Clicking `Approve & Fork` forks directly from the `evidence_join` `PostgresSaver` checkpoint with **0 SQL/RAG re-computation**, preserving `interrupt()` HITL, `erp.execution_ledger` idempotency, and emitting a deterministic ReportLab signed **Post-mortem PDF** from ledger hashes.
+- **Why:** Evolves the Control Tower from reactive incident triage to proactive closed-loop operations while preserving v1's core architectural invariants (`0-recompute`, fail-closed verifier, ACID writes).
+- **Rejected:** Auto-executing ERP mutations without HITL approval; LLM-generated financial numbers in recommendation cards or post-mortems.
+- **Revisit if:** High-frequency event bursts flood the queue; tune per-node cooldown windows and severity thresholds in configuration.
+
+### D23 — Lean 4-Subgraph / 6-Role Agent Topology (No Faux-Agents) & Strict LLM Cost / Budget Guard
+- **Decision:** Refactor the LangGraph orchestration into **4 typed subgraphs** (`data_graph`, `contracts_graph`, `decision_graph`, `action_graph`) with **5–6 genuine cognitive roles** (`Event Triage` via Jev, `SQL Impact` via DeepSeek, `Contracts & Contradiction` via DeepSeek + PyMuPDF, `Independent Critic` via Jev, `Legal Drafting` via DeepSeek, and v2.1 read-only `Ops Copilot`). Keep all deterministic logic (`Watchdog`, `Monte Carlo`, `Recommendation Synthesizer`, `Post-mortem PDF`) as pure Python nodes/services (`€0.00`). Enforce a mandatory budget guard in `graph/llm.py` (`replay = €0.00`, `demo-live <= €0.05/run`, `LLM_DAILY_BUDGET_EUR`, `LLM_DISABLED=true` kill switch, and content-addressed caching by `(role, prompt_version, model, input_hash)`).
+- **Why:** Prevents "16-agent" orchestration bloat that degrades latency and reliability without lifting metrics, while guaranteeing `€0.00` public demos and hard-capped live spend traced in MLflow.
+- **Rejected:** Splitting SQL and RAG into 8 micro-agents; wrapping deterministic templates/solvers as "agents"; uncapped live LLM calls.
+- **Revisit if:** Structured-output failure rates rise on complex addendums; allow 1 bounded self-correction retry inside `data_graph` / `contracts_graph` only (never in solver/verifier).
+
+### D24 — Read-Only Ops Copilot, `pgvector` Incident Memory & Local Trusted Plugin Kit (4 Core Plugins)
+- **Decision:** Add a read-only on-demand **Ops Copilot** backed by strictly read-only state/DB/lineage tools and verified citations (no write SQL), structured `pgvector` incident/carrier reliability memory, and an `Addendum Watcher` proposing ERP rule diffs behind HITL. Implement extensibility via a local trusted `PluginProtocol` (entry points + Pydantic config via `ENABLED_PLUGINS` + `uv run plugins list|validate`) shipping **4 core plugins** (`csv_topology_import`, `webhook_events`, `pdf_folder_watcher`, `mock_erp_odata`) with E2E contract tests.
+- **Why:** Demonstrates real FDE extensibility (proving the platform is not hardcoded to Iberia) and operational UX without introducing untrusted remote code execution or redundant low-ROI plugins.
+- **Rejected:** Remote plugin sandboxing; 7+ overlapping demo plugins (`mock_tms`, `policy_playbooks`, `webhook_notifier`); write-capable chat copilot; Local Ollama matrix.
+- **Revisit if:** A specific enterprise showcase requires an outbound notifier; add as a 5th dry-run plugin behind `PluginProtocol` without touching core.
+
+### D25 — `Iberia Polymers` FDE Customer Story, Public `/case-study` & `/evals`, and Isolated `events_dev` Split
+- **Decision:** Package the portfolio narrative around a clearly labeled synthetic reference customer (**`Iberia Polymers`**): executive one-pager, FDE discovery guide, objection guide, editable synthetic ROI model, 5–8 min demo script, static public `/case-study` and `/evals` pages (exported JSON, keeping MLflow private), guided **Presenter Mode**, shareable **Replay Player**, and an operational deployment runbook. Evaluate all v2 capabilities on a new seeded **`events_dev` split (30 events)** completely isolated from the frozen v1 `golden` split (15 incidents).
+- **Why:** Closes the FDE storytelling gap (Discovery -> Architecture -> Verifiable ROI -> 3-stage Rollout) while keeping `golden` uncontaminated and cutting low-ROI extras (`Policy Lab`, `Scenario Studio` builder, branch comments).
+- **Rejected:** Tuning or extending v1 `golden`; exposing MLflow publicly; building separate Policy Lab / Scenario Studio simulators.
+- **Revisit if:** A v2 frozen benchmark is needed before public launch; generate an immutable `events_golden` (15 unseen seeds) run once at `GT-09`.
