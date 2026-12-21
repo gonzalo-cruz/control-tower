@@ -258,12 +258,21 @@ def _llm_config() -> OpenAICompatibleConfig:
 
 def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None:
     deterministic = DeterministicDecisionEngine()
-    assert isinstance(resolve_decision_engine(Settings()), DeterministicDecisionEngine)
+    default_settings = Settings(
+        decision_engine="deterministic",
+        typesafe_api_key=None,
+        llm_api_key=None,
+    )
+    assert isinstance(
+        resolve_decision_engine(default_settings), DeterministicDecisionEngine
+    )
 
     replay_valencia = run_constraint_parser(
-        "No uses el almacen de Valencia", settings=Settings()
+        "No uses el almacen de Valencia", settings=default_settings
     )
-    replay_waiver = run_constraint_parser("aplica waiver 4.1", settings=Settings())
+    replay_waiver = run_constraint_parser(
+        "aplica waiver 4.1", settings=default_settings
+    )
     for result in (replay_valencia, replay_waiver):
         assert result.engine == "deterministic"
         assert result.requested_engine == "deterministic"
@@ -282,7 +291,11 @@ def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None
         "RAIL",
     ]
 
-    jev_missing_key = Settings(decision_engine="jev")
+    jev_missing_key = Settings(
+        decision_engine="jev",
+        typesafe_api_key=None,
+        llm_api_key=None,
+    )
     assert isinstance(resolve_decision_engine(jev_missing_key), JevDecisionEngine)
     jev_fallback = run_constraint_parser(
         "No uses el almacen de Valencia", settings=jev_missing_key
@@ -340,7 +353,11 @@ def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None
     assert broken.unlock_action is not None
     assert broken.unlock_action.clause_id == "4.1"
 
-    llm_missing_key = Settings(decision_engine="llm")
+    llm_missing_key = Settings(
+        decision_engine="llm",
+        typesafe_api_key=None,
+        llm_api_key=None,
+    )
     resolved_llm = resolve_decision_engine(llm_missing_key)
     assert isinstance(resolved_llm, LLMDecisionEngine)
     llm_fallback = run_constraint_parser("aplica waiver 4.1", settings=llm_missing_key)

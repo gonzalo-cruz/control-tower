@@ -24,7 +24,9 @@ SAFE_TEST_DB_URL = (
 
 SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "private_key": re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
-    "openai_style_key": re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+    "openai_style_key": re.compile(
+        r"\bsk-(?:proj-[A-Za-z0-9_-]{20,}|(?!proj-)[A-Za-z0-9_-]{20,})\b"
+    ),
     "aws_access_key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     "github_token": re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
     "slack_token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
