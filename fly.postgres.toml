@@ -32,3 +32,8 @@ kill_timeout = 30
 
   [[services.ports]]
     port = 5432
+
+  [[services.tcp_checks]]
+    interval = 15000
+    timeout = 2000
+    grace_period = "5s"

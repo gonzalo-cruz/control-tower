@@ -34,6 +34,7 @@ is allocated; only the FastAPI app reaches it through `*.internal`.
 fly apps create iberian-control-tower-api
 fly apps create iberian-control-tower-pg
 fly volumes create pg_data --region fra --size 1 --app iberian-control-tower-pg
+fly ips allocate-v6 --private --app iberian-control-tower-pg
 
 # 2. Generate the Postgres password once and store it only in Fly secrets.
 PGPASS="$(openssl rand -hex 24)"
@@ -61,6 +62,8 @@ fly deploy --app iberian-control-tower-api --local-only --ha=false
   <https://control-tower-web-six.vercel.app>
 - API (Fly.io, `fra`, `APP_MODE=replay`): <https://iberian-control-tower-api.fly.dev>
 - PostgreSQL 16 + pgvector (Fly private app `iberian-control-tower-pg`): volume `pg_data` in `fra`.
+  Its `[[services.tcp_checks]]` keeps the database machine awake (without it Fly stopped the
+  idle DB after ~5 minutes, making Time-Travel forks return a 500 with no CORS headers).
 
 ### Render Blueprint fallback
 
