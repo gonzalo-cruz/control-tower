@@ -1,7 +1,7 @@
 # Fly.io backend deploy (preferred: always-on machine removes cold starts).
 # Usage: see docs/11-deployment.md. Update `app` if the name is already taken.
 app = "iberian-control-tower-api"
-primary_region = "mad"
+primary_region = "fra"
 kill_signal = "SIGINT"
 kill_timeout = 5
 

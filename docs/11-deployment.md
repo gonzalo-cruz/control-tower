@@ -24,23 +24,43 @@ Vercel (Next.js 15 in web/)  ──HTTPS/CORS──►  Fly.io or Render (FastAP
 
 ## 1. Deploy the backend (Fly.io, recommended)
 
+Fly's unmanaged `fly postgres create` image lacks the `vector` extension required by the
+PostgreSQL migrations, so this repo deploys a small private `pgvector/pgvector:pg16` app
+(`fly.postgres.toml` + `Dockerfile.postgres`) on the same organisation network. No public IP
+is allocated; only the FastAPI app reaches it through `*.internal`.
+
 ```bash
-# 1. Create the app (edit `app` in fly.toml if the name is taken) and Postgres.
+# 1. Create the API app, the private pgvector Postgres app and its volume.
 fly apps create iberian-control-tower-api
-fly postgres create --name iberian-control-tower-db --region mad
+fly apps create iberian-control-tower-pg
+fly volumes create pg_data --region fra --size 1 --app iberian-control-tower-pg
 
-# 2. Attach Postgres (sets DATABASE_URL secret on the app).
-fly postgres attach --app iberian-control-tower-api iberian-control-tower-db
+# 2. Generate the Postgres password once and store it only in Fly secrets.
+PGPASS="$(openssl rand -hex 24)"
+fly secrets set --app iberian-control-tower-pg POSTGRES_PASSWORD="$PGPASS"
+fly deploy --app iberian-control-tower-pg --config fly.postgres.toml --local-only
 
-# 3. Configure CORS for the Vercel URL (replace after step 2).
-fly secrets set CORS_ALLOWED_ORIGINS="https://<your-app>.vercel.app"
+# 3. Point the API at the private database and set CORS for the Vercel URL.
+fly secrets set --app iberian-control-tower-api \
+  DATABASE_URL="postgresql://control_tower:${PGPASS}@iberian-control-tower-pg.internal:5432/control_tower"
+fly secrets set --app iberian-control-tower-api \
+  CORS_ALLOWED_ORIGINS="https://<your-app>.vercel.app"
 
-# 4. Build, run release_command (bootstrap/seed), deploy.
-fly deploy
+# 4. Build and deploy (release_command runs bootstrap/migrations/seed).
+#    Use --ha=false on Fly trial accounts (3-machine limit: API + PG).
+fly deploy --app iberian-control-tower-api --local-only --ha=false
 ```
 
-Verify `https://iberian-control-tower-api.fly.dev/health` returns
-`app_mode: "replay"` and `live_admin_key_required: false`.
+`fly.toml` uses `primary_region = "fra"` (Fly does not currently offer `mad`). Verify
+`https://iberian-control-tower-api.fly.dev/health` returns `app_mode: "replay"` and
+`live_admin_key_required: false`.
+
+### Deployed reference (F6-01)
+
+- Web (Vercel, Root Directory `web`, connected to GitHub `gonzalo-cruz/control-tower`):
+  <https://control-tower-web-six.vercel.app>
+- API (Fly.io, `fra`, `APP_MODE=replay`): <https://iberian-control-tower-api.fly.dev>
+- PostgreSQL 16 + pgvector (Fly private app `iberian-control-tower-pg`): volume `pg_data` in `fra`.
 
 ### Render Blueprint fallback
 
@@ -110,14 +130,14 @@ health — without API keys.
 ```bash
 uv run python scripts/public_smoke.py \
   --api-url https://iberian-control-tower-api.fly.dev \
-  --web-url https://<your-app>.vercel.app \
+  --web-url https://control-tower-web-six.vercel.app \
   --max-page-ms 1500 \
-  --max-fork-ms 300
+  --max-fork-ms 1500
 ```
 
-If the public network path adds latency from outside the EU, keep `--max-fork-ms 300` for
-local/EU runs (the server-side compute SLA is verified by `tests/integration/test_api_replay.py`)
-and use e.g. `--max-fork-ms 1500` only for remote checks.
+The server-side fork compute SLA (`<300 ms`) is asserted by
+`tests/integration/test_api_replay.py` and was measured locally at ~86–122 ms; over the public
+internet path add network RTT, so use `--max-fork-ms 1500` for the remote smoke check.
 
 ## 5. Local production verification (no cloud account needed)
 
