@@ -21,9 +21,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -41,6 +41,55 @@ EXPERIMENT_NAME = "control-tower"
 _HEALTH_TIMEOUT_SECONDS = 1.0
 _DEFAULT_BRANCH_ID = "v1"
 
+# Canonical 4-subgraph / 5-role topology + 0-EUR deterministic nodes (D24).
+SUBGRAPH_NAMES: tuple[str, ...] = (
+    "data_graph",
+    "contracts_graph",
+    "decision_graph",
+    "action_graph",
+)
+COGNITIVE_ROLES: tuple[str, ...] = (
+    "event_triage",
+    "sql_impact",
+    "contracts_contradiction",
+    "independent_critic",
+    "legal_drafting",
+)
+DETERMINISTIC_NODES: tuple[str, ...] = (
+    "watchdog",
+    "risk_monte_carlo",
+    "recommendation_synthesizer",
+    "post_mortem_pdf",
+    "optimizer",
+    "waiver_arbitrage",
+    "intake",
+    "evidence_join",
+    "dry_run_diff",
+    "hitl_approval",
+    "erp_executor",
+)
+SUBGRAPH_FOR_NODE: dict[str, str] = {
+    "event_triage": "data_graph",
+    "impact_sql_agent": "data_graph",
+    "contracts_rag_agent": "contracts_graph",
+    "constraint_parser": "decision_graph",
+    "optimizer": "decision_graph",
+    "waiver_arbitrage": "decision_graph",
+    "verifier_guardrail": "decision_graph",
+    "recommendation_synthesizer": "decision_graph",
+    "dry_run_diff": "action_graph",
+    "legal_drafting": "action_graph",
+    "hitl_approval": "action_graph",
+    "erp_executor": "action_graph",
+}
+ROLE_FOR_NODE: dict[str, str] = {
+    "event_triage": "event_triage",
+    "impact_sql_agent": "sql_impact",
+    "contracts_rag_agent": "contracts_contradiction",
+    "verifier_guardrail": "independent_critic",
+    "legal_drafting": "legal_drafting",
+}
+
 _CONFIG_LOCK = threading.Lock()
 _CONFIGURED_URI: str | None = None
 _TRACING_ENABLED = False
@@ -48,7 +97,7 @@ _TRACING_ENABLED = False
 
 @dataclass(slots=True)
 class _UsageAccumulator:
-    """Token and EUR cost totals for one node execution."""
+    """Token, EUR cost, cache and fallback totals for one node execution."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -56,6 +105,9 @@ class _UsageAccumulator:
     output_cost_eur: float = 0.0
     cost_eur: float = 0.0
     llm_calls: int = 0
+    cache_hits: int = 0
+    fallback_count: int = 0
+    fallback_reasons: list[str] = field(default_factory=list)
 
     def add(
         self,
@@ -65,6 +117,9 @@ class _UsageAccumulator:
         cost_eur: float,
         input_cost_eur: float,
         output_cost_eur: float,
+        cache_hit: bool = False,
+        fallback_used: bool = False,
+        fallback_reason: str | None = None,
     ) -> None:
         self.prompt_tokens += max(0, int(prompt_tokens))
         self.completion_tokens += max(0, int(completion_tokens))
@@ -72,6 +127,32 @@ class _UsageAccumulator:
         self.input_cost_eur += max(0.0, float(input_cost_eur))
         self.output_cost_eur += max(0.0, float(output_cost_eur))
         self.llm_calls += 1
+        if cache_hit:
+            self.cache_hits += 1
+        if fallback_used:
+            self.fallback_count += 1
+            if fallback_reason and fallback_reason not in self.fallback_reasons:
+                self.fallback_reasons.append(fallback_reason)
+
+
+@dataclass(slots=True)
+class _SubgraphTracker:
+    """Aggregated telemetry and MLflow span handle for one subgraph."""
+
+    name: str
+    span: LiveSpan | None
+    started_at: float
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    input_cost_eur: float = 0.0
+    output_cost_eur: float = 0.0
+    cost_eur: float = 0.0
+    llm_calls: int = 0
+    cache_hits: int = 0
+    fallback_count: int = 0
+    fallback_reasons: list[str] = field(default_factory=list)
+    nodes_executed: int = 0
+    roles: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -90,8 +171,14 @@ class _InvocationTrace:
     input_cost_eur: float = 0.0
     output_cost_eur: float = 0.0
     cost_eur: float = 0.0
+    llm_calls: int = 0
+    cache_hits: int = 0
+    fallback_count: int = 0
+    fallback_reasons: list[str] = field(default_factory=list)
     nodes_executed: int = 0
     outcome: str = "ok"
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    subgraphs: dict[str, _SubgraphTracker] = field(default_factory=dict)
 
 
 _ACTIVE_USAGE: ContextVar[_UsageAccumulator | None] = ContextVar(
@@ -100,6 +187,10 @@ _ACTIVE_USAGE: ContextVar[_UsageAccumulator | None] = ContextVar(
 _ACTIVE_INVOCATION: ContextVar[_InvocationTrace | None] = ContextVar(
     "ct_mlflow_invocation", default=None
 )
+_ACTIVE_SUBGRAPH: ContextVar[str | None] = ContextVar(
+    "ct_mlflow_subgraph", default=None
+)
+_ACTIVE_ROLE: ContextVar[str | None] = ContextVar("ct_mlflow_role", default=None)
 
 
 def is_mlflow_tracing_active() -> bool:
@@ -231,6 +322,9 @@ def trace_llm_call(
     name: str,
     *,
     attributes: Mapping[str, Any] | None = None,
+    role: str | None = None,
+    subgraph: str | None = None,
+    prompt_version: str | None = None,
 ) -> Iterator[LiveSpan | None]:
     """Open an ``LLM`` leaf span only when already inside a traced node."""
     if not _TRACING_ENABLED or _current_span() is None:
@@ -246,8 +340,17 @@ def trace_llm_call(
         logger.debug("Could not start MLflow LLM span %s: %s", name, exc)
         yield None
         return
-    if attributes:
-        _safe_set_attributes(span, attributes)
+    merged_attrs: dict[str, Any] = dict(attributes or {})
+    resolved_role = role or _ACTIVE_ROLE.get()
+    resolved_subgraph = subgraph or _ACTIVE_SUBGRAPH.get()
+    if resolved_role:
+        merged_attrs.setdefault("role", resolved_role)
+    if resolved_subgraph:
+        merged_attrs.setdefault("subgraph", resolved_subgraph)
+    if prompt_version:
+        merged_attrs.setdefault("prompt_version", prompt_version)
+    if merged_attrs:
+        _safe_set_attributes(span, merged_attrs)
     try:
         yield span
     except BaseException:
@@ -274,9 +377,16 @@ def record_llm_usage(
     latency_ms: float | None = None,
     model: str = "",
     provider: str = "",
+    role: str | None = None,
+    subgraph: str | None = None,
+    prompt_version: str | None = None,
+    cache_hit: bool = False,
+    fallback_used: bool = False,
+    fallback_reason: str | None = None,
+    budget_guard_action: str | None = None,
     span: LiveSpan | None = None,
 ) -> None:
-    """Accumulate one LLM call's tokens/cost into the active node and span."""
+    """Accumulate one LLM call's tokens, cost, cache and fallback telemetry."""
     resolved_input = float(input_cost_eur) if input_cost_eur is not None else 0.0
     resolved_output = (
         float(output_cost_eur)
@@ -292,6 +402,9 @@ def record_llm_usage(
             cost_eur=resolved_total,
             input_cost_eur=resolved_input,
             output_cost_eur=resolved_output,
+            cache_hit=cache_hit,
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
         )
     target = span if span is not None else _current_span()
     if target is None:
@@ -299,7 +412,21 @@ def record_llm_usage(
     attrs: dict[str, Any] = {
         **_usage_attributes(prompt_tokens, completion_tokens),
         **_cost_attributes(resolved_input, resolved_output, resolved_total),
+        "cache_hit": bool(cache_hit),
+        "fallback_used": bool(fallback_used),
     }
+    if fallback_reason:
+        attrs["fallback_reason"] = fallback_reason
+    if budget_guard_action:
+        attrs["budget_guard_action"] = budget_guard_action
+    resolved_role = role or _ACTIVE_ROLE.get()
+    resolved_subgraph = subgraph or _ACTIVE_SUBGRAPH.get()
+    if resolved_role:
+        attrs["role"] = resolved_role
+    if resolved_subgraph:
+        attrs["subgraph"] = resolved_subgraph
+    if prompt_version:
+        attrs["prompt_version"] = prompt_version
     if latency_ms is not None:
         attrs["latency_ms"] = round(float(latency_ms), 3)
     if model or provider:
@@ -395,7 +522,11 @@ def _trace_tags(invocation: _InvocationTrace) -> dict[str, str]:
         "branch_kind": invocation.branch_kind or "baseline",
         "unlock_roi_eur": f"{invocation.unlock_roi_eur:.2f}",
         "cost_eur": f"{invocation.cost_eur:.8f}",
+        "cache_hits": str(invocation.cache_hits),
+        "fallback_count": str(invocation.fallback_count),
     }
+    if invocation.fallback_reasons:
+        tags["fallback_reason"] = "; ".join(invocation.fallback_reasons)[:250]
     return {key: value for key, value in tags.items() if value}
 
 
@@ -418,6 +549,121 @@ def _update_trace_context(invocation: _InvocationTrace) -> None:
         logger.debug("MLflow trace tag update failed: %s", exc)
 
 
+def _ensure_subgraph_tracker(
+    invocation: _InvocationTrace,
+    subgraph_name: str,
+    identity: Mapping[str, str],
+) -> _SubgraphTracker:
+    with invocation.lock:
+        existing = invocation.subgraphs.get(subgraph_name)
+        if existing is not None:
+            return existing
+        span: LiveSpan | None = None
+        if _TRACING_ENABLED and invocation.span is not None:
+            try:
+                from mlflow.entities import SpanType
+                from mlflow.tracing.fluent import start_span_no_context
+
+                span = start_span_no_context(
+                    name=f"subgraph:{subgraph_name}",
+                    span_type=SpanType.CHAIN,
+                    parent_span=invocation.span,
+                    attributes={
+                        "subgraph": subgraph_name,
+                        "incident_id": identity.get("incident_id", ""),
+                        "thread_id": identity.get("thread_id", ""),
+                        "branch_id": identity.get("branch_id", _DEFAULT_BRANCH_ID),
+                    },
+                )
+            except Exception as exc:  # pragma: no cover - defensive tracing guard
+                logger.debug(
+                    "Could not start MLflow subgraph span %s: %s", subgraph_name, exc
+                )
+        tracker = _SubgraphTracker(
+            name=subgraph_name,
+            span=span,
+            started_at=time.perf_counter(),
+        )
+        invocation.subgraphs[subgraph_name] = tracker
+        return tracker
+
+
+def _record_subgraph_node(
+    invocation: _InvocationTrace,
+    subgraph_name: str,
+    role_name: str | None,
+    accumulator: _UsageAccumulator,
+    identity: Mapping[str, str],
+) -> None:
+    tracker = _ensure_subgraph_tracker(invocation, subgraph_name, identity)
+    with invocation.lock:
+        tracker.prompt_tokens += accumulator.prompt_tokens
+        tracker.completion_tokens += accumulator.completion_tokens
+        tracker.input_cost_eur += accumulator.input_cost_eur
+        tracker.output_cost_eur += accumulator.output_cost_eur
+        tracker.cost_eur += accumulator.cost_eur
+        tracker.llm_calls += accumulator.llm_calls
+        tracker.cache_hits += accumulator.cache_hits
+        tracker.fallback_count += accumulator.fallback_count
+        tracker.nodes_executed += 1
+        if role_name and role_name not in tracker.roles:
+            tracker.roles.append(role_name)
+        for reason in accumulator.fallback_reasons:
+            if reason not in tracker.fallback_reasons:
+                tracker.fallback_reasons.append(reason)
+        if tracker.span is not None:
+            attrs: dict[str, Any] = {
+                "subgraph": subgraph_name,
+                "branch_id": identity.get("branch_id", _DEFAULT_BRANCH_ID),
+                "incident_id": identity.get("incident_id", ""),
+                "prompt_tokens": tracker.prompt_tokens,
+                "completion_tokens": tracker.completion_tokens,
+                "total_tokens": tracker.prompt_tokens + tracker.completion_tokens,
+                "cost_eur": round(tracker.cost_eur, 8),
+                "llm_calls": tracker.llm_calls,
+                "cache_hits": tracker.cache_hits,
+                "fallback_count": tracker.fallback_count,
+                "nodes_executed": tracker.nodes_executed,
+                "roles": ",".join(tracker.roles),
+                **_usage_attributes(tracker.prompt_tokens, tracker.completion_tokens),
+                **_cost_attributes(
+                    tracker.input_cost_eur,
+                    tracker.output_cost_eur,
+                    tracker.cost_eur,
+                ),
+            }
+            if tracker.fallback_reasons:
+                attrs["fallback_reason"] = "; ".join(tracker.fallback_reasons)
+            _safe_set_attributes(tracker.span, attrs)
+
+
+def _close_subgraph_spans(invocation: _InvocationTrace) -> None:
+    with invocation.lock:
+        trackers = list(invocation.subgraphs.values())
+    for tracker in trackers:
+        if tracker.span is None:
+            continue
+        latency_ms = round((time.perf_counter() - tracker.started_at) * 1000.0, 3)
+        attrs: dict[str, Any] = {
+            "subgraph": tracker.name,
+            "latency_ms": latency_ms,
+            "prompt_tokens": tracker.prompt_tokens,
+            "completion_tokens": tracker.completion_tokens,
+            "total_tokens": tracker.prompt_tokens + tracker.completion_tokens,
+            "cost_eur": round(tracker.cost_eur, 8),
+            "llm_calls": tracker.llm_calls,
+            "cache_hits": tracker.cache_hits,
+            "fallback_count": tracker.fallback_count,
+            "nodes_executed": tracker.nodes_executed,
+            "roles": ",".join(tracker.roles),
+        }
+        if tracker.fallback_reasons:
+            attrs["fallback_reason"] = "; ".join(tracker.fallback_reasons)
+        _safe_set_attributes(tracker.span, attrs)
+        with suppress(Exception):
+            tracker.span.end()
+
+
 def _refresh_invocation_root(invocation: _InvocationTrace) -> None:
     if invocation.span is None:
         return
@@ -432,8 +678,13 @@ def _refresh_invocation_root(invocation: _InvocationTrace) -> None:
         "completion_tokens": invocation.completion_tokens,
         "total_tokens": invocation.prompt_tokens + invocation.completion_tokens,
         "cost_eur": round(invocation.cost_eur, 8),
+        "llm_calls": invocation.llm_calls,
+        "cache_hits": invocation.cache_hits,
+        "fallback_count": invocation.fallback_count,
         "nodes_executed": invocation.nodes_executed,
     }
+    if invocation.fallback_reasons:
+        attrs["fallback_reason"] = "; ".join(invocation.fallback_reasons)
     _safe_set_attributes(invocation.span, attrs)
     _safe_set_attributes(
         invocation.span,
@@ -448,14 +699,52 @@ def _refresh_invocation_root(invocation: _InvocationTrace) -> None:
     )
 
 
+def _extract_result_fallback(
+    node_name: str,
+    result: Any,
+) -> tuple[bool, str | None]:
+    """Extract fallback telemetry surfaced by role/decision node payloads."""
+    if not isinstance(result, Mapping):
+        return False, None
+    key_map = {
+        "event_triage": "event_triage",
+        "constraint_parser": "constraint_parse",
+        "verifier_guardrail": "verifier_guardrail",
+        "legal_drafting": "legal_draft",
+        "impact_sql_agent": "sql_impact",
+        "contracts_rag_agent": "contracts_rag",
+    }
+    state_key = key_map.get(node_name)
+    if state_key is None:
+        return False, None
+    payload = result.get(state_key)
+    if not isinstance(payload, Mapping):
+        return False, None
+    used = bool(payload.get("fallback_used"))
+    raw_reason = payload.get("fallback_reason")
+    reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
+    return used, reason
+
+
 def run_traced_node(
     node_name: str,
     state: Mapping[str, Any],
     execute: Callable[[], dict[str, Any]],
+    *,
+    subgraph: str | None = None,
+    role: str | None = None,
 ) -> dict[str, Any]:
     """Execute one LangGraph node inside its own annotated MLflow child span."""
+    resolved_subgraph = subgraph or SUBGRAPH_FOR_NODE.get(node_name)
+    resolved_role = role or ROLE_FOR_NODE.get(node_name)
     if not _TRACING_ENABLED:
-        return execute()
+        subgraph_token = _ACTIVE_SUBGRAPH.set(resolved_subgraph)
+        role_token = _ACTIVE_ROLE.set(resolved_role)
+        try:
+            return execute()
+        finally:
+            _ACTIVE_SUBGRAPH.reset(subgraph_token)
+            _ACTIVE_ROLE.reset(role_token)
     span_cm: Any = None
     span: LiveSpan | None = None
     try:
@@ -471,27 +760,36 @@ def run_traced_node(
     invocation = _ACTIVE_INVOCATION.get()
     accumulator = _UsageAccumulator()
     usage_token = _ACTIVE_USAGE.set(accumulator)
+    subgraph_token = _ACTIVE_SUBGRAPH.set(resolved_subgraph)
+    role_token = _ACTIVE_ROLE.set(resolved_role)
     started = time.perf_counter()
     identity = _state_identity(state)
     if invocation is not None:
-        for key, value in identity.items():
-            if value:
-                setattr(invocation, key, value)
+        with invocation.lock:
+            for key, value in identity.items():
+                if value:
+                    setattr(invocation, key, value)
+        if resolved_subgraph:
+            _ensure_subgraph_tracker(invocation, resolved_subgraph, identity)
         _refresh_invocation_root(invocation)
-    _safe_set_attributes(
-        span,
-        {
-            "node": node_name,
-            **identity,
-            "unlock_roi_eur": compute_unlock_roi_eur(state),
-        },
-    )
+    node_meta: dict[str, Any] = {
+        "node": node_name,
+        **identity,
+        "unlock_roi_eur": compute_unlock_roi_eur(state),
+    }
+    if resolved_subgraph:
+        node_meta["subgraph"] = resolved_subgraph
+    if resolved_role:
+        node_meta["role"] = resolved_role
+    _safe_set_attributes(span, node_meta)
     with suppress(Exception):
         if span is not None:
             span.set_inputs(
                 {
                     **identity,
                     "node": node_name,
+                    "subgraph": resolved_subgraph,
+                    "role": resolved_role,
                     "state_keys": sorted(str(key) for key in state),
                 }
             )
@@ -501,28 +799,49 @@ def run_traced_node(
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
         interrupted = "interrupt" in type(sys.exc_info()[1]).__name__.lower()
         status = "interrupted" if interrupted else "failed"
-        attrs = {
+        attrs: dict[str, Any] = {
             "latency_ms": latency_ms,
             "prompt_tokens": accumulator.prompt_tokens,
             "completion_tokens": accumulator.completion_tokens,
             "total_tokens": accumulator.prompt_tokens + accumulator.completion_tokens,
             "cost_eur": round(accumulator.cost_eur, 8),
+            "cache_hits": accumulator.cache_hits,
+            "fallback_count": accumulator.fallback_count,
             "status": status,
             **identity,
         }
+        if resolved_subgraph:
+            attrs["subgraph"] = resolved_subgraph
+        if resolved_role:
+            attrs["role"] = resolved_role
+        if accumulator.fallback_reasons:
+            attrs["fallback_reason"] = "; ".join(accumulator.fallback_reasons)
         _safe_set_attributes(span, attrs)
         if invocation is not None:
-            invocation.prompt_tokens += accumulator.prompt_tokens
-            invocation.completion_tokens += accumulator.completion_tokens
-            invocation.input_cost_eur += accumulator.input_cost_eur
-            invocation.output_cost_eur += accumulator.output_cost_eur
-            invocation.cost_eur += accumulator.cost_eur
-            invocation.nodes_executed += 1
-            if interrupted:
-                invocation.outcome = "interrupted"
+            with invocation.lock:
+                invocation.prompt_tokens += accumulator.prompt_tokens
+                invocation.completion_tokens += accumulator.completion_tokens
+                invocation.input_cost_eur += accumulator.input_cost_eur
+                invocation.output_cost_eur += accumulator.output_cost_eur
+                invocation.cost_eur += accumulator.cost_eur
+                invocation.llm_calls += accumulator.llm_calls
+                invocation.cache_hits += accumulator.cache_hits
+                invocation.fallback_count += accumulator.fallback_count
+                for reason in accumulator.fallback_reasons:
+                    if reason not in invocation.fallback_reasons:
+                        invocation.fallback_reasons.append(reason)
+                invocation.nodes_executed += 1
+                if interrupted:
+                    invocation.outcome = "interrupted"
+            if resolved_subgraph:
+                _record_subgraph_node(
+                    invocation, resolved_subgraph, resolved_role, accumulator, identity
+                )
             _refresh_invocation_root(invocation)
             _update_trace_context(invocation)
         _ACTIVE_USAGE.reset(usage_token)
+        _ACTIVE_SUBGRAPH.reset(subgraph_token)
+        _ACTIVE_ROLE.reset(role_token)
         if span_cm is not None:
             with suppress(Exception):
                 if interrupted:
@@ -536,6 +855,16 @@ def run_traced_node(
     merged: dict[str, Any] = dict(state)
     if isinstance(result, Mapping):
         merged.update(result)
+    result_fallback, result_fallback_reason = _extract_result_fallback(
+        node_name, result
+    )
+    if result_fallback and accumulator.fallback_count == 0:
+        accumulator.fallback_count += 1
+        if (
+            result_fallback_reason
+            and result_fallback_reason not in accumulator.fallback_reasons
+        ):
+            accumulator.fallback_reasons.append(result_fallback_reason)
     status = "completed"
     log = result.get("execution_log") if isinstance(result, Mapping) else None
     if isinstance(log, Sequence) and not isinstance(log, str | bytes):
@@ -554,39 +883,66 @@ def run_traced_node(
         "completion_tokens": accumulator.completion_tokens,
         "total_tokens": accumulator.prompt_tokens + accumulator.completion_tokens,
         "cost_eur": round(accumulator.cost_eur, 8),
+        "llm_calls": accumulator.llm_calls,
+        "cache_hits": accumulator.cache_hits,
+        "fallback_count": accumulator.fallback_count,
+        "fallback_used": accumulator.fallback_count > 0,
         "unlock_roi_eur": roi,
         "status": status,
     }
+    if resolved_subgraph:
+        attrs["subgraph"] = resolved_subgraph
+    if resolved_role:
+        attrs["role"] = resolved_role
+    if accumulator.fallback_reasons:
+        attrs["fallback_reason"] = "; ".join(accumulator.fallback_reasons)
     _safe_set_attributes(span, attrs)
     with suppress(Exception):
         if span is not None:
             span.set_outputs(
                 {
                     "node": node_name,
+                    "subgraph": resolved_subgraph,
+                    "role": resolved_role,
                     "status": status,
                     "updated_keys": sorted(str(key) for key in result)
                     if isinstance(result, Mapping)
                     else [],
                     "latency_ms": latency_ms,
                     "cost_eur": round(accumulator.cost_eur, 8),
+                    "cache_hits": accumulator.cache_hits,
+                    "fallback_count": accumulator.fallback_count,
                     "unlock_roi_eur": roi,
                 }
             )
     if invocation is not None:
-        for key, value in _state_identity(merged).items():
-            if value:
-                setattr(invocation, key, value)
-        invocation.prompt_tokens += accumulator.prompt_tokens
-        invocation.completion_tokens += accumulator.completion_tokens
-        invocation.input_cost_eur += accumulator.input_cost_eur
-        invocation.output_cost_eur += accumulator.output_cost_eur
-        invocation.cost_eur += accumulator.cost_eur
-        invocation.nodes_executed += 1
-        if roi > invocation.unlock_roi_eur:
-            invocation.unlock_roi_eur = roi
+        with invocation.lock:
+            for key, value in _state_identity(merged).items():
+                if value:
+                    setattr(invocation, key, value)
+            invocation.prompt_tokens += accumulator.prompt_tokens
+            invocation.completion_tokens += accumulator.completion_tokens
+            invocation.input_cost_eur += accumulator.input_cost_eur
+            invocation.output_cost_eur += accumulator.output_cost_eur
+            invocation.cost_eur += accumulator.cost_eur
+            invocation.llm_calls += accumulator.llm_calls
+            invocation.cache_hits += accumulator.cache_hits
+            invocation.fallback_count += accumulator.fallback_count
+            for reason in accumulator.fallback_reasons:
+                if reason not in invocation.fallback_reasons:
+                    invocation.fallback_reasons.append(reason)
+            invocation.nodes_executed += 1
+            if roi > invocation.unlock_roi_eur:
+                invocation.unlock_roi_eur = roi
+        if resolved_subgraph:
+            _record_subgraph_node(
+                invocation, resolved_subgraph, resolved_role, accumulator, identity
+            )
         _refresh_invocation_root(invocation)
         _update_trace_context(invocation)
     _ACTIVE_USAGE.reset(usage_token)
+    _ACTIVE_SUBGRAPH.reset(subgraph_token)
+    _ACTIVE_ROLE.reset(role_token)
     if span_cm is not None:
         with suppress(Exception):
             span_cm.__exit__(None, None, None)
@@ -653,6 +1009,7 @@ def _trace_graph_invocation(
     try:
         yield invocation
     finally:
+        _close_subgraph_spans(invocation)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
         invocation.outcome = invocation.outcome or "ok"
         _safe_set_attributes(
@@ -719,9 +1076,15 @@ def _identity_from_state_values(values: Any) -> dict[str, str]:
 class TracedGraph:
     """Duck-typed proxy adding an MLflow root span around graph invocations."""
 
-    def __init__(self, graph: CompiledStateGraph[Any, Any, Any, Any]) -> None:
+    def __init__(
+        self,
+        graph: CompiledStateGraph[Any, Any, Any, Any],
+        *,
+        run_context_factory: Callable[[], Any] | None = None,
+    ) -> None:
         """Wrap a compiled LangGraph while preserving its full public surface."""
         self._graph = graph
+        self._run_context_factory = run_context_factory
 
     def _invoke_with_trace(
         self,
@@ -731,13 +1094,21 @@ class TracedGraph:
         identity: Mapping[str, str],
         kwargs: Mapping[str, Any],
     ) -> Any:
-        with _trace_graph_invocation(
-            incident_id=identity.get("incident_id", ""),
-            thread_id=identity.get("thread_id", ""),
-            branch_id=identity.get("branch_id", ""),
-            parent_branch_id=identity.get("parent_branch_id", ""),
-            branch_kind=identity.get("branch_kind", "baseline"),
-        ) as invocation:
+        run_cm = (
+            self._run_context_factory()
+            if self._run_context_factory is not None
+            else nullcontext()
+        )
+        with (
+            run_cm,
+            _trace_graph_invocation(
+                incident_id=identity.get("incident_id", ""),
+                thread_id=identity.get("thread_id", ""),
+                branch_id=identity.get("branch_id", ""),
+                parent_branch_id=identity.get("parent_branch_id", ""),
+                branch_kind=identity.get("branch_kind", "baseline"),
+            ) as invocation,
+        ):
             result = method(payload, config, **kwargs)
             if invocation is not None:
                 interrupted = isinstance(result, Mapping) and "__interrupt__" in result
@@ -798,13 +1169,21 @@ class TracedGraph:
     ) -> Any:
         """Async invoke inside an MLflow incident/branch root span."""
         identity = await self._async_identity(input, config)
-        with _trace_graph_invocation(
-            incident_id=identity.get("incident_id", ""),
-            thread_id=identity.get("thread_id", ""),
-            branch_id=identity.get("branch_id", ""),
-            parent_branch_id=identity.get("parent_branch_id", ""),
-            branch_kind=identity.get("branch_kind", "baseline"),
-        ) as invocation:
+        run_cm = (
+            self._run_context_factory()
+            if self._run_context_factory is not None
+            else nullcontext()
+        )
+        with (
+            run_cm,
+            _trace_graph_invocation(
+                incident_id=identity.get("incident_id", ""),
+                thread_id=identity.get("thread_id", ""),
+                branch_id=identity.get("branch_id", ""),
+                parent_branch_id=identity.get("parent_branch_id", ""),
+                branch_kind=identity.get("branch_kind", "baseline"),
+            ) as invocation,
+        ):
             result = await self._graph.ainvoke(input, config, **kwargs)
             if invocation is not None:
                 interrupted = isinstance(result, Mapping) and "__interrupt__" in result
@@ -817,7 +1196,12 @@ class TracedGraph:
 
 
 __all__ = [
+    "COGNITIVE_ROLES",
+    "DETERMINISTIC_NODES",
     "EXPERIMENT_NAME",
+    "ROLE_FOR_NODE",
+    "SUBGRAPH_FOR_NODE",
+    "SUBGRAPH_NAMES",
     "TracedGraph",
     "compute_unlock_roi_eur",
     "configure_mlflow_tracing",

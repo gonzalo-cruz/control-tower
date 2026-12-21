@@ -149,6 +149,14 @@ class Settings(BaseSettings):
     typesafe_api_key: SecretStr | None = None
     admin_api_key: SecretStr | None = None
 
+    # LLM Budget Guard & content-addressed cache (D24).
+    llm_disabled: bool = False
+    llm_max_calls_per_run: int = Field(default=6, ge=0, le=1000)
+    llm_max_cost_per_run_eur: float = Field(default=0.05, ge=0.0, le=100.0)
+    llm_daily_budget_eur: float = Field(default=1.0, ge=0.0, le=1000.0)
+    llm_cache_enabled: bool = True
+    llm_cache_dir: Path = Path("data/cache/llm")
+
     # Explicit DATABASE_URL is authoritative; when empty, the DSN is derived
     # from POSTGRES_* below so live mode validates and consumers use one value.
     database_url: str = ""
@@ -214,21 +222,54 @@ class Settings(BaseSettings):
             return value.strip().rstrip("/")
         return value
 
-    @field_validator("delta_root", mode="before")
+    @field_validator("delta_root", "llm_cache_dir", mode="before")
     @classmethod
-    def _require_delta_root(cls, value: Any) -> Any:
+    def _require_path_default(cls, value: Any, info: ValidationInfo) -> Any:
+        default = (
+            Path("data/cache/llm")
+            if info.field_name == "llm_cache_dir"
+            else Path("data/delta")
+        )
         if value is None or (isinstance(value, str) and not value.strip()):
-            return Path("data/delta")
+            return default
         if isinstance(value, str):
             return Path(value.strip()).expanduser()
         if isinstance(value, Path):
             return value.expanduser()
         return value
 
-    @field_validator("delta_root", mode="after")
+    @field_validator("delta_root", "llm_cache_dir", mode="after")
     @classmethod
-    def _expand_delta_root(cls, value: Path) -> Path:
+    def _expand_path_fields(cls, value: Path) -> Path:
         return value.expanduser()
+
+    @field_validator("llm_disabled", "llm_cache_enabled", mode="before")
+    @classmethod
+    def _blank_bool_uses_default(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return info.field_name == "llm_cache_enabled"
+        return value
+
+    @field_validator("llm_max_calls_per_run", mode="before")
+    @classmethod
+    def _blank_max_calls_uses_default(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 6
+        return value
+
+    @field_validator("llm_max_cost_per_run_eur", mode="before")
+    @classmethod
+    def _blank_max_cost_uses_default(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 0.05
+        return value
+
+    @field_validator("llm_daily_budget_eur", mode="before")
+    @classmethod
+    def _blank_daily_budget_uses_default(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 1.0
+        return value
 
     @field_validator("database_url", mode="before")
     @classmethod

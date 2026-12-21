@@ -46,6 +46,7 @@ from control_tower.graph import (
     ControlTowerState,
     FakeLLM,
     GraphDependencies,
+    LLMBudgetPolicy,
     LLMError,
     OpenAICompatibleLLM,
     TimeTravelError,
@@ -1179,6 +1180,7 @@ def test_mlflow_tracing_hierarchy_branches_tokens_cost_and_roi(
     deps = GraphDependencies(
         warehouse_path=e2e_env["warehouse_path"],
         llm=llm,
+        budget_policy=LLMBudgetPolicy(app_mode="live", cache_enabled=False),
         rag_conn=e2e_env["rag_conn"],
         pdf_dir=e2e_env["corpus_dir"],
         arbitrage_config=WaiverArbitrageConfig(max_re_solves=3),

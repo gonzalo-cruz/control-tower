@@ -113,7 +113,10 @@ def _is_evidence_join_snapshot(
     """Identify the checkpoint written right after ``evidence_join``."""
     next_nodes = tuple(snapshot.next or ())
     values = snapshot.values if isinstance(snapshot.values, Mapping) else {}
-    if not (bool(values.get("evidence_joined")) and "constraint_parser" in next_nodes):
+    if not (
+        bool(values.get("evidence_joined"))
+        and ("constraint_parser" in next_nodes or "decision_graph" in next_nodes)
+    ):
         return False
     if preferred_branch_id is None:
         return True

@@ -747,6 +747,7 @@ class ApiRuntime:
             DeterministicDecisionEngine,
             resolve_decision_engine,
         )
+        from control_tower.graph.llm import LLMBudgetPolicy
 
         decision_engine = (
             DeterministicDecisionEngine()
@@ -756,6 +757,8 @@ class ApiRuntime:
         return GraphDependencies(
             warehouse_path=self.warehouse_path,
             llm=self.llm,
+            legal_llm=self.llm if self.settings.app_mode == "live" else None,
+            budget_policy=LLMBudgetPolicy.from_settings(self.settings),
             decision_engine=decision_engine,
             pdf_dir=self.pdf_dir,
             database_url=self.database_url,
