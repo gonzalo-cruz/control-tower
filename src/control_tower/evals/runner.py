@@ -1195,8 +1195,35 @@ def run_eval(
     """Run the full eval harness and return a serializable :class:`EvalReport`."""
     started = time.perf_counter()
     resolved_settings = settings if settings is not None else Settings()
-    if split not in {"dev", "golden"}:
+    if split not in {"dev", "golden", "events_dev"}:
         raise ValueError(f"Unsupported eval split: {split!r}")
+    if split == "events_dev":
+        from control_tower.evals.events_dev import run_events_dev_eval
+
+        events_report = run_events_dev_eval(
+            seed=seed,
+            limit=limit,
+            settings=resolved_settings,
+        )
+        events_markdown = render_markdown(events_report)
+        if write_outputs:
+            _write_outputs(events_report, events_markdown, output_dir)
+        if log_mlflow:
+            run_id, experiment_name = _log_to_mlflow(
+                events_report, events_markdown, resolved_settings
+            )
+            if run_id is not None:
+                events_report = events_report.model_copy(
+                    update={
+                        "mlflow_run_id": run_id,
+                        "mlflow_experiment": experiment_name,
+                        "mlflow_tracking_uri": resolved_settings.mlflow_tracking_uri,
+                    }
+                )
+                events_markdown = render_markdown(events_report)
+                if write_outputs:
+                    _write_outputs(events_report, events_markdown, output_dir)
+        return events_report
     split_name = cast(Literal["dev", "golden"], split)
     full_dataset = generate_dataset(seed=seed)
     dataset = generate_dataset(seed=seed, split=split_name)
@@ -1673,9 +1700,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--split",
-        choices=("dev", "golden"),
+        choices=("dev", "golden", "events_dev"),
         default="dev",
-        help="Evaluation split to run (default: dev).",
+        help="Evaluation split to run (default: dev; events_dev is v2 isolated).",
     )
     parser.add_argument(
         "--ablation",

@@ -14,6 +14,11 @@ from control_tower.domain.events import (
     DEFAULT_SEED,
     EventType,
 )
+from control_tower.domain.models import (
+    OperatorConstraint,
+    ParetoFrontierResult,
+    SolutionPlan,
+)
 from control_tower.domain.risk import (
     DEFAULT_MONTE_CARLO_SCENARIOS,
     MAX_MONTE_CARLO_SCENARIOS,
@@ -21,6 +26,8 @@ from control_tower.domain.risk import (
     RiskEnvelope,
     RiskScenarioMetrics,
 )
+from control_tower.domain.sensitivity import IISConflict, SensitivityReport
+from control_tower.domain.what_if import WhatIfConstraintKind, WhatIfDsl
 from control_tower.evals.metrics import AblationRow, MetricResult
 from control_tower.graph.time_travel import BranchRecord
 from control_tower.lakehouse.health import (
@@ -248,6 +255,84 @@ class TimeTravelRequest(BaseModel):
                 "structured_unlock_action or inherit_nl_constraints=True"
             )
         return self.model_copy(update={"pending_nl_constraints": nl_items})
+
+
+class WhatIfConstraintInput(BaseModel):
+    """One structured restriction supplied by the What-If constraint editor."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: WhatIfConstraintKind
+    target_id: str = Field(min_length=1, max_length=128)
+    nl_text: str = Field(default="", max_length=500)
+
+    @field_validator("target_id", "nl_text")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        return value.strip()
+
+
+class WhatIfRequest(BaseModel):
+    """Multi-restriction What-If request (NL command and/or editor items)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    nl_command: str | None = Field(default=None, max_length=4000)
+    nl_text: str | None = Field(default=None, max_length=4000)
+    pending_nl_constraints: tuple[str, ...] = ()
+    constraints: tuple[WhatIfConstraintInput, ...] = ()
+    thread_id: str | None = Field(default=None, min_length=1, max_length=128)
+    branch_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("thread_id", "branch_id")
+    @classmethod
+    def _strip_optional_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("identifier must not be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _require_any_input(self) -> WhatIfRequest:
+        nl_items = [
+            item.strip()
+            for item in (
+                self.nl_command or "",
+                self.nl_text or "",
+                *self.pending_nl_constraints,
+            )
+            if item and item.strip()
+        ]
+        if not nl_items and not self.constraints:
+            raise ValueError(
+                "what-if requires nl_command, nl_text, pending_nl_constraints "
+                "or structured constraints"
+            )
+        return self
+
+
+class WhatIfResponse(BaseModel):
+    """Deterministic What-If DSL parse + OR-Tools frontier/IIS result."""
+
+    model_config = _FROZEN
+
+    incident_id: str
+    thread_id: str | None = None
+    branch_id: str | None = None
+    dsl: WhatIfDsl
+    operator_constraints: tuple[OperatorConstraint, ...] = ()
+    warnings: tuple[str, ...] = ()
+    requires_review: bool = False
+    status: str
+    feasible: bool
+    selected_plan: SolutionPlan | None = None
+    pareto_frontier: ParetoFrontierResult
+    sensitivity_report: SensitivityReport | None = None
+    iis: IISConflict | None = None
+    cost_eur: float = Field(default=0.0, ge=0.0)
+    deterministic: bool = True
 
 
 class IncidentSummary(BaseModel):
@@ -666,4 +751,7 @@ __all__ = [
     "WatchdogRejectRequest",
     "WatchdogScanRequest",
     "WatchdogScanResult",
+    "WhatIfConstraintInput",
+    "WhatIfRequest",
+    "WhatIfResponse",
 ]
