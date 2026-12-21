@@ -26,6 +26,7 @@ data/raw/
 data/delta/
 data/contracts/
 data/duckdb/
+data/contracts/
 data/outputs/
 data/evals/
 data/cache/
