@@ -24,6 +24,7 @@ from control_tower.domain.events import (
     generate_events,
 )
 from control_tower.evals.chaos_models import ChaosReport
+from control_tower.lakehouse.delta_io import DeltaVersionError
 from control_tower.lakehouse.event_ingest import (
     SimEventIngestReport,
     ingest_sim_events,
@@ -627,7 +628,7 @@ def stream_sim_events(
     if payload.persist:
         try:
             report = ingest_sim_events(runtime.settings.delta_bronze_dir, events)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, DeltaVersionError) as exc:
             raise HTTPException(
                 status_code=503,
                 detail=f"Simulation event ingestion failed: {exc}",

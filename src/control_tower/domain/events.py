@@ -541,8 +541,8 @@ def compute_telemetry_proof_sha256(payload: Mapping[str, object]) -> str:
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
-def _derive_stream_digest(seed: int, scenario: str, event_rate: float) -> str:
-    """Derive the deterministic stream secret from ``(seed, scenario, rate)``."""
+def _derive_prng_digest(seed: int, scenario: str, event_rate: float) -> str:
+    """Derive the deterministic PRNG stream secret from ``(seed, scenario, rate)``."""
     normalized_scenario = scenario.strip()
     if not normalized_scenario:
         raise ValueError("scenario must not be blank")
@@ -561,13 +561,45 @@ def _derive_stream_digest(seed: int, scenario: str, event_rate: float) -> str:
 
 
 def derive_stream_seed(seed: int, scenario: str, event_rate: float) -> int:
-    """Return the 64-bit PRNG seed derived from the stream identity."""
+    """Return the 64-bit PRNG seed derived from ``(seed, scenario, event_rate)``."""
     return int.from_bytes(
         hashlib.sha256(
-            _derive_stream_digest(seed, scenario, event_rate).encode("utf-8")
+            _derive_prng_digest(seed, scenario, event_rate).encode("utf-8")
         ).digest()[:8],
         "big",
     )
+
+
+def _topology_sha256(topology: EventTopology) -> str:
+    """Return the canonical digest of the topology used for event binding."""
+    payload = topology.model_dump(mode="json")
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _derive_stream_digest(
+    seed: int,
+    scenario: str,
+    event_rate: float,
+    *,
+    horizon_hours: int,
+    reference_time: datetime,
+    topology: EventTopology,
+) -> str:
+    """Derive a payload-unique stream id from every generation input."""
+    normalized_reference = (
+        reference_time.replace(tzinfo=UTC)
+        if reference_time.tzinfo is None
+        else reference_time.astimezone(UTC)
+    )
+    material = canonical_json(
+        {
+            "prng": _derive_prng_digest(seed, scenario, event_rate),
+            "horizon_hours": int(horizon_hours),
+            "reference_time": normalized_reference.isoformat(),
+            "topology_sha256": _topology_sha256(topology),
+        }
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def event_count_for(event_rate: float, horizon_hours: int) -> int:
@@ -1323,6 +1355,7 @@ class _DraftPlan:
     horizon_hours: int
     reference_time: datetime
     topology: EventTopology
+    stream_digest: str
 
 
 class StochasticEventEngine:
@@ -1344,12 +1377,19 @@ class StochasticEventEngine:
             raise ValueError("scenario must not be blank")
         if horizon_hours < 1 or horizon_hours > MAX_HORIZON_HOURS:
             raise ValueError(f"horizon_hours must be between 1 and {MAX_HORIZON_HOURS}")
-        # Validate seed/rate early through the stream digest derivation.
-        _derive_stream_digest(seed, normalized_scenario, event_rate)
         normalized_reference = (
             reference_time.replace(tzinfo=UTC)
             if reference_time.tzinfo is None
             else reference_time.astimezone(UTC)
+        )
+        resolved_topology = topology if topology is not None else DEFAULT_TOPOLOGY
+        stream_digest = _derive_stream_digest(
+            seed,
+            normalized_scenario,
+            event_rate,
+            horizon_hours=horizon_hours,
+            reference_time=normalized_reference,
+            topology=resolved_topology,
         )
         self._plan = _DraftPlan(
             seed=int(seed),
@@ -1357,22 +1397,19 @@ class StochasticEventEngine:
             event_rate=float(event_rate),
             horizon_hours=int(horizon_hours),
             reference_time=normalized_reference,
-            topology=topology if topology is not None else DEFAULT_TOPOLOGY,
+            topology=resolved_topology,
+            stream_digest=stream_digest,
         )
 
     @property
     def stream_id(self) -> str:
         """Return the deterministic stream identifier for these inputs."""
-        digest = _derive_stream_digest(
-            self._plan.seed, self._plan.scenario, self._plan.event_rate
-        )
-        return f"sim-{digest[:12]}"
+        return f"sim-{self._plan.stream_digest[:12]}"
 
     def generate(self) -> tuple[StochasticEvent, ...]:
         """Generate the deterministic event batch ordered by occurrence."""
         plan = self._plan
-        digest = _derive_stream_digest(plan.seed, plan.scenario, plan.event_rate)
-        stream_id = f"sim-{digest[:12]}"
+        stream_id = f"sim-{plan.stream_digest[:12]}"
         rng = DeterministicPRNG(
             derive_stream_seed(plan.seed, plan.scenario, plan.event_rate)
         )

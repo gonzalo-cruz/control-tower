@@ -20,7 +20,7 @@ from control_tower.domain.events import (
     generate_events,
     verify_event_telemetry_proof,
 )
-from control_tower.lakehouse.delta_io import read_table_version
+from control_tower.lakehouse.delta_io import DeltaVersionError, read_table_version
 from control_tower.lakehouse.event_ingest import (
     SIM_EVENTS_BRONZE_TABLE,
     read_sim_events,
@@ -146,6 +146,27 @@ def test_sim_events_sse_is_deterministic_and_ingests_delta_bronze(
     assert (table_path / "_delta_log" / f"{1:020d}.json").is_file()
     assert len(read_sim_events(bronze_dir, version=0)) == 10
     assert len(read_sim_events(bronze_dir, version=1)) == 20
+    assert len(read_sim_events(bronze_dir, stream_id=stream_id)) == 10
+    assert len(read_sim_events(bronze_dir, stream_id=next_summary["stream_id"])) == 10
+
+    # A horizon change alters payloads, so it must also alter stream/event ids.
+    horizon_batch = {
+        "seed": 202701,
+        "scenario": "events-dev",
+        "event_rate": 1.0,
+        "horizon_hours": 24,
+    }
+    horizon_response = client.post("/sim/events", json=horizon_batch)
+    assert horizon_response.status_code == 200
+    horizon_frames = _parse_sse(horizon_response.text)
+    horizon_summary = horizon_frames[-1]["data"]
+    assert horizon_summary["stream_id"] != stream_id
+    assert horizon_summary["bronze_version"] == 2
+    assert horizon_summary["rows_written"] == 3
+    all_stored = read_sim_events(bronze_dir)
+    assert len(all_stored) == 23
+    assert len({event.event_id for event in all_stored}) == 23
+    assert len(read_sim_events(bronze_dir, stream_id=horizon_summary["stream_id"])) == 3
 
 
 def test_sim_events_validation_and_stream_only_mode(
@@ -176,3 +197,24 @@ def test_sim_events_validation_and_stream_only_mode(
     assert summary["bronze_version"] is None
     assert summary["rows_written"] == 0
     assert not sim_events_table_path(settings.delta_bronze_dir).exists()
+
+
+def test_sim_events_ingestion_version_conflict_maps_to_503(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _settings = _make_client(tmp_path)
+
+    def _conflict(*_args: Any, **_kwargs: Any) -> None:
+        raise DeltaVersionError("simulated concurrent Bronze commit")
+
+    monkeypatch.setattr(
+        "control_tower.api.routes.ingest_sim_events",
+        _conflict,
+    )
+    response = client.post(
+        "/sim/events",
+        json={"seed": 202701, "scenario": "events-dev", "event_rate": 1.0},
+    )
+    assert response.status_code == 503
+    assert "Simulation event ingestion failed" in response.json()["detail"]

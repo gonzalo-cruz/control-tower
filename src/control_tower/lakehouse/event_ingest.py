@@ -5,6 +5,11 @@ Simulation events from :mod:`control_tower.domain.events` are persisted under
 ``_delta_log`` commits. Each POST to ``/sim/events`` appends one immutable
 commit whose rows preserve the canonical event JSON, legal trigger, severity
 curve, cascades and verifiable telemetry proof hash (V20-01).
+
+The table is append-only and may accumulate multiple streams. The row dedup
+key is ``event_id`` (built from the payload-unique ``stream_id`` covering all
+generation inputs) or equivalently ``(stream_id, sequence)``; callers can pass
+``stream_id`` to :func:`read_sim_events` to isolate one stream.
 """
 
 from __future__ import annotations
@@ -190,18 +195,31 @@ def read_sim_events(
     bronze_dir: Path,
     *,
     version: int | None = None,
+    stream_id: str | None = None,
     table_name: str = SIM_EVENTS_BRONZE_TABLE,
 ) -> tuple[StochasticEvent, ...]:
-    """Read validated stochastic events from Bronze at a version or latest."""
+    """Read validated stochastic events from Bronze at a version or latest.
+
+    Args:
+        bronze_dir: Bronze Delta root containing ``sim_events_raw``.
+        version: Optional Delta version for Time Travel (defaults to latest).
+        stream_id: Optional exact stream filter; omit to read every stream in
+            the append-only table. Dedup on ``event_id`` or
+            ``(stream_id, sequence)``.
+        table_name: Override for tests or alternate Bronze table names.
+    """
     table_path = sim_events_table_path(bronze_dir, table_name=table_name)
     if not (table_path / "_delta_log").is_dir():
         return ()
     table = read_table_version(table_path, version=version)
     raw_payloads = table.column("payload_json").to_pylist()
-    return tuple(
+    events = tuple(
         StochasticEvent.model_validate(json.loads(str(payload)))
         for payload in raw_payloads
     )
+    if stream_id is None:
+        return events
+    return tuple(event for event in events if event.stream_id == stream_id)
 
 
 def latest_sim_events_version(

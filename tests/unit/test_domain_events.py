@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 
 import pytest
 
@@ -32,7 +33,7 @@ EXPECTED_TAXONOMY = (
     "WAREHOUSE_FAULT",
     "CUSTOMS_INSPECTION",
 )
-EXPECTED_S1_DIGEST = "66a5b89b01fdbb7edca1bc519143f6a1b93741295c7b81d1320743688c1976ca"
+EXPECTED_S1_DIGEST = "1e507a45eb19d84102ef667c09e658f79afa3c4878e771031870ff369c6617a0"
 PRIMARY_CASCADES = {
     EventType.PORT_STRIKE: EventType.CARRIER_CAPACITY_DROP,
     EventType.CORRIDOR_CLOSURE_DGT: EventType.CARRIER_CAPACITY_DROP,
@@ -181,3 +182,35 @@ def test_prng_stream_derivation_and_rate_scaling() -> None:
         event_count_for(1.0, 0)
     with pytest.raises(ValueError):
         generate_events(202701, "   ", 1.0)
+
+
+def test_event_ids_are_unique_across_all_generation_inputs() -> None:
+    base = generate_events(202701, "events-dev", 1.0)
+    base_ids = {event.event_id for event in base}
+    base_stream = base[0].stream_id
+    variants = (
+        generate_events(202701, "events-dev", 1.0, horizon_hours=24),
+        generate_events(
+            202701,
+            "events-dev",
+            1.0,
+            reference_time=DEFAULT_BASE_TIME + timedelta(hours=1),
+        ),
+        generate_events(
+            202701,
+            "events-dev",
+            1.0,
+            topology=DEFAULT_TOPOLOGY.model_copy(
+                update={"sku_ids": DEFAULT_TOPOLOGY.sku_ids[:-1]}
+            ),
+        ),
+    )
+    for variant in variants:
+        assert variant[0].stream_id != base_stream
+        assert base_ids.isdisjoint({event.event_id for event in variant})
+
+    repeated = generate_events(202701, "events-dev", 1.0)
+    assert [event.event_id for event in repeated] == [event.event_id for event in base]
+    assert [event.model_dump_json() for event in repeated] == [
+        event.model_dump_json() for event in base
+    ]
