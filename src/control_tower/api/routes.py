@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
-from typing import Annotated, Literal
+import re
+from collections.abc import AsyncIterator, Callable, Mapping
+from typing import Annotated, Any, Literal
 
+import psycopg
 from fastapi import (
     APIRouter,
     Body,
@@ -18,6 +20,7 @@ from fastapi import (
 from fastapi import Path as PathParam
 from fastapi.responses import Response, StreamingResponse
 
+from control_tower.domain.explainability import WhyThisPlanReport
 from control_tower.evals.chaos_models import ChaosReport
 from control_tower.lakehouse.health import (
     FeedFreshnessReport,
@@ -53,6 +56,8 @@ from .schemas import (
     SplitFilter,
     ThreadStateResponse,
     TimeTravelRequest,
+    WhatIfRequest,
+    WhatIfResponse,
 )
 from .security import require_admin_key
 
@@ -421,6 +426,157 @@ async def thread_state(
         )
     except LookupError as exc:
         raise _not_found(str(exc)) from exc
+
+
+# --- What-If NL DSL, Why-this-plan & signed Post-mortem PDF ---------------
+@router.post("/incidents/{incident_id}/what-if", response_model=WhatIfResponse)
+async def what_if(
+    request: Request,
+    incident_id: str,
+    body: WhatIfRequest,
+) -> WhatIfResponse:
+    """Parse multi-restriction NL/DSL and solve the OR-Tools problem/IIS."""
+    runtime = _runtime(request)
+    state: Mapping[str, Any] | None = None
+    try:
+        runtime.get_incident(incident_id)
+        if body.thread_id is not None and not runtime.replay.session_exists(
+            body.thread_id
+        ):
+            from .streaming import inspect_thread_state
+
+            try:
+                view = await inspect_thread_state(
+                    runtime,
+                    body.thread_id,
+                    branch_id=body.branch_id,
+                    expected_incident_id=incident_id,
+                )
+            except LookupError as exc:
+                raise _not_found(str(exc)) from exc
+            state = view.state
+        return runtime.what_if(incident_id, body, state=state)
+    except KeyError as exc:
+        raise _not_found(str(exc)) from exc
+    except LookupError as exc:
+        raise _not_found(str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/incidents/{incident_id}/why-this-plan",
+    response_model=WhyThisPlanReport,
+)
+async def why_this_plan(
+    request: Request,
+    incident_id: str,
+    thread_id: Annotated[str | None, Query()] = None,
+    branch_id: Annotated[str | None, Query()] = None,
+) -> WhyThisPlanReport:
+    """Return discarded alternatives and marginal cost of active constraints."""
+    runtime = _runtime(request)
+    try:
+        runtime.get_incident(incident_id)
+        if thread_id is not None and runtime.replay.session_exists(thread_id):
+            return runtime.why_this_plan(
+                incident_id,
+                thread_id=thread_id,
+                branch_id=branch_id,
+            )
+        state: dict[str, Any] | None = None
+        branches: tuple[Any, ...] = ()
+        if thread_id is not None:
+            from .streaming import inspect_thread_state
+
+            try:
+                view = await inspect_thread_state(
+                    runtime,
+                    thread_id,
+                    branch_id=branch_id,
+                    expected_incident_id=incident_id,
+                )
+            except LookupError as exc:
+                raise _not_found(str(exc)) from exc
+            state = view.state
+            branches = view.branches
+        return runtime.why_this_plan(
+            incident_id,
+            thread_id=thread_id,
+            branch_id=branch_id,
+            state=state,
+            branches=branches,
+        )
+    except KeyError as exc:
+        raise _not_found(str(exc)) from exc
+    except LookupError as exc:
+        raise _not_found(str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/incidents/{incident_id}/post-mortem/{thread_id}")
+async def post_mortem_pdf(
+    request: Request,
+    incident_id: str,
+    thread_id: str,
+    branch_id: Annotated[str | None, Query()] = None,
+) -> Response:
+    """Export a deterministic ReportLab Post-mortem PDF signed from the ledger."""
+    runtime = _runtime(request)
+    state: dict[str, Any] | None = None
+    branches: tuple[Any, ...] = ()
+    try:
+        runtime.get_incident(incident_id)
+        if not runtime.replay.session_exists(thread_id):
+            from .streaming import inspect_thread_state
+
+            try:
+                view = await inspect_thread_state(
+                    runtime,
+                    thread_id,
+                    branch_id=branch_id,
+                    expected_incident_id=incident_id,
+                )
+                state = view.state
+                branches = view.branches
+            except LookupError:
+                state = None
+        try:
+            bundle = runtime.post_mortem_pdf(
+                incident_id,
+                thread_id,
+                branch_id=branch_id,
+                state=state,
+                branches=branches,
+            )
+        except LookupError as exc:
+            raise _not_found(str(exc)) from exc
+        except psycopg.Error as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Execution ledger unavailable: {exc}",
+            ) from exc
+    except KeyError as exc:
+        raise _not_found(str(exc)) from exc
+    safe_thread = re.sub(r"[^A-Za-z0-9._-]", "_", thread_id)
+    safe_incident = re.sub(r"[^A-Za-z0-9._-]", "_", incident_id)
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Disposition": (
+            f'attachment; filename="post-mortem-{safe_incident}-{safe_thread}.pdf"'
+        ),
+        "X-Postmortem-SHA256": bundle.pdf_sha256,
+        "X-Postmortem-Signature": bundle.signature,
+        "X-Postmortem-Content-SHA256": bundle.content_sha256,
+        "X-Postmortem-Ledger-Signature": bundle.ledger_signature,
+        "X-Postmortem-Cost-EUR": "0.00",
+    }
+    return Response(
+        content=bundle.pdf_bytes,
+        media_type="application/pdf",
+        headers=headers,
+    )
 
 
 # --- Network ----------------------------------------------------------------

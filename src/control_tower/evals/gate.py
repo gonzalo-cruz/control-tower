@@ -20,6 +20,13 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from control_tower.evals.events_dev_metrics import (
+    EVENTS_DEV_METRIC_NAMES,
+    EVENTS_DEV_THRESHOLDS,
+    EVENTS_DEV_TOTAL,
+    EventsDevOutcome,
+    compute_events_dev_metrics,
+)
 from control_tower.evals.metrics import (
     EvalReport,
     MetricResult,
@@ -516,6 +523,8 @@ def evaluate_eval_report(
         )
     except ValidationError as exc:
         return _invalid_check("eval:report_schema", str(exc))
+    if report.split == "events_dev":
+        return evaluate_events_dev_report(report)
 
     checks: list[GateCheck] = [
         GateCheck(
@@ -554,6 +563,112 @@ def evaluate_eval_report(
     computed = compute_metrics(report.incident_outcomes)
     metrics = {metric.name: metric for metric in computed}
     checks.extend(_eval_metric_checks(metrics))
+    return _build_report(checks)
+
+
+def evaluate_events_dev_report(
+    payload: Mapping[str, Any] | EvalReport,
+) -> GateReport:
+    """Evaluate the isolated v2.0 ``events_dev`` report against its thresholds.
+
+    Metrics are recomputed from ``metadata.event_outcomes`` (never trusting
+    serialized ``passed`` flags) and the split must remain isolated from golden.
+    """
+    try:
+        report = (
+            payload
+            if isinstance(payload, EvalReport)
+            else EvalReport.model_validate(payload)
+        )
+    except ValidationError as exc:
+        return _invalid_check("events_dev:report_schema", str(exc))
+    raw_outcomes = report.metadata.get("event_outcomes")
+    if not isinstance(raw_outcomes, list):
+        return _invalid_check(
+            "events_dev:event_outcomes",
+            "metadata.event_outcomes must be a list",
+        )
+    try:
+        outcomes = tuple(
+            EventsDevOutcome.model_validate(item)
+            for item in raw_outcomes
+            if isinstance(item, Mapping)
+        )
+    except ValidationError as exc:
+        return _invalid_check("events_dev:event_outcomes_schema", str(exc))
+    if len(outcomes) != len(raw_outcomes):
+        return _invalid_check(
+            "events_dev:event_outcomes_schema",
+            "every event outcome must be a JSON object",
+        )
+    checks: list[GateCheck] = [
+        GateCheck(
+            name="events_dev:split",
+            passed=report.split == "events_dev",
+            observed=report.split,
+            threshold="events_dev",
+        ),
+        GateCheck(
+            name="events_dev:count",
+            passed=(
+                report.incidents_total == EVENTS_DEV_TOTAL
+                and report.incidents_evaluated == EVENTS_DEV_TOTAL
+                and len(outcomes) == EVENTS_DEV_TOTAL
+            ),
+            observed=(
+                f"total={report.incidents_total}, "
+                f"evaluated={report.incidents_evaluated}, "
+                f"outcomes={len(outcomes)}"
+            ),
+            threshold=f"== {EVENTS_DEV_TOTAL} isolated events",
+        ),
+        GateCheck(
+            name="events_dev:golden_isolation",
+            passed=(
+                report.metadata.get("source_split") == "dev"
+                and report.metadata.get("golden_split_isolated") is True
+                and report.metadata.get("golden_incidents_used") == 0
+            ),
+            observed=(
+                f"source_split={report.metadata.get('source_split')}, "
+                "golden_split_isolated="
+                f"{report.metadata.get('golden_split_isolated')}, "
+                f"golden_incidents_used="
+                f"{report.metadata.get('golden_incidents_used')}"
+            ),
+            threshold="source_split=dev & 0 golden incidents used",
+        ),
+    ]
+    if not outcomes:
+        checks.append(
+            GateCheck(
+                name="events_dev:outcomes",
+                passed=False,
+                observed="0 outcomes",
+                threshold="> 0 outcomes",
+            )
+        )
+        return _build_report(checks)
+    computed = compute_events_dev_metrics(outcomes)
+    computed_names = tuple(metric.name for metric in computed)
+    checks.append(
+        GateCheck(
+            name="events_dev:metric_names",
+            passed=computed_names == EVENTS_DEV_METRIC_NAMES,
+            observed=",".join(computed_names),
+            threshold=",".join(EVENTS_DEV_METRIC_NAMES),
+        )
+    )
+    for metric in computed:
+        threshold = EVENTS_DEV_THRESHOLDS[metric.name]
+        checks.append(
+            GateCheck(
+                name=f"events_dev:{metric.name}",
+                passed=metric.passed,
+                observed=f"{metric.value:g} {metric.unit}",
+                threshold=threshold,
+            )
+        )
     return _build_report(checks)
 
 
@@ -641,8 +756,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval-report",
         type=Path,
-        default=DEFAULT_EVAL_REPORT,
+        default=None,
         help=f"Path to eval_<split>.json (default: {DEFAULT_EVAL_REPORT}).",
+    )
+    parser.add_argument(
+        "--events-dev-report",
+        type=Path,
+        default=None,
+        help="Optional v2.0 events_dev eval JSON report to gate.",
     )
     parser.add_argument(
         "--chaos-report",
@@ -665,12 +786,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     reports: list[GateReport] = []
-    try:
-        eval_payload = _load_json_report(args.eval_report)
-    except (OSError, ValueError) as exc:
-        logger.error("Could not read eval report %s: %s", args.eval_report, exc)
-        return 1
-    reports.append(evaluate_eval_report(eval_payload))
+    eval_path = args.eval_report
+    if eval_path is None and args.events_dev_report is None:
+        eval_path = DEFAULT_EVAL_REPORT
+    if eval_path is not None:
+        try:
+            eval_payload = _load_json_report(eval_path)
+        except (OSError, ValueError) as exc:
+            logger.error("Could not read eval report %s: %s", eval_path, exc)
+            return 1
+        reports.append(evaluate_eval_report(eval_payload))
+    if args.events_dev_report is not None:
+        try:
+            events_payload = _load_json_report(args.events_dev_report)
+        except (OSError, ValueError) as exc:
+            logger.error(
+                "Could not read events_dev report %s: %s",
+                args.events_dev_report,
+                exc,
+            )
+            return 1
+        reports.append(evaluate_events_dev_report(events_payload))
     if args.chaos_report is not None:
         try:
             chaos_payload = _load_json_report(args.chaos_report)

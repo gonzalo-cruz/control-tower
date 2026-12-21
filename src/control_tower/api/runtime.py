@@ -23,9 +23,24 @@ import psycopg
 
 from control_tower.config import Settings
 from control_tower.db.postgres import apply_migrations, connect
+from control_tower.domain.explainability import (
+    WhyThisPlanReport,
+    build_why_this_plan,
+)
 from control_tower.domain.force_majeure import (
     DEFAULT_WAVE_THRESHOLD_M,
     DEFAULT_WIND_GUST_THRESHOLD_KMH,
+)
+from control_tower.domain.models import (
+    ParetoFrontierResult,
+    SolutionPlan,
+    SolverProblem,
+)
+from control_tower.domain.sensitivity import SensitivityReport
+from control_tower.domain.what_if import (
+    WhatIfConstraint,
+    merge_what_if_dsl,
+    validate_what_if_dsl,
 )
 from control_tower.evals.chaos_models import ChaosReport
 from control_tower.evals.metrics import AblationRow, EvalReport, MetricResult
@@ -41,6 +56,10 @@ from control_tower.graph.nodes.dry_run_diff import (
 )
 from control_tower.graph.nodes.waiver_arbitrage import WaiverArbitrageConfig
 from control_tower.graph.state import ControlTowerState
+from control_tower.graph.what_if import (
+    network_context_for_problem,
+    parse_what_if_nl,
+)
 from control_tower.lakehouse.health import (
     LakehouseHealthReport,
     build_delta_health_report,
@@ -53,6 +72,15 @@ from control_tower.rag.render_page import (
     RenderedPage,
     normalized_bbox_to_pixels,
     render_page,
+)
+from control_tower.reporting.post_mortem import (
+    PostMortemBranch,
+    PostMortemCitation,
+    PostMortemContent,
+    PostMortemLedgerEntry,
+    PostMortemPdfBundle,
+    PostMortemTelemetryProof,
+    build_post_mortem_pdf,
 )
 from control_tower.synthetic.generator import (
     BASE_TIME,
@@ -97,6 +125,8 @@ from .schemas import (
     NodeWeatherView,
     OsrmRouteView,
     SplitFilter,
+    WhatIfRequest,
+    WhatIfResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -961,6 +991,401 @@ class ApiRuntime:
             mutations=self._plan_mutations(state_map, connection=connection),
             legal_notice=legal_notice,
         )
+
+    # --- What-If NL DSL + Why-this-plan explainability (D22, D25) --------
+    def _base_problem(self, incident: IncidentSpec) -> SolverProblem:
+        from control_tower.evals.runner import build_incident_problem
+
+        return build_incident_problem(self.dataset, incident)
+
+    def _resolve_state(
+        self,
+        incident_id: str,
+        thread_id: str | None,
+        branch_id: str | None,
+        *,
+        state: Mapping[str, Any] | None = None,
+        branches: Sequence[Any] = (),
+    ) -> tuple[dict[str, Any] | None, tuple[Any, ...], str | None]:
+        if state is not None:
+            state_map = dict(state)
+            resolved_branch = branch_id
+            if resolved_branch is None:
+                raw_branch = state_map.get("branch_id")
+                resolved_branch = str(raw_branch) if raw_branch else None
+            return state_map, tuple(branches), resolved_branch
+        if thread_id is not None and self.replay.session_exists(thread_id):
+            view = self.replay.inspect_thread_state(
+                thread_id,
+                branch_id=branch_id,
+                expected_incident_id=incident_id,
+            )
+            return dict(view.state), tuple(view.branches), view.branch_id
+        return None, tuple(branches), branch_id
+
+    def what_if(
+        self,
+        incident_id: str,
+        request: WhatIfRequest,
+        *,
+        state: Mapping[str, Any] | None = None,
+    ) -> WhatIfResponse:
+        """Parse multi-restriction NL/DSL and solve the effective MILP problem."""
+        started = time.perf_counter()
+        incident = self.get_incident(incident_id)
+        problem = self._base_problem(incident)
+        resolved_branch = request.branch_id
+        state_map: Mapping[str, Any] | None = state
+        if (
+            state_map is None
+            and request.thread_id is not None
+            and (self.replay.session_exists(request.thread_id))
+        ):
+            view = self.replay.inspect_thread_state(
+                request.thread_id,
+                branch_id=request.branch_id,
+                expected_incident_id=incident_id,
+            )
+            state_map = view.state
+            resolved_branch = view.branch_id
+        if isinstance(state_map, Mapping):
+            raw_branch = state_map.get("branch_id")
+            if resolved_branch is None and raw_branch:
+                resolved_branch = str(raw_branch)
+            raw_problem = state_map.get("base_solver_problem") or state_map.get(
+                "solver_problem"
+            )
+            if isinstance(raw_problem, Mapping):
+                problem = SolverProblem.model_validate(raw_problem)
+        nl_items = [
+            item.strip()
+            for item in (
+                request.nl_command,
+                request.nl_text,
+                *request.pending_nl_constraints,
+            )
+            if item and item.strip()
+        ]
+        nl_dsl = (
+            parse_what_if_nl(
+                nl_items,
+                network_context=network_context_for_problem(problem),
+                incident_id=incident_id,
+            )
+            if nl_items
+            else None
+        )
+        structured = tuple(
+            WhatIfConstraint(
+                kind=item.kind,
+                target_id=item.target_id,
+                nl_text=item.nl_text,
+            )
+            for item in request.constraints
+        )
+        dsl = merge_what_if_dsl(
+            nl_dsl=nl_dsl,
+            structured_constraints=structured,
+            raw_text="; ".join(nl_items) if nl_items else None,
+        )
+        validate_what_if_dsl(dsl, problem)
+        effective = dsl.apply_to_problem(problem)
+        frontier, sensitivity, selected = self.replay.solve_problem(effective)
+        feasible = frontier.status in {"OPTIMAL", "FEASIBLE"}
+        iis = sensitivity.iis if not feasible and sensitivity is not None else None
+        return WhatIfResponse(
+            incident_id=incident_id,
+            thread_id=request.thread_id,
+            branch_id=resolved_branch,
+            dsl=dsl,
+            operator_constraints=effective.operator_constraints,
+            warnings=dsl.warnings,
+            requires_review=dsl.requires_review,
+            status=frontier.status,
+            feasible=feasible,
+            selected_plan=selected,
+            pareto_frontier=frontier,
+            sensitivity_report=sensitivity,
+            iis=iis,
+            solve_time_ms=round((time.perf_counter() - started) * 1000.0, 2),
+            cost_eur=0.0,
+            deterministic=True,
+        )
+
+    def why_this_plan(
+        self,
+        incident_id: str,
+        *,
+        thread_id: str | None = None,
+        branch_id: str | None = None,
+        state: Mapping[str, Any] | None = None,
+        branches: Sequence[Any] = (),
+    ) -> WhyThisPlanReport:
+        """Return discarded alternatives and marginal constraint costs."""
+        incident = self.get_incident(incident_id)
+        state_map, _records, resolved_branch = self._resolve_state(
+            incident_id,
+            thread_id,
+            branch_id,
+            state=state,
+            branches=branches,
+        )
+        problem: SolverProblem | None = None
+        frontier: ParetoFrontierResult | None = None
+        selected: SolutionPlan | None = None
+        sensitivity: SensitivityReport | None = None
+        if isinstance(state_map, Mapping):
+            raw_problem = state_map.get("solver_problem") or state_map.get(
+                "base_solver_problem"
+            )
+            if isinstance(raw_problem, Mapping):
+                problem = SolverProblem.model_validate(raw_problem)
+            raw_frontier = state_map.get("pareto_frontier")
+            if isinstance(raw_frontier, Mapping):
+                frontier = ParetoFrontierResult.model_validate(raw_frontier)
+            raw_selected = state_map.get("selected_plan") or state_map.get("plan")
+            if isinstance(raw_selected, Mapping):
+                selected = SolutionPlan.model_validate(raw_selected)
+            raw_sensitivity = state_map.get("sensitivity_report")
+            if isinstance(raw_sensitivity, Mapping):
+                sensitivity = SensitivityReport.model_validate(raw_sensitivity)
+        if problem is None:
+            problem = self._base_problem(incident)
+        if frontier is None:
+            frontier, sensitivity, selected = self.replay.solve_problem(problem)
+        elif selected is None and frontier.plans:
+            for anchor in ("PROTECT_VIP", "MIN_COST", "MIN_DELAY", "MIN_CARBON"):
+                match = next(
+                    (plan for plan in frontier.plans if plan.anchor == anchor),
+                    None,
+                )
+                if match is not None:
+                    selected = match
+                    break
+            if selected is None:
+                selected = frontier.plans[0]
+        return build_why_this_plan(
+            problem,
+            frontier,
+            selected,
+            sensitivity=sensitivity,
+            branch_id=resolved_branch,
+        )
+
+    # --- Deterministic signed Post-mortem PDF (D23, D25) ------------------
+    def _ledger_entries(
+        self,
+        incident_id: str,
+        thread_id: str,
+        branch_id: str | None,
+    ) -> tuple[PostMortemLedgerEntry, ...]:
+        columns = (
+            "idempotency_key, incident_id, thread_id, branch_id, selected_plan, "
+            "diff_sha256, legal_notice_sha256, rows_affected, executed_by, "
+            "executed_at"
+        )
+        with connect(self.database_url) as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    f"SELECT {columns} FROM erp.execution_ledger "  # noqa: S608
+                    "WHERE incident_id = %s AND thread_id = %s AND branch_id = %s "
+                    "ORDER BY executed_at, idempotency_key",
+                    (incident_id, thread_id, branch_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {columns} FROM erp.execution_ledger "  # noqa: S608
+                    "WHERE incident_id = %s AND thread_id = %s "
+                    "ORDER BY executed_at, idempotency_key",
+                    (incident_id, thread_id),
+                ).fetchall()
+        entries = tuple(
+            PostMortemLedgerEntry(
+                idempotency_key=str(row[0]),
+                incident_id=str(row[1]),
+                thread_id=str(row[2]),
+                branch_id=str(row[3]),
+                selected_plan=str(row[4]),
+                diff_sha256=str(row[5]),
+                legal_notice_sha256=str(row[6]),
+                rows_affected=int(row[7]),
+                executed_by=str(row[8]),
+                executed_at=row[9],
+            )
+            for row in rows
+        )
+        if not entries:
+            raise LookupError(
+                f"No execution ledger receipt for incident={incident_id!r}, "
+                f"thread={thread_id!r}, branch={branch_id!r}"
+            )
+        return entries
+
+    @staticmethod
+    def _collect_postmortem_citations(
+        state_map: Mapping[str, Any] | None,
+    ) -> tuple[PostMortemCitation, ...]:
+        if not isinstance(state_map, Mapping):
+            return ()
+        raw_candidates: list[Mapping[str, Any]] = []
+        legal = state_map.get("legal_notice_packet")
+        if isinstance(legal, Mapping):
+            legal_citations = legal.get("citations")
+            if isinstance(legal_citations, Sequence) and not isinstance(
+                legal_citations, str | bytes
+            ):
+                raw_candidates.extend(
+                    item for item in legal_citations if isinstance(item, Mapping)
+                )
+        contracts = state_map.get("contracts_rag")
+        if isinstance(contracts, Mapping):
+            clauses = contracts.get("clauses")
+            if isinstance(clauses, Sequence) and not isinstance(clauses, str | bytes):
+                raw_candidates.extend(
+                    item for item in clauses if isinstance(item, Mapping)
+                )
+        moves = state_map.get("unlock_moves")
+        if isinstance(moves, Sequence) and not isinstance(moves, str | bytes):
+            raw_candidates.extend(item for item in moves if isinstance(item, Mapping))
+        citations: list[PostMortemCitation] = []
+        seen: set[tuple[str, str, int, str]] = set()
+        for item in raw_candidates:
+            pdf_id = item.get("pdf_id")
+            clause_id = item.get("clause_id")
+            page_number = item.get("page_number")
+            quote = item.get("verbatim_quote")
+            if (
+                not isinstance(pdf_id, str)
+                or not isinstance(clause_id, str)
+                or not isinstance(page_number, int)
+                or not isinstance(quote, str)
+                or not quote.strip()
+            ):
+                continue
+            key = (pdf_id, clause_id, page_number, quote)
+            if key in seen:
+                continue
+            seen.add(key)
+            raw_bbox = item.get("bbox_json")
+            bbox: tuple[float, float, float, float] | None = None
+            if isinstance(raw_bbox, Sequence) and not isinstance(raw_bbox, str):
+                values = tuple(float(value) for value in raw_bbox)
+                if len(values) == 4:
+                    bbox = (values[0], values[1], values[2], values[3])
+            citations.append(
+                PostMortemCitation(
+                    pdf_id=pdf_id,
+                    clause_id=clause_id,
+                    page_number=page_number,
+                    verbatim_quote=quote,
+                    bbox_json=bbox,
+                )
+            )
+        return tuple(citations)
+
+    @staticmethod
+    def _collect_postmortem_proofs(
+        state_map: Mapping[str, Any] | None,
+    ) -> tuple[PostMortemTelemetryProof, ...]:
+        if not isinstance(state_map, Mapping):
+            return ()
+        raw_proofs = state_map.get("telemetry_proofs")
+        if not isinstance(raw_proofs, Sequence) or isinstance(raw_proofs, str | bytes):
+            return ()
+        proofs: list[PostMortemTelemetryProof] = []
+        seen: set[tuple[str, str]] = set()
+        for item in raw_proofs:
+            if not isinstance(item, Mapping):
+                continue
+            feed = item.get("feed")
+            sha256 = item.get("sha256")
+            if not isinstance(feed, str) or not isinstance(sha256, str):
+                continue
+            key = (feed, sha256)
+            if key in seen:
+                continue
+            seen.add(key)
+            proofs.append(PostMortemTelemetryProof(feed=feed, sha256=sha256))
+        return tuple(proofs)
+
+    @staticmethod
+    def _branch_views(branches: Sequence[Any]) -> tuple[PostMortemBranch, ...]:
+        def _field(item: Any, name: str, default: Any = None) -> Any:
+            if isinstance(item, Mapping):
+                return item.get(name, default)
+            return getattr(item, name, default)
+
+        views: list[PostMortemBranch] = []
+        for item in branches:
+            branch_id = _field(item, "branch_id")
+            if not isinstance(branch_id, str) or not branch_id:
+                continue
+            views.append(
+                PostMortemBranch(
+                    branch_id=branch_id,
+                    parent_branch_id=_field(item, "parent_branch_id"),
+                    branch_kind=str(_field(item, "branch_kind", "") or ""),
+                    status=_field(item, "status"),
+                    total_cost_eur=_field(item, "total_cost_eur"),
+                    total_delay_hours=_field(item, "total_delay_hours"),
+                    total_co2_t=_field(item, "total_co2_t"),
+                    sql_executions=int(_field(item, "sql_executions", 0) or 0),
+                    rag_executions=int(_field(item, "rag_executions", 0) or 0),
+                )
+            )
+        return tuple(views)
+
+    def post_mortem_pdf(
+        self,
+        incident_id: str,
+        thread_id: str,
+        *,
+        branch_id: str | None = None,
+        state: Mapping[str, Any] | None = None,
+        branches: Sequence[Any] = (),
+    ) -> PostMortemPdfBundle:
+        """Build a deterministic signed Post-mortem PDF from ledger hashes."""
+        self.get_incident(incident_id)
+        ledger_entries = self._ledger_entries(incident_id, thread_id, branch_id)
+        resolved_branch = branch_id or ledger_entries[-1].branch_id
+        try:
+            state_map, branch_records, _ = self._resolve_state(
+                incident_id,
+                thread_id,
+                resolved_branch,
+                state=state,
+                branches=branches,
+            )
+        except LookupError:
+            state_map, branch_records = None, ()
+        citations = self._collect_postmortem_citations(state_map)
+        proofs = self._collect_postmortem_proofs(state_map)
+        plan_metrics: dict[str, Any] = {}
+        decision: dict[str, Any] = {}
+        if isinstance(state_map, Mapping):
+            selected_plan = state_map.get("selected_plan") or state_map.get("plan")
+            if isinstance(selected_plan, Mapping):
+                raw_metrics = selected_plan.get("metrics")
+                if isinstance(raw_metrics, Mapping):
+                    plan_metrics = dict(raw_metrics)
+            raw_decision = state_map.get("hitl_decision")
+            if isinstance(raw_decision, Mapping):
+                decision = dict(raw_decision)
+        content = PostMortemContent(
+            incident_id=incident_id,
+            thread_id=thread_id,
+            branch_id=resolved_branch,
+            selected_plan=ledger_entries[-1].selected_plan,
+            ledger_entries=ledger_entries,
+            branches=self._branch_views(branch_records),
+            citations=citations,
+            telemetry_proofs=proofs,
+            plan_metrics=plan_metrics,
+            decision=decision,
+            deterministic=True,
+            cost_eur=0.0,
+        )
+        return build_post_mortem_pdf(content)
 
 
 __all__ = [

@@ -187,3 +187,25 @@ Split summary: `dev` = 23 `OPTIMAL` + 7 `INFEASIBLE`, 4/4 solver-verified
 - 6/6 scenarios PASS (`data/outputs/chaos_report.json`; CH-01..CH-06 covered in
   F3-03 and enforced by `uv run gate --eval-report data/evals/eval_dev.json
   --chaos-report data/outputs/chaos_report.json`).
+
+### 7.6 Isolated v2.0 `events_dev` Split (30 deterministic seeded events)
+
+`uv run eval --split events_dev --no-mlflow` generates 30 deterministic events
+from the `dev` split only (`source_split=dev`, `golden_incidents_used=0`, never
+reads `golden`), wraps the closed 10-type event taxonomy over the 30 dev
+scenarios, and scores six v2.0 metrics:
+
+| Metric | Threshold |
+|---|---|
+| `event_detection_rate` | `>= 95%` |
+| `recommendation_acceptance_rate` | `>= 95%` |
+| `p90_calibration_coverage` | `>= 80%` |
+| `fork_p95_latency_ms` | `< 300 ms` |
+| `zero_recompute_rate` | `== 100%` |
+| `llm_cost_eur_per_event` | `== 0.0 EUR/event` |
+
+Artifacts: `data/evals/eval_events_dev.{json,md}`. Gate:
+`uv run gate --events-dev-report data/evals/eval_events_dev.json` (or pass the
+report to `--eval-report`, which auto-detects `split=events_dev`) recomputes all
+metrics from `metadata.event_outcomes` and fails closed if any event outcome is
+regressed or golden isolation is broken.

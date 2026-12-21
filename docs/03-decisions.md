@@ -185,3 +185,12 @@ Append-only log of engineering decisions. Each entry records what was decided, w
 - **Why:** Closes the FDE storytelling gap (Discovery -> Architecture -> Verifiable ROI -> 3-stage Rollout) while keeping `golden` uncontaminated and cutting low-ROI extras (`Policy Lab`, `Scenario Studio` builder, branch comments).
 - **Rejected:** Tuning or extending v1 `golden`; exposing MLflow publicly; building separate Policy Lab / Scenario Studio simulators.
 - **Revisit if:** A v2 frozen benchmark is needed before public launch; generate an immutable `events_golden` (15 unseen seeds) run once at `GT-09`.
+
+### D27 — What-If NL Multi-Restriction DSL, Why-This-Plan Explainability & Signed Post-Mortem Export
+- **Decision:** Expose three deterministic `€0.00` v2.0 explainability surfaces on the FastAPI runtime:
+  1. `POST /incidents/{incident_id}/what-if`: NL (compound Spanish/English `ni`/`y`/`and`) and/or structured editor constraints are parsed into the frozen `domain/what_if.py` Pydantic DSL (`ban_node` / `ban_edge` / `ban_mode`), merged into `SolverProblem.operator_constraints`, solved by OR-Tools, and returned with `ParetoFrontierResult` + `SensitivityReport` (exact IIS via `domain/sensitivity.py` when `INFEASIBLE`).
+  2. `GET /incidents/{incident_id}/why-this-plan`: deterministic `domain/explainability.py` report with discarded Pareto alternatives (3-axis deltas + reason) and counterfactual marginal EUR/delay/Scope 3 cost of each active operator/ADR/rail-min-lot/weather constraint (or whether relaxing it restores feasibility).
+  3. `GET /incidents/{incident_id}/post-mortem/{thread_id}`: ReportLab (`invariant=1`) PDF built from `erp.execution_ledger` hashes, citations, telemetry proofs and branch lineage; `content_sha256` + canonical `ledger_signature` feed a SHA-256 signature embedded in the PDF text and `X-Postmortem-*` headers, re-verifiable via `verify_post_mortem_pdf`.
+- **Why:** Completes the D22/D25 explainability loop without LLM arithmetic, makes every constraint's cost auditable, and turns the execution ledger into a deterministic, tamper-evident post-mortem artifact.
+- **Rejected:** LLM-generated explanations or PDF numbers; unsigned PDFs; mutating ERP/checkpoint state from What-If or Why-this-plan.
+- **Revisit if:** Explainability latency exceeds the interactive UI budget on 18–20 hub topologies; cache counterfactual re-solves per problem hash.
