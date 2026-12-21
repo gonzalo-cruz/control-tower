@@ -29,9 +29,11 @@ CORS_EXPOSE_HEADERS = (
     "X-Contract-Width-Pt",
     "X-Contract-Width-Px",
     "X-PDF-SHA256",
+    "X-Fork-Branch-Id",
     "X-RateLimit-Limit",
     "X-RateLimit-Remaining",
     "X-RateLimit-Reset",
+    "X-Recommendation-Id",
 )
 
 

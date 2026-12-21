@@ -24,6 +24,7 @@ EXPECTED_MIGRATIONS = [
     "001_erp_schema.sql",
     "002_rag_pgvector.sql",
     "003_audit.sql",
+    "004_watchdog.sql",
 ]
 
 
@@ -61,7 +62,7 @@ def test_sql_files_are_independently_idempotent(db_url: str) -> None:
     with connect(db_url, autocommit=True) as conn:
         rows = conn.execute(
             "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_schema IN ('erp', 'rag', 'audit')"
+            "WHERE table_schema IN ('erp', 'rag', 'audit', 'watchdog')"
         ).fetchall()
         tables = {(str(row[0]), str(row[1])) for row in rows}
 
@@ -75,6 +76,9 @@ def test_sql_files_are_independently_idempotent(db_url: str) -> None:
         ("rag", "contract_chunks"),
         ("audit", "events"),
         ("audit", "hitl_decisions"),
+        ("watchdog", "ewma_state"),
+        ("watchdog", "queue_items"),
+        ("watchdog", "recommendations"),
     } <= tables
 
 

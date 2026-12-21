@@ -1265,6 +1265,31 @@ class ReplayEngine:
         """Return a matching replay trace if present."""
         return self.traces.get(incident_id, scenario_code)
 
+    def trace_evidence_state(self, trace: ReplayTrace) -> dict[str, Any]:
+        """Rehydrate downstream solver evidence from recorded SSE events.
+
+        Watchdog recommendations read this read-only evidence snapshot to build
+        typed cards without executing SQL/RAG or touching the database.
+        """
+        state = copy.deepcopy(dict(trace.meta.state))
+        _apply_recorded_events_to_state(state, trace)
+        for record in reversed(trace.events):
+            if record.event != "unlock_moves_ready":
+                continue
+            raw_moves = record.data.get("unlock_moves")
+            if isinstance(raw_moves, Sequence) and not isinstance(
+                raw_moves, str | bytes
+            ):
+                moves = [
+                    copy.deepcopy(dict(item))
+                    for item in raw_moves
+                    if isinstance(item, Mapping)
+                ]
+                state["unlock_moves"] = moves
+                state["available_unlocks"] = copy.deepcopy(moves)
+            break
+        return state
+
     def list_traces(self) -> tuple[ReplayTrace, ...]:
         """Return all indexed replay traces."""
         return self.traces.all()
