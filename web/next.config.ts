@@ -5,10 +5,6 @@ const nextConfig: NextConfig = {
   images: {
     unoptimized: true,
   },
-  experimental: {
-    webpackMemoryOptimizations: true,
-    cpus: 1,
-  },
   webpack: (config) => {
     // Avoid webpack re-parsing prebuilt giant emscripten/WASM-adjacent bundles pulled by @deck.gl/geo-layers
     config.module = config.module ?? {};

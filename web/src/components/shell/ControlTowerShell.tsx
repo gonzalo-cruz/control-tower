@@ -271,14 +271,7 @@ export function ControlTowerShell() {
     null,
   );
   const [unlockMoves, setUnlockMoves] = useState<UnlockMoveInput[]>([]);
-  const [appliedUnlock, setAppliedUnlock] = useState<UnlockMoveSummary | null>(
-    null,
-  );
-  const [appliedUnlockIds, setAppliedUnlockIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
   const [pendingUnlockId, setPendingUnlockId] = useState<string | null>(null);
-  const pendingUnlockMoveRef = useRef<UnlockMoveSummary | null>(null);
   const [lastForkMeta, setLastForkMeta] = useState<ForkReceiptMeta | null>(null);
   const [pendingHitl, setPendingHitl] = useState<HitlInterruptPayload | null>(
     null,
@@ -341,23 +334,42 @@ export function ControlTowerShell() {
     [unlockMoves],
   );
 
+  const paretoBranchSnapshot = displayedBranchSnapshot ?? v1BranchSnapshot;
+
   const paretoPoints = useMemo(
-    () => displayedBranchSnapshot?.paretoPoints ?? v1BranchSnapshot?.paretoPoints ?? [],
-    [displayedBranchSnapshot, v1BranchSnapshot],
+    () => paretoBranchSnapshot?.paretoPoints ?? [],
+    [paretoBranchSnapshot],
   );
 
   const activePlan = useMemo(() => {
-    const snap = displayedBranchSnapshot ?? v1BranchSnapshot;
-    if (!snap) {
+    if (!paretoBranchSnapshot) {
       return null;
     }
-    const chosenId = selectedPlanByBranch[snap.branchId] ?? snap.selectedPlanId;
+    const chosenId =
+      selectedPlanByBranch[paretoBranchSnapshot.branchId] ??
+      paretoBranchSnapshot.selectedPlanId;
     return (
-      snap.paretoPoints.find((pt) => pt.plan_id === chosenId) ??
-      snap.paretoPoints[0] ??
+      paretoBranchSnapshot.paretoPoints.find((pt) => pt.plan_id === chosenId) ??
+      paretoBranchSnapshot.paretoPoints[0] ??
       null
     );
-  }, [displayedBranchSnapshot, selectedPlanByBranch, v1BranchSnapshot]);
+  }, [paretoBranchSnapshot, selectedPlanByBranch]);
+
+  /* Derive applied waivers exclusively from backend wire truth (event.applied_waiver_ids) */
+  const appliedUnlockIds = useMemo<ReadonlySet<string>>(
+    () => new Set(paretoBranchSnapshot?.appliedWaiverIds ?? []),
+    [paretoBranchSnapshot?.appliedWaiverIds],
+  );
+
+  const appliedUnlock = useMemo<UnlockMoveSummary | null>(() => {
+    if (appliedUnlockIds.size === 0) {
+      return null;
+    }
+    return (
+      normalizedUnlockMoves.find((move) => appliedUnlockIds.has(move.waiver_id)) ??
+      null
+    );
+  }, [appliedUnlockIds, normalizedUnlockMoves]);
 
   /* Hovering a Pareto SVG node or ledger row morphs the 2.5D Iberian map live */
   const displayedMapPlan = useMemo(() => {
@@ -654,15 +666,6 @@ export function ControlTowerShell() {
 
         setHoveredPlanId(null);
         setSensitivityReport(event.sensitivity ?? null);
-        const pendingUnlock = pendingUnlockMoveRef.current;
-        if (isForkBranch && pendingUnlock) {
-          setAppliedUnlock(pendingUnlock);
-          setAppliedUnlockIds(new Set([pendingUnlock.waiver_id]));
-          pendingUnlockMoveRef.current = null;
-        } else if (!isForkBranch) {
-          setAppliedUnlock(null);
-          setAppliedUnlockIds(new Set());
-        }
         setPendingUnlockId(null);
         if (measuredLatencyMs !== null) {
           setLastForkMeta((prev) =>
@@ -695,7 +698,7 @@ export function ControlTowerShell() {
                 ? event.exposure_at_risk_eur
                 : null,
             appliedWaiverSavingsEur:
-              isForkBranch && (appliedWaivers.length > 0 || pending?.branchKind === "unlock_move")
+              isForkBranch && appliedWaivers.length > 0
                 ? (pending?.expectedWaiverSavingsEur ??
                   existing?.appliedWaiverSavingsEur ??
                   0)
@@ -802,10 +805,6 @@ export function ControlTowerShell() {
               : 0,
           latencyMs: measuredMs,
         });
-        if (event.branch_kind !== "unlock_move" && !pendingUnlockMoveRef.current) {
-          setAppliedUnlock(null);
-          setAppliedUnlockIds(new Set());
-        }
         if (pendingMeta) {
           pendingForkMetaRef.current = {
             ...pendingMeta,
@@ -902,10 +901,7 @@ export function ControlTowerShell() {
     setSensitivityReport(null);
     setGhostBranch(null);
     setUnlockMoves([]);
-    setAppliedUnlock(null);
-    setAppliedUnlockIds(new Set());
     setPendingUnlockId(null);
-    pendingUnlockMoveRef.current = null;
     setLastForkMeta(null);
     setPendingHitl(null);
     setErpReceipt(null);
@@ -1152,7 +1148,7 @@ export function ControlTowerShell() {
       setNlError(null);
       if (paretoPoints.length > 0) {
         setGhostBranch({
-          branchId: activeBranchId,
+          branchId: paretoBranchSnapshot?.branchId ?? activeBranchId,
           points: paretoPoints,
           selectedPlanId: activePlan?.plan_id ?? null,
           appliedReliefEur,
@@ -1167,27 +1163,7 @@ export function ControlTowerShell() {
       const normalizedMove = options.unlockMove
         ? normalizeUnlockMoveForPareto(options.unlockMove)
         : null;
-      if (normalizedMove) {
-        pendingUnlockMoveRef.current = normalizedMove;
-        setPendingUnlockId(normalizedMove.waiver_id);
-      } else {
-        const lower = (options.nlConstraint ?? "").toLowerCase();
-        const matchedUnlock =
-          normalizedUnlockMoves.find((move) => {
-            const hasClause =
-              move.clause_id &&
-              move.clause_id !== "—" &&
-              lower.includes(move.clause_id.toLowerCase());
-            const mentionsUnlock =
-              lower.includes("fuerza mayor") ||
-              lower.includes("force majeure") ||
-              lower.includes("waiver") ||
-              lower.includes("charter");
-            return Boolean(hasClause && mentionsUnlock);
-          }) ?? null;
-        pendingUnlockMoveRef.current = matchedUnlock;
-        setPendingUnlockId(matchedUnlock?.waiver_id ?? null);
-      }
+      setPendingUnlockId(normalizedMove ? normalizedMove.waiver_id : null);
 
       const parentId = options.parentBranchId ?? "v1";
       pendingForkMetaRef.current = {
@@ -1217,7 +1193,6 @@ export function ControlTowerShell() {
         onEvent: handleSseEvent,
         onError: (err) => {
           pendingForkMetaRef.current = null;
-          pendingUnlockMoveRef.current = null;
           setPendingUnlockId(null);
           setStreamState("error");
           setStreamError(err.message);
@@ -1236,7 +1211,7 @@ export function ControlTowerShell() {
       adminApiKey,
       appliedReliefEur,
       handleSseEvent,
-      normalizedUnlockMoves,
+      paretoBranchSnapshot?.branchId,
       paretoPoints,
       runtimeMode,
       selectedScenario.incidentId,
@@ -1658,7 +1633,7 @@ export function ControlTowerShell() {
                     streamError={streamError}
                     onRetry={launchScenarioStream}
                     activeBranchId={
-                      displayedBranchSnapshot?.branchId ?? activeBranchId
+                      paretoBranchSnapshot?.branchId ?? activeBranchId
                     }
                     paretoStatus={activeBranchStatus}
                     paretoPoints={paretoPoints}
@@ -1762,7 +1737,7 @@ export function ControlTowerShell() {
                 streamState === "connecting" || streamState === "streaming"
               }
               activeBranchId={
-                displayedBranchSnapshot?.branchId ?? activeBranchId
+                paretoBranchSnapshot?.branchId ?? activeBranchId
               }
               lastForkMeta={lastForkMeta}
             />
