@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Annotated, Literal
 
 from fastapi import (
@@ -18,7 +18,16 @@ from fastapi import (
 from fastapi import Path as PathParam
 from fastapi.responses import Response, StreamingResponse
 
+from control_tower.domain.events import (
+    StochasticEvent,
+    compute_events_sha256,
+    generate_events,
+)
 from control_tower.evals.chaos_models import ChaosReport
+from control_tower.lakehouse.event_ingest import (
+    SimEventIngestReport,
+    ingest_sim_events,
+)
 from control_tower.lakehouse.health import (
     FeedFreshnessReport,
     LakehouseHealthReport,
@@ -50,6 +59,8 @@ from .schemas import (
     NetworkResponse,
     NetworkTelemetryResponse,
     RunIncidentRequest,
+    SimEventBatchSummary,
+    SimEventsRequest,
     SplitFilter,
     ThreadStateResponse,
     TimeTravelRequest,
@@ -570,6 +581,75 @@ def contract_page_png(
         content=rendered.png_path.read_bytes(),
         media_type="image/png",
         headers=headers,
+    )
+
+
+# --- Stochastic event simulation -------------------------------------------
+async def _sim_events_stream(
+    events: Sequence[StochasticEvent],
+    summary: SimEventBatchSummary,
+) -> AsyncIterator[str]:
+    """Serialize one deterministic event batch as typed SSE frames."""
+    for event in events:
+        yield (
+            f"id: {event.stream_id}:{event.sequence}\n"
+            f"event: sim_event\n"
+            f"data: {event.model_dump_json()}\n\n"
+        )
+    yield (
+        f"id: {summary.stream_id}:{summary.event_count + 1}\n"
+        f"event: sim_completed\n"
+        f"data: {summary.model_dump_json()}\n\n"
+    )
+
+
+@router.post("/sim/events")
+def stream_sim_events(
+    request: Request,
+    body: Annotated[SimEventsRequest | None, Body()] = None,
+) -> StreamingResponse:
+    """Generate deterministic events, ingest to Delta Bronze and stream SSE.
+
+    The stream emits one ``sim_event`` frame per :class:`StochasticEvent`
+    followed by a terminal ``sim_completed`` summary frame. When ``persist``
+    is true (default), the batch is appended to ``bronze.sim_events_raw``
+    before streaming starts so clients can audit the exact emitted payloads.
+    """
+    runtime = _runtime(request)
+    payload = body if body is not None else SimEventsRequest()
+    events = generate_events(
+        payload.seed,
+        payload.scenario,
+        payload.event_rate,
+        horizon_hours=payload.horizon_hours,
+    )
+    report: SimEventIngestReport | None = None
+    if payload.persist:
+        try:
+            report = ingest_sim_events(runtime.settings.delta_bronze_dir, events)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Simulation event ingestion failed: {exc}",
+            ) from exc
+    summary = SimEventBatchSummary(
+        stream_id=events[0].stream_id,
+        seed=payload.seed,
+        scenario=payload.scenario,
+        event_rate=payload.event_rate,
+        horizon_hours=payload.horizon_hours,
+        event_count=len(events),
+        event_types=tuple(event.event_type for event in events),
+        events_sha256=compute_events_sha256(events),
+        persisted=report is not None,
+        bronze_table=report.table_name if report is not None else None,
+        bronze_version=report.version_after if report is not None else None,
+        rows_written=report.rows_written if report is not None else 0,
+    )
+    return StreamingResponse(
+        _sim_events_stream(events, summary),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
     )
 
 
