@@ -35,7 +35,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typesafe_sdk import Choice, Noul, NoulCriteria, Score, TypeSafeClient
 
 from control_tower.config import OpenAICompatibleConfig, Settings
-from control_tower.graph.llm import estimate_cost_breakdown_eur
+from control_tower.graph.llm import (
+    LLMBudgetPolicy,
+    check_live_call_budget,
+    estimate_cost_breakdown_eur,
+    get_active_llm_budget,
+)
 from control_tower.graph.tracing import record_llm_usage, trace_llm_call
 
 logger = logging.getLogger(__name__)
@@ -978,6 +983,24 @@ class JevDecisionEngine:
         """Call ``system_one`` with parallel Choice/Noul/Score questions."""
         _validate_questions(questions)
         start = time.perf_counter()
+        active_budget = get_active_llm_budget()
+        if active_budget is not None:
+            breach = check_live_call_budget(
+                policy=active_budget.policy,
+                model=self._model or "typesafe-jev",
+                provider="typesafe",
+                prompt_version="jev_decision.v1",
+                span_name="llm.jev_decision_engine",
+            )
+            if breach is not None:
+                return _fallback_result(
+                    requested_engine=self._NAME,
+                    fallback=self._fallback,
+                    state=state,
+                    questions=questions,
+                    reason=breach,
+                    start=start,
+                )
         if self._client is None and self._api_key is None:
             return _fallback_result(
                 requested_engine=self._NAME,
@@ -1054,11 +1077,13 @@ class LLMDecisionEngine:
         timeout_seconds: float = 30.0,
         transport: httpx.BaseTransport | None = None,
         fallback: DecisionEngine | None = None,
+        budget_policy: LLMBudgetPolicy | None = None,
     ) -> None:
-        """Configure the LLM adapter, timeout and deterministic fallback."""
+        """Configure the LLM adapter, timeout, fallback and budget policy."""
         self._config = config
         self._timeout_seconds = timeout_seconds
         self._transport = transport
+        self._budget_policy = budget_policy
         self._fallback: DecisionEngine = (
             fallback if fallback is not None else DeterministicDecisionEngine()
         )
@@ -1344,6 +1369,22 @@ class LLMDecisionEngine:
                 reason="missing LLM_API_KEY",
                 start=start,
             )
+        breach = check_live_call_budget(
+            policy=self._budget_policy,
+            model=self._config.model,
+            provider=self._config.provider,
+            prompt_version="llm_decision.v1",
+            span_name="llm.decision_engine",
+        )
+        if breach is not None:
+            return _fallback_result(
+                requested_engine=self._NAME,
+                fallback=self._fallback,
+                state=state,
+                questions=questions,
+                reason=breach,
+                start=start,
+            )
         payload = {
             "model": self._config.model,
             "temperature": 0,
@@ -1389,6 +1430,9 @@ class LLMDecisionEngine:
                 input_cost, output_cost, total_cost = estimate_cost_breakdown_eur(
                     prompt_tokens, completion_tokens
                 )
+                active_budget = get_active_llm_budget()
+                if active_budget is not None:
+                    active_budget.record_live_call(total_cost)
                 record_llm_usage(
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
@@ -1398,6 +1442,8 @@ class LLMDecisionEngine:
                     latency_ms=_elapsed_ms(start),
                     model=str(body.get("model") or self._config.model),
                     provider=self._config.provider,
+                    prompt_version="llm_decision.v1",
+                    budget_guard_action="allow",
                     span=span,
                 )
                 choices, nouls, scores = self._parse_content(content, questions)
@@ -1443,6 +1489,7 @@ def resolve_decision_engine(settings: Settings | None = None) -> DecisionEngine:
         return LLMDecisionEngine(
             resolved.llm_adapter,
             fallback=fallback,
+            budget_policy=LLMBudgetPolicy.from_settings(resolved),
         )
     return fallback
 

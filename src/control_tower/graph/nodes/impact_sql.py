@@ -39,7 +39,12 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from control_tower.config import OpenAICompatibleConfig, Settings
-from control_tower.graph.llm import estimate_cost_breakdown_eur
+from control_tower.graph.llm import (
+    LLMBudgetPolicy,
+    check_live_call_budget,
+    estimate_cost_breakdown_eur,
+    get_active_llm_budget,
+)
 from control_tower.graph.tracing import record_llm_usage, trace_llm_call
 from control_tower.synthetic.generator import BASE_TIME
 
@@ -364,11 +369,13 @@ class LlmSqlProposer:
         *,
         timeout_seconds: float = 30.0,
         transport: httpx.BaseTransport | None = None,
+        budget_policy: LLMBudgetPolicy | None = None,
     ) -> None:
-        """Configure the adapter and optional deterministic HTTP transport."""
+        """Configure the adapter, optional transport and budget policy."""
         self._config = config
         self._timeout_seconds = timeout_seconds
         self._transport = transport
+        self._budget_policy = budget_policy
 
     def build_messages(self, request: SqlGenerationRequest) -> list[dict[str, str]]:
         """Build chat messages embedding the incident and prior DuckDB error."""
@@ -393,6 +400,18 @@ class LlmSqlProposer:
 
     def __call__(self, request: SqlGenerationRequest) -> str:
         """Request one candidate SELECT from the configured LLM provider."""
+        breach = check_live_call_budget(
+            policy=self._budget_policy,
+            model=self._config.model,
+            provider=self._config.provider,
+            role="sql_impact",
+            subgraph="data_graph",
+            prompt_version="sql_impact.v1",
+            span_name="llm.sql_proposer",
+        )
+        if breach is not None:
+            logger.warning("SQL LLM call blocked (%s); using deterministic SQL", breach)
+            return deterministic_sql_proposer(request)
         api_key = self._config.api_key
         if api_key is None:
             raise SqlProposerError("LLM proposer requires an API key")
@@ -447,6 +466,9 @@ class LlmSqlProposer:
             input_cost, output_cost, total_cost = estimate_cost_breakdown_eur(
                 prompt_tokens, completion_tokens
             )
+            active_budget = get_active_llm_budget()
+            if active_budget is not None:
+                active_budget.record_live_call(total_cost)
             record_llm_usage(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
@@ -456,6 +478,10 @@ class LlmSqlProposer:
                 latency_ms=latency_ms,
                 model=str(body.get("model") or self._config.model),
                 provider=self._config.provider,
+                role="sql_impact",
+                subgraph="data_graph",
+                prompt_version="sql_impact.v1",
+                budget_guard_action="allow",
                 span=span,
             )
             return content
@@ -472,7 +498,10 @@ def resolve_sql_proposer(settings: Settings | None = None) -> SqlProposer:
     adapter = resolved.llm_adapter
     engine_enabled = resolved.effective_decision_engine != "deterministic"
     if engine_enabled and adapter.api_key is not None:
-        return LlmSqlProposer(adapter)
+        return LlmSqlProposer(
+            adapter,
+            budget_policy=LLMBudgetPolicy.from_settings(resolved),
+        )
     return deterministic_sql_proposer
 
 

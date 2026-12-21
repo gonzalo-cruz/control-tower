@@ -1,17 +1,21 @@
-"""Closed-loop parallel LangGraph builder + PostgresSaver checkpointer wiring (D6, D17).
+"""Closed-loop 4-subgraph / 5-role LangGraph builder + PostgresSaver (D6, D17, D24).
 
 Execution topology:
     START -> intake
-    intake -> [impact_sql_agent, contracts_rag_agent]   (parallel super-step)
-    [impact_sql_agent, contracts_rag_agent] -> evidence_join   (canonical fork anchor)
-    evidence_join -> constraint_parser
-    constraint_parser -> optimizer
-    optimizer -> waiver_arbitrage
-    waiver_arbitrage -> verifier_guardrail
-    verifier_guardrail -> dry_run_diff
-    dry_run_diff -> hitl_approval   (interrupt())
-    hitl_approval -> erp_executor (if APPROVED & feasible & mutations > 0) | END
-    erp_executor -> END
+    intake -> [data_graph, contracts_graph]     (parallel typed subgraphs)
+        data_graph:      event_triage (Role 1) -> impact_sql_agent (Role 2)
+        contracts_graph: contracts_rag_agent (Role 3)
+    [data_graph, contracts_graph] -> evidence_join   (canonical fork anchor)
+    evidence_join -> decision_graph
+        decision_graph:  constraint_parser -> optimizer (0 EUR)
+                         -> waiver_arbitrage (0 EUR)
+                         -> verifier_guardrail (Role 4: Independent Critic)
+                         -> recommendation_synthesizer (0 EUR)
+    decision_graph -> action_graph
+        action_graph:    dry_run_diff -> legal_drafting (Role 5)
+                         -> hitl_approval (interrupt())
+                         -> erp_executor (if APPROVED & feasible & mutations > 0) | END
+    action_graph -> END
 """
 
 from __future__ import annotations
@@ -56,7 +60,13 @@ from control_tower.graph.constraint_parser import (
     constraint_parser_node,
 )
 from control_tower.graph.decision_engine import DecisionEngine
-from control_tower.graph.llm import LLMClient
+from control_tower.graph.llm import (
+    LLMBudgetBreachError,
+    LLMBudgetPolicy,
+    LLMClient,
+    OpenAICompatibleLLM,
+    llm_budget_scope,
+)
 from control_tower.graph.nodes.contracts_rag import (
     _clip_rect,
     _resolve_pdf_path,
@@ -82,6 +92,7 @@ from control_tower.graph.nodes.impact_sql import (
 from control_tower.graph.nodes.impact_sql import (
     SqlGenerationRequest,
     SqlProposer,
+    deterministic_sql_proposer,
     impact_sql_node,
 )
 from control_tower.graph.nodes.intake import intake_node
@@ -91,10 +102,21 @@ from control_tower.graph.nodes.waiver_arbitrage import (
     WaiverArbitrageConfig,
     waiver_arbitrage_node,
 )
+from control_tower.graph.roles import (
+    event_triage_node,
+    legal_drafting_node,
+    recommendation_synthesizer_node,
+)
 from control_tower.graph.state import (
     DEFAULT_BRANCH_ID,
     ControlTowerState,
     increment_node_count,
+)
+from control_tower.graph.subgraphs import (
+    build_action_graph,
+    build_contracts_graph,
+    build_data_graph,
+    build_decision_graph,
 )
 from control_tower.graph.tracing import (
     TracedGraph,
@@ -127,6 +149,8 @@ class GraphDependencies:
     warehouse_path: Path | None = None
     sql_proposer: SqlProposer | None = None
     llm: LLMClient | None = None
+    legal_llm: LLMClient | None = None
+    budget_policy: LLMBudgetPolicy | None = None
     decision_engine: DecisionEngine | None = None
     rag_conn: psycopg.Connection[Any] | None = None
     rag_chunks: Sequence[object] | None = None
@@ -393,17 +417,30 @@ def _llm_client_sql_proposer(llm: LLMClient) -> SqlProposer:
                 item.model_dump(mode="json") for item in request.error_history
             ],
         }
-        response = llm.complete(
-            [
-                {"role": "system", "content": _SQL_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        prompt, sort_keys=True, separators=(",", ":")
-                    ),
-                },
-            ]
-        )
+        messages = [
+            {"role": "system", "content": _SQL_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps(prompt, sort_keys=True, separators=(",", ":")),
+            },
+        ]
+        try:
+            if isinstance(llm, OpenAICompatibleLLM):
+                response = llm.complete(
+                    messages,
+                    role="sql_impact",
+                    prompt_version="sql_impact.v1",
+                    subgraph="data_graph",
+                    fallback_fn=lambda: deterministic_sql_proposer(request),
+                )
+            else:
+                response = llm.complete(messages)
+        except LLMBudgetBreachError as exc:
+            logger.warning(
+                "SQL LLM call blocked (%s); falling back to deterministic SQL",
+                exc.reason,
+            )
+            return deterministic_sql_proposer(request)
         return response.content
 
     return _propose
@@ -591,6 +628,14 @@ def build_control_tower_graph(
         _notify(deps, "intake", state)
         return intake_node(state, snapshot_dir=deps.snapshot_dir)
 
+    def _event_triage(state: ControlTowerState) -> dict[str, Any]:
+        _notify(deps, "event_triage", state)
+        return event_triage_node(
+            state,
+            engine=deps.decision_engine,
+            settings=deps.settings,
+        )
+
     def _impact_sql(state: ControlTowerState) -> dict[str, Any]:
         _notify(deps, "impact_sql_agent", state)
         proposer = deps.sql_proposer
@@ -622,7 +667,12 @@ def build_control_tower_graph(
         counts = dict(state.get("node_execution_counts") or {})
         log = list(state.get("execution_log") or [])
         branch_id = str(state.get("branch_id") or DEFAULT_BRANCH_ID)
-        for node_name in ("impact_sql_agent", "contracts_rag_agent", "evidence_join"):
+        for node_name in (
+            "event_triage",
+            "impact_sql_agent",
+            "contracts_rag_agent",
+            "evidence_join",
+        ):
             counts[node_name] = counts.get(node_name, 0) + 1
             log.append(
                 {
@@ -807,6 +857,14 @@ def build_control_tower_graph(
         )
         return result
 
+    def _recommendation_synthesizer(state: ControlTowerState) -> dict[str, Any]:
+        _notify(deps, "recommendation_synthesizer", state)
+        return recommendation_synthesizer_node(state)
+
+    def _legal_drafting(state: ControlTowerState) -> dict[str, Any]:
+        _notify(deps, "legal_drafting", state)
+        return legal_drafting_node(state, llm=deps.legal_llm)
+
     def _dry_run_diff(state: ControlTowerState) -> dict[str, Any]:
         _notify(deps, "dry_run_diff", state)
         request = (
@@ -969,37 +1027,42 @@ def build_control_tower_graph(
 
         return _wrapped
 
+    data_graph = build_data_graph(
+        event_triage_fn=_event_triage,
+        impact_sql_fn=_impact_sql,
+    )
+    contracts_graph = build_contracts_graph(
+        contracts_rag_fn=_contracts_rag,
+    )
+    decision_graph = build_decision_graph(
+        constraint_parser_fn=_constraint_parser,
+        optimizer_fn=_optimizer,
+        waiver_arbitrage_fn=_waiver_arbitrage,
+        verifier_guardrail_fn=_verifier_guardrail,
+        recommendation_synthesizer_fn=_recommendation_synthesizer,
+    )
+    action_graph = build_action_graph(
+        dry_run_diff_fn=_dry_run_diff,
+        legal_drafting_fn=_legal_drafting,
+    )
+
     workflow: StateGraph[Any, Any, Any, Any] = StateGraph(ControlTowerState)
     workflow.add_node("intake", _traced_node("intake", _intake))
-    workflow.add_node("impact_sql_agent", _traced_node("impact_sql_agent", _impact_sql))
-    workflow.add_node(
-        "contracts_rag_agent", _traced_node("contracts_rag_agent", _contracts_rag)
-    )
+    workflow.add_node("data_graph", data_graph)
+    workflow.add_node("contracts_graph", contracts_graph)
     workflow.add_node("evidence_join", _traced_node("evidence_join", _evidence_join))
-    workflow.add_node(
-        "constraint_parser", _traced_node("constraint_parser", _constraint_parser)
-    )
-    workflow.add_node("optimizer", _traced_node("optimizer", _optimizer))
-    workflow.add_node(
-        "waiver_arbitrage", _traced_node("waiver_arbitrage", _waiver_arbitrage)
-    )
-    workflow.add_node(
-        "verifier_guardrail", _traced_node("verifier_guardrail", _verifier_guardrail)
-    )
-    workflow.add_node("dry_run_diff", _traced_node("dry_run_diff", _dry_run_diff))
+    workflow.add_node("decision_graph", decision_graph)
+    workflow.add_node("action_graph", action_graph)
     workflow.add_node("hitl_approval", _traced_node("hitl_approval", _hitl_approval))
     workflow.add_node("erp_executor", _traced_node("erp_executor", _erp_executor))
 
     workflow.add_edge(START, "intake")
-    workflow.add_edge("intake", "impact_sql_agent")
-    workflow.add_edge("intake", "contracts_rag_agent")
-    workflow.add_edge(["impact_sql_agent", "contracts_rag_agent"], "evidence_join")
-    workflow.add_edge("evidence_join", "constraint_parser")
-    workflow.add_edge("constraint_parser", "optimizer")
-    workflow.add_edge("optimizer", "waiver_arbitrage")
-    workflow.add_edge("waiver_arbitrage", "verifier_guardrail")
-    workflow.add_edge("verifier_guardrail", "dry_run_diff")
-    workflow.add_edge("dry_run_diff", "hitl_approval")
+    workflow.add_edge("intake", "data_graph")
+    workflow.add_edge("intake", "contracts_graph")
+    workflow.add_edge(["data_graph", "contracts_graph"], "evidence_join")
+    workflow.add_edge("evidence_join", "decision_graph")
+    workflow.add_edge("decision_graph", "action_graph")
+    workflow.add_edge("action_graph", "hitl_approval")
     workflow.add_conditional_edges(
         "hitl_approval",
         _route_after_hitl,
@@ -1007,8 +1070,19 @@ def build_control_tower_graph(
     )
     workflow.add_edge("erp_executor", END)
 
+    budget_policy = (
+        deps.budget_policy
+        if deps.budget_policy is not None
+        else LLMBudgetPolicy.from_settings(deps.settings)
+    )
     compiled = workflow.compile(checkpointer=checkpointer)
-    return cast(CompiledStateGraph[Any, Any, Any, Any], TracedGraph(compiled))
+    return cast(
+        CompiledStateGraph[Any, Any, Any, Any],
+        TracedGraph(
+            compiled,
+            run_context_factory=lambda: llm_budget_scope(budget_policy),
+        ),
+    )
 
 
 @contextmanager

@@ -75,6 +75,7 @@ class ControlTowerState(TypedDict, total=False):
     legal_counterparty: str
 
     # --- Parallel Evidence Super-Step (cached across forks at evidence_join) ---
+    event_triage: dict[str, Any]
     sql_impact: dict[str, Any]
     contracts_rag: dict[str, Any]
     evidence_joined: bool
@@ -107,11 +108,13 @@ class ControlTowerState(TypedDict, total=False):
     citation_checks: list[dict[str, Any]]
     unlock_checks: list[dict[str, Any]]
     verifier_guardrail: dict[str, Any] | None
+    recommendation_summary: dict[str, Any] | None
 
     # --- Dual Dry-Run Artifact & HITL Gate ---
     dry_run_request: dict[str, Any] | None
     dry_run_diff: dict[str, Any] | None
     legal_notice_packet: dict[str, Any] | None
+    legal_draft: dict[str, Any] | None
     hitl_payload: dict[str, Any] | None
     hitl_decision: dict[str, Any] | None
 
@@ -138,9 +141,11 @@ DOWNSTREAM_FORK_RESET_KEYS: tuple[str, ...] = (
     "unlock_moves",
     "unlock_checks",
     "verifier_guardrail",
+    "recommendation_summary",
     "dry_run_request",
     "dry_run_diff",
     "legal_notice_packet",
+    "legal_draft",
     "hitl_payload",
     "hitl_decision",
     "erp_execution",
