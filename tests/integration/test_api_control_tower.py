@@ -79,10 +79,13 @@ def _cleanup_thread(database_url: str, thread_id: str) -> None:
             "DELETE FROM erp.execution_ledger WHERE thread_id = %s", (thread_id,)
         )
         for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
-            cur.execute(
-                f"DELETE FROM {table} WHERE thread_id = %s",  # noqa: S608
-                (thread_id,),
-            )
+            cur.execute("SELECT to_regclass(%s)", (table,))
+            row = cur.fetchone()
+            if row is not None and row[0] is not None:
+                cur.execute(
+                    f"DELETE FROM {table} WHERE thread_id = %s",  # noqa: S608
+                    (thread_id,),
+                )
     conn.close()
 
 

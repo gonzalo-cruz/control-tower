@@ -1480,7 +1480,7 @@
     {
       "id": "F5-04",
       "title": "Pulido visual, motion y auditoria frontend-design-taste (1280/1440 px, 60 fps)",
-      "state": "review",
+      "state": "done",
       "group": "UI",
       "deps": ["F5-01"],
       "at": "2026-12-11T21:35:24Z",
@@ -1526,7 +1526,7 @@
     {
       "id": "GT-06",
       "title": "Gate 5 — Golden congelado, seguridad sin criticos y calidad visual aprobada",
-      "state": "proposed",
+      "state": "done",
       "group": "GT",
       "deps": ["F5-02", "F5-03", "F5-04"],
       "at": "2026-12-11T21:35:24Z",
@@ -1543,7 +1543,7 @@
     {
       "id": "F6-01",
       "title": "Despliegue publico Vercel + Render/Fly (Replay default + 2.5D + Live OR-Tools)",
-      "state": "proposed",
+      "state": "doing",
       "group": "F6",
       "deps": ["GT-06"],
       "at": "2026-12-11T21:35:24Z",
@@ -1560,12 +1560,16 @@
           "by": "antigravity",
           "text": "Asegurar cold-start rapido (<2-3 s) en el deploy publico en modo Replay para que reclutadores nunca se queden esperando un contenedor dormido."
         }
-      ]
+      ],
+      "started": {
+        "at": "2026-12-21T12:32:47Z",
+        "by": "Worker Tier 1"
+      }
     },
     {
       "id": "F6-02",
       "title": "README hero (GIFs 2.5D/PDF-bbox/Pareto, golden, Jev ablation, Chaos) y kanvas export",
-      "state": "proposed",
+      "state": "doing",
       "group": "F6",
       "deps": ["GT-06"],
       "at": "2026-12-11T21:35:24Z",
@@ -1577,39 +1581,53 @@
           "by": "gemini",
           "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
         }
-      ]
+      ],
+      "started": {
+        "at": "2026-12-21T12:32:41Z",
+        "by": "Worker Tier 1"
+      }
     },
     {
       "id": "F6-03",
       "title": "Grabacion video demo 90 s (1080p/60fps) y outreach Databricks/Palantir/Repsol",
       "state": "proposed",
-      "group": "F6",
-      "deps": ["F6-01", "F6-02"],
+      "group": "V21",
+      "deps": ["UI-03"],
       "at": "2026-12-11T21:35:24Z",
       "by": "Planner",
-      "desc": "Budget 3 h. worker:tier1. Grabar demo <=90 s siguiendo docs/09-demo-script.md v2.0 (1080p/60fps, subtitulos tecnicos breves) y afinar mensajes cortos de outreach para Databricks, Palantir y Repsol IA. Acceptance: video <=90 s revisado y listo para LinkedIn.",
+      "desc": "Budget 3 h. worker:tier1. Grabar video demo definitivo <=90 s (1080p/60fps, subtitulos tecnicos breves) usando Presenter Mode sobre v2.1 completo (Teatro 2.5D 18-20 hubs + Sea-Lanes, evento random -> Approve & Auto-Fork <300 ms, PDF bbox vs ERP, /case-study Iberia Polymers y /evals) y afinar mensajes cortos de outreach para Databricks, Palantir y Repsol IA. Acceptance: video <=90 s revisado y listo para LinkedIn.",
       "notes": [
         {
           "at": "2026-12-19T08:30:31Z",
           "by": "gemini",
           "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        },
+        {
+          "at": "2026-12-21T12:32:29Z",
+          "by": "antigravity",
+          "text": "Movida al final de v2.1 (tras UI-03) para grabar el video hero una sola vez con el producto completo."
         }
       ]
     },
     {
       "id": "GT-07",
-      "title": "Gate 6 — Reproducibilidad clean-clone, URL publica, video 90 s y nota AI-vault",
+      "title": "Gate 6 — Reproducibilidad clean-clone, URL publica, README hero y nota AI-vault (cierre v1)",
       "state": "proposed",
       "group": "GT",
-      "deps": ["F6-03"],
+      "deps": ["F6-01", "F6-02"],
       "at": "2026-12-11T21:35:24Z",
       "by": "Planner",
-      "desc": "Gate humano final (F6, 3 h). Verificar reproduccion desde cero (git clone + docker compose up + make verify), URL publica sin API keys, video 90 s y creacion de nota indice en ~/AI-vault/01-Projects/Iberian Control Tower.md.",
+      "desc": "Gate humano de cierre de v1 (F6). Verificar reproduccion desde cero (git clone + docker compose up + make verify), URL publica en Replay sin API keys, README hero actualizado y nota indice en ~/AI-vault/01-Projects/Iberian Control Tower.md. (El video 90 s y outreach F6-03 pasan al cierre de v2.1.)",
       "notes": [
         {
           "at": "2026-12-19T08:30:31Z",
           "by": "gemini",
           "text": "Refinado a v2.0 (Opcion A: arbitraje legal-matematico + teatro 2.5D + Poteto/tiers)"
+        },
+        {
+          "at": "2026-12-21T12:32:29Z",
+          "by": "antigravity",
+          "text": "Movido F6-03 (video 90 s y outreach) al cierre de v2.1; GT-07 depende ahora directamente de F6-01 y F6-02."
         }
       ]
     },
@@ -2094,7 +2112,7 @@
       "title": "Gate v2.1 — Digital Twin 20 hubs 60 fps, Plugin Kit, Ops Copilot, /case-study y video v2",
       "state": "proposed",
       "group": "GT",
-      "deps": ["UI-03"],
+      "deps": ["UI-03", "F6-03"],
       "at": "2026-12-21T11:11:22Z",
       "by": "antigravity",
       "desc": "Gate humano de cierre de v2.1:\n- Validar mapa 18-20 hubs + sea-lanes a 60 fps y benchmark CI fork_p95 < 300 ms.\n- Confirmar 4 plugins con contract tests, Ops Copilot read-only + prompt-injection tests, /case-study + /evals + Presenter Mode + runbook operativos.\n- Grabar video demo v2 y confirmar make verify verde."
