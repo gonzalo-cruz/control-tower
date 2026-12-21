@@ -131,7 +131,7 @@ test("Forensics Workbench renders every Medallion, quarantine, telemetry, ablati
   await page.goto("/?view=workbench");
 
   await expect(
-    page.getByRole("heading", { name: "Lakehouse & AgentOps Forensics" }),
+    page.getByRole("heading", { name: "Forensics Workbench" }),
   ).toBeVisible();
 
   const medallion = page.locator("#wb-medallion");
@@ -171,7 +171,7 @@ test("Command Rail switches between Operations Theatre and Forensics Workbench",
   await page.getByRole("tab", { name: "Forensics Workbench" }).click();
   await expect(page).toHaveURL(/view=workbench/);
   await expect(
-    page.getByRole("heading", { name: "Lakehouse & AgentOps Forensics" }),
+    page.getByRole("heading", { name: "Forensics Workbench" }),
   ).toBeVisible();
 
   await page.getByRole("tab", { name: "Operations Theatre" }).click();
