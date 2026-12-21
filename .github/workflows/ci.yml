@@ -56,6 +56,30 @@ jobs:
       - name: Run canonical verification gate
         run: make verify
 
+  e2e-smoke:
+    name: e2e smoke (Playwright Operations Theatre + Forensics Workbench)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: cd web && npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        run: cd web && npx playwright install --with-deps chromium
+
+      - name: Run Playwright smoke suite
+        run: cd web && npm run test:e2e
+
   eval-gate:
     name: eval gate (10 dev metrics + chaos 6/6 + proven-red)
     runs-on: ubuntu-latest

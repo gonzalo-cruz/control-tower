@@ -110,5 +110,5 @@
 
 ## Decisiones de Arquitectura y Mapa Kanvas
 
-- **ADRs:** `D20`–`D25` documentadas en [03-decisions.md](file:///home/gonza/Gonzalo/Proyectos/control-tower/docs/03-decisions.md).
+- **ADRs:** `D21`–`D26` documentadas en [03-decisions.md](file:///home/gonza/Gonzalo/Proyectos/control-tower/docs/03-decisions.md).
 - **Kanvas (`kanvas.json`):** 14 tareas nuevas (`6` en `V2.0 · Autonomous Tower` + `1` en `Design [UI]` + `GT-08`; `4` en `V2.1 · Digital Twin & FDE` + `2` en `Design [UI]` + `GT-09`), todas en estado `proposed` y dependientes de `GT-07`.

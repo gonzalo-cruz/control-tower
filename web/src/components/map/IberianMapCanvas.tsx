@@ -17,6 +17,8 @@ export interface IberianMapCanvasProps {
   selectedScenarioId: ScenarioId;
   disruptedNodeId: string;
   onMapReady?: (map: maplibregl.Map) => void;
+  /** Force the deterministic 2D schematic fallback (CI / headless WebGL tests). */
+  forceFallback?: boolean;
 }
 
 function buildNodesGeoJson(disruptedNodeId: string) {
@@ -82,14 +84,19 @@ export function IberianMapCanvas({
   selectedScenarioId,
   disruptedNodeId,
   onMapReady,
+  forceFallback = false,
 }: IberianMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
-  const [mapFailed, setMapFailed] = useState(false);
+  const [mapFailed, setMapFailed] = useState(forceFallback);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [hoveredNode, setHoveredNode] = useState<IberianNodeFeature | null>(null);
 
   useEffect(() => {
+    if (forceFallback) {
+      setMapFailed(true);
+      return;
+    }
     let disposed = false;
     let mapInstance: maplibregl.Map | null = null;
 
