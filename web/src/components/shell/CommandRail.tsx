@@ -9,6 +9,14 @@ import type {
   StreamConnectionState,
 } from "@/types/control-tower";
 import { formatUtcClock } from "@/lib/feeds";
+import {
+  DEFAULT_COST_METER_STATE,
+  type CostMeterState,
+} from "@/lib/v2-surfaces";
+import {
+  CostMeterDrawer,
+  CostMeterTrigger,
+} from "@/components/shell/CostMeterHud";
 import { CtButton } from "@/components/ui/Primitives";
 
 export interface CommandRailProps {
@@ -22,6 +30,8 @@ export interface CommandRailProps {
   adminApiKey: string;
   onAdminApiKeyChange: (value: string) => void;
   streamState: StreamConnectionState;
+  costMeter?: CostMeterState;
+  onToggleKillSwitch?: () => void;
 }
 
 export function CommandRail({
@@ -35,9 +45,12 @@ export function CommandRail({
   adminApiKey,
   onAdminApiKeyChange,
   streamState,
+  costMeter = DEFAULT_COST_METER_STATE,
+  onToggleKillSwitch,
 }: CommandRailProps) {
   const [selectedFeedId, setSelectedFeedId] = useState<FeedId | null>(null);
   const [modeDrawerOpen, setModeDrawerOpen] = useState(false);
+  const [costDrawerOpen, setCostDrawerOpen] = useState(false);
   const [utcText, setUtcText] = useState<string>("--:--:-- UTC");
 
   useEffect(() => {
@@ -120,11 +133,13 @@ export function CommandRail({
                 <button
                   type="button"
                   aria-expanded={isSelected}
-                  onClick={() =>
+                  onClick={() => {
+                    setModeDrawerOpen(false);
+                    setCostDrawerOpen(false);
                     setSelectedFeedId((current) =>
                       current === feed.id ? null : feed.id,
-                    )
-                  }
+                    );
+                  }}
                   className={`flex items-center gap-2xs px-2xs py-[2px] text-left min-w-0 transition-colors duration-micro ease-ct-out cursor-pointer ${
                     isSelected
                       ? "bg-paper-2 text-ink"
@@ -150,12 +165,26 @@ export function CommandRail({
           })}
         </div>
 
-        {/* Right zone: Runtime mode + UTC clock */}
-        <div className="flex items-center gap-sm shrink-0">
+        {/* Right zone: Cost Meter HUD + Runtime mode + UTC clock */}
+        <div className="flex items-center gap-xs xl:gap-sm shrink-0">
+          <CostMeterTrigger
+            costMeter={costMeter}
+            expanded={costDrawerOpen}
+            onToggle={() => {
+              setModeDrawerOpen(false);
+              setSelectedFeedId(null);
+              setCostDrawerOpen((open) => !open);
+            }}
+          />
+
           <button
             type="button"
             aria-expanded={modeDrawerOpen}
-            onClick={() => setModeDrawerOpen((open) => !open)}
+            onClick={() => {
+              setCostDrawerOpen(false);
+              setSelectedFeedId(null);
+              setModeDrawerOpen((open) => !open);
+            }}
             className={`px-xs py-[5px] border text-xs ct-measure transition-colors duration-micro ease-ct-out cursor-pointer whitespace-nowrap ${
               modeDrawerOpen
                 ? "bg-paper-2 border-rule-2 text-ink"
@@ -176,7 +205,7 @@ export function CommandRail({
           </button>
 
           <span
-            className="ct-measure text-xs text-muted whitespace-nowrap"
+            className="ct-measure text-xs text-muted whitespace-nowrap hidden sm:inline"
             aria-label="Coordinated Universal Time"
           >
             {utcText}
@@ -329,6 +358,15 @@ export function CommandRail({
             Close
           </CtButton>
         </div>
+      ) : null}
+
+      {/* Expandable Cost Meter & Budget Guard Drawer (v2.0 D24) */}
+      {costDrawerOpen ? (
+        <CostMeterDrawer
+          costMeter={costMeter}
+          onToggleKillSwitch={() => onToggleKillSwitch?.()}
+          onClose={() => setCostDrawerOpen(false)}
+        />
       ) : null}
     </header>
   );

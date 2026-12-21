@@ -13,6 +13,8 @@ import type {
   StreamConnectionState,
 } from "@/types/control-tower";
 import { CtButton } from "@/components/ui/Primitives";
+import { formatSignedEur } from "@/lib/pareto-chart";
+import type { MapImpactPreview } from "@/lib/v2-surfaces";
 import {
   TRIP_LOOP_LENGTH,
   prepareDeckScene,
@@ -43,6 +45,8 @@ export interface IberianDeckOverlayProps {
   cascadeMode?: CascadeCompareMode;
   v1BaselinePlan?: ParetoPointSummary | null;
   bannedNodeIds?: readonly string[];
+  /** Live map impact preview driven by hovering a Watchdog Recommendation Card. */
+  impactPreview?: MapImpactPreview | null;
 }
 
 const DEFAULT_VISIBILITY: DeckLayerVisibility = {
@@ -78,6 +82,7 @@ export function IberianDeckOverlay({
   cascadeMode,
   v1BaselinePlan,
   bannedNodeIds,
+  impactPreview = null,
 }: IberianDeckOverlayProps) {
   const [visibility, setVisibility] = useState<DeckLayerVisibility>(DEFAULT_VISIBILITY);
   const [hoverInfo, setHoverInfo] = useState<DeckHoverInfo | null>(null);
@@ -120,6 +125,7 @@ export function IberianDeckOverlay({
         cascadeMode,
         v1BaselinePlan,
         bannedNodeIds,
+        previewImpactNodeId: impactPreview?.entityId ?? null,
       }),
     [
       telemetry,
@@ -133,6 +139,7 @@ export function IberianDeckOverlay({
       cascadeMode,
       v1BaselinePlan,
       bannedNodeIds,
+      impactPreview?.entityId,
     ],
   );
 
@@ -457,6 +464,36 @@ export function IberianDeckOverlay({
               Retry
             </CtButton>
           ) : null}
+        </div>
+      ) : null}
+
+      {/* Proactive Recommendation Card hover impact preview strip */}
+      {impactPreview && !hoverInfo ? (
+        <div
+          data-testid="map-impact-preview-banner"
+          role="status"
+          aria-live="polite"
+          className="ct-ticks absolute bottom-[92px] left-md z-[32] bg-paper border border-success px-sm py-xs min-w-[272px] max-w-[360px] pointer-events-none"
+        >
+          <div className="flex items-center justify-between gap-sm">
+            <span className="ct-measure text-[10px] font-medium uppercase tracking-[0.06em] text-success">
+              Impact Preview · {impactPreview.entityId}
+            </span>
+            <span className="ct-measure text-[10px] text-muted">
+              Cl. {impactPreview.clauseId}
+            </span>
+          </div>
+          <p className="text-xs font-medium text-ink mt-3xs truncate">
+            {impactPreview.title}
+          </p>
+          <div className="flex items-center justify-between gap-sm mt-xs pt-2xs border-t border-rule ct-measure text-xs">
+            <span className="text-success font-medium">
+              {formatSignedEur(-Math.abs(impactPreview.netRoiEur))} net ROI
+            </span>
+            <span className="text-ink-2 text-[11px]">
+              Approve &amp; Fork -&gt; 0 SQL/RAG
+            </span>
+          </div>
         </div>
       ) : null}
 

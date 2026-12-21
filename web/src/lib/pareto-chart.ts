@@ -2,6 +2,7 @@ import type {
   ParetoAnchor,
   ParetoBranchSnapshot,
   ParetoPointSummary,
+  RiskEnvelope,
   ScenarioId,
   StructuredUnlockActionPayload,
   UnlockMoveSummary,
@@ -97,6 +98,33 @@ export interface IsoCubeGuide {
   floorGridLines: { x1: number; y1: number; x2: number; y2: number }[];
 }
 
+export interface ParetoRiskBandGeometry {
+  seed: number;
+  nScenarios: number;
+  costP50: number;
+  costP90: number;
+  var95Eur: number;
+  var95LossEur: number;
+  delayP50: number;
+  delayP90: number;
+  carbonP50: number;
+  carbonP90: number;
+  p50Point: { x: number; y: number };
+  p90Point: { x: number; y: number };
+  /** 2D+Z shaded P50-P90 uncertainty rectangle. */
+  bandRect: { x: number; y: number; width: number; height: number };
+  /** 2D+Z VaR 95% vertical threshold line x-coordinate. */
+  var95X: number;
+  /** 3D ISO projected floor footprint (Cost P50..P90 x Delay P50..P90). */
+  isoFloorPolygon: string;
+  /** 3D ISO projected P50 elevation face (Scope 3 P50). */
+  isoP50FacePolygon: string;
+  /** 3D ISO projected P90 ceiling face (Scope 3 P90). */
+  isoP90FacePolygon: string;
+  /** 3D ISO corner struts connecting P50 -> P90 faces. */
+  isoPillars: { x1: number; y1: number; x2: number; y2: number }[];
+}
+
 export interface ParetoPlotModel {
   projection: ParetoProjectionMode;
   delayMetric: ParetoDelayMetric;
@@ -110,6 +138,7 @@ export interface ParetoPlotModel {
   ghostPolyline: string;
   shiftDelta: FrontierShiftDelta | null;
   unlockPreview: UnlockPreviewProjection | null;
+  riskBand: ParetoRiskBandGeometry | null;
   isoCube: IsoCubeGuide;
   appliedReliefEur: number;
 }
@@ -384,6 +413,7 @@ export interface BuildParetoPlotInput {
   ghostBranch?: ParetoBranchSnapshot | null;
   appliedUnlock?: UnlockMoveSummary | null;
   previewUnlock?: UnlockMoveSummary | null;
+  riskEnvelope?: RiskEnvelope | null;
 }
 
 /**
@@ -424,6 +454,17 @@ export function buildParetoPlotModel(
       ? input.previewUnlock.net_roi_eur
       : 0;
 
+  const riskEnv = input.riskEnvelope ?? null;
+  const riskCostP50 = riskEnv
+    ? Math.max(0, riskEnv.cost_eur.p50 - appliedReliefEur)
+    : null;
+  const riskCostP90 = riskEnv
+    ? Math.max(0, riskEnv.cost_eur.p90 - appliedReliefEur)
+    : null;
+  const riskVar95 = riskEnv
+    ? Math.max(0, riskEnv.var_95_eur - appliedReliefEur)
+    : null;
+
   const allCostValues: number[] = [
     ...sortedActive.map((pt) => Math.max(0, pt.total_cost_eur - appliedReliefEur)),
     ...sortedGhost.map((pt) => Math.max(0, pt.total_cost_eur - ghostReliefEur)),
@@ -435,15 +476,24 @@ export function buildParetoPlotModel(
       );
     }
   }
+  if (riskCostP50 !== null && riskCostP90 !== null && riskVar95 !== null) {
+    allCostValues.push(riskCostP50, riskCostP90, riskVar95);
+  }
 
   const allDelayValues: number[] = [
     ...sortedActive.map((pt) => readDelayMetricValue(pt, delayMetric)),
     ...sortedGhost.map((pt) => readDelayMetricValue(pt, delayMetric)),
   ];
+  if (riskEnv) {
+    allDelayValues.push(riskEnv.delay_hours.p50, riskEnv.delay_hours.p90);
+  }
   const allCarbonValues: number[] = [
     ...sortedActive.map((pt) => pt.total_scope3_tco2e),
     ...sortedGhost.map((pt) => pt.total_scope3_tco2e),
   ];
+  if (riskEnv) {
+    allCarbonValues.push(riskEnv.scope3_tco2e.p50, riskEnv.scope3_tco2e.p90);
+  }
 
   const costDomain = buildPaddedDomain(allCostValues, {
     floorZero: true,
@@ -570,6 +620,90 @@ export function buildParetoPlotModel(
     };
   }
 
+  let riskBand: ParetoRiskBandGeometry | null = null;
+  if (
+    riskEnv &&
+    riskCostP50 !== null &&
+    riskCostP90 !== null &&
+    riskVar95 !== null &&
+    activeNodes.length > 0
+  ) {
+    const u50 = normalizeValue(riskCostP50, costDomain);
+    const u90 = normalizeValue(riskCostP90, costDomain);
+    const uVar = normalizeValue(riskVar95, costDomain);
+    const v50 = normalizeValue(riskEnv.delay_hours.p50, delayDomain);
+    const v90 = normalizeValue(riskEnv.delay_hours.p90, delayDomain);
+    const w50 = normalizeValue(riskEnv.scope3_tco2e.p50, carbonDomain);
+    const w90 = normalizeValue(riskEnv.scope3_tco2e.p90, carbonDomain);
+
+    const p50Proj = projectPoint(input.projection, u50, v50, w50);
+    const p90Proj = projectPoint(input.projection, u90, v90, w90);
+    const p50_2d = projectPoint("2d_z", u50, v50, w50);
+    const p90_2d = projectPoint("2d_z", u90, v90, w90);
+    const var2d = projectPoint("2d_z", uVar, v50, w50);
+
+    const rawLeft = Math.min(p50_2d.x, p90_2d.x);
+    const rawRight = Math.max(p50_2d.x, p90_2d.x);
+    const rawTop = Math.min(p50_2d.y, p90_2d.y);
+    const rawBottom = Math.max(p50_2d.y, p90_2d.y);
+    const rectW = Math.max(8, rawRight - rawLeft);
+    const rectH = Math.max(8, rawBottom - rawTop);
+
+    const isoPt = (u: number, v: number, w: number) =>
+      projectPoint("iso_3d", u, v, w);
+    const floorCorners = [
+      isoPt(u50, v50, 0),
+      isoPt(u90, v50, 0),
+      isoPt(u90, v90, 0),
+      isoPt(u50, v90, 0),
+    ];
+    const p50Corners = [
+      isoPt(u50, v50, w50),
+      isoPt(u90, v50, w50),
+      isoPt(u90, v90, w50),
+      isoPt(u50, v90, w50),
+    ];
+    const p90Corners = [
+      isoPt(u50, v50, w90),
+      isoPt(u90, v50, w90),
+      isoPt(u90, v90, w90),
+      isoPt(u50, v90, w90),
+    ];
+    const polyStr = (pts: readonly { x: number; y: number }[]) =>
+      pts.map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
+
+    riskBand = {
+      seed: riskEnv.seed,
+      nScenarios: riskEnv.n_scenarios,
+      costP50: riskCostP50,
+      costP90: riskCostP90,
+      var95Eur: riskVar95,
+      var95LossEur: riskEnv.var_95_loss_eur,
+      delayP50: riskEnv.delay_hours.p50,
+      delayP90: riskEnv.delay_hours.p90,
+      carbonP50: riskEnv.scope3_tco2e.p50,
+      carbonP90: riskEnv.scope3_tco2e.p90,
+      p50Point: { x: p50Proj.x, y: p50Proj.y },
+      p90Point: { x: p90Proj.x, y: p90Proj.y },
+      bandRect: {
+        x: Math.max(PLOT_2D_BOUNDS.left, rawLeft),
+        y: Math.max(PLOT_2D_BOUNDS.top, rawTop),
+        width: Math.min(PLOT_2D_BOUNDS.right - rawLeft, rectW),
+        height: Math.min(PLOT_2D_BOUNDS.bottom - rawTop, rectH),
+      },
+      var95X: Math.min(PLOT_2D_BOUNDS.right, Math.max(PLOT_2D_BOUNDS.left, var2d.x)),
+      isoFloorPolygon: polyStr(floorCorners),
+      isoP50FacePolygon: polyStr(p50Corners),
+      isoP90FacePolygon: polyStr(p90Corners),
+      isoPillars: p50Corners.map((c, idx) => ({
+        x1: c.x,
+        y1: c.y,
+        x2: p90Corners[idx]!.x,
+        y2: p90Corners[idx]!.y,
+      })),
+    };
+  }
+
   return {
     projection: input.projection,
     delayMetric,
@@ -583,6 +717,7 @@ export function buildParetoPlotModel(
     ghostPolyline: toPolyline(ghostNodes),
     shiftDelta,
     unlockPreview,
+    riskBand,
     isoCube: buildIsoCubeGuide(),
     appliedReliefEur,
   };

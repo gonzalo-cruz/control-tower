@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 import {
   ablationFixture,
+  baselineRunSseBody,
   chaosFixture,
   deltaDiffFixture,
   feedsFixture,
@@ -10,6 +11,11 @@ import {
   medallionFixture,
   networkTelemetryFixture,
   quarantineRecordsFixture,
+  riskEnvelopeSseBody,
+  watchdogApproveSseBody,
+  watchdogRecommendationsFixture,
+  whatIfFixture,
+  whyThisPlanFixture,
 } from "./fixtures";
 
 const API_RESPONSES: Record<string, unknown> = {
@@ -22,6 +28,7 @@ const API_RESPONSES: Record<string, unknown> = {
   "/ablation": ablationFixture,
   "/chaos": chaosFixture,
   "/network/telemetry": networkTelemetryFixture,
+  "/watchdog/recommendations": watchdogRecommendationsFixture,
 };
 
 async function mockApi(page: Page): Promise<void> {
@@ -34,7 +41,87 @@ async function mockApi(page: Page): Promise<void> {
       await route.abort();
       return;
     }
-    const fixture = API_RESPONSES[requestUrl.pathname];
+    const { pathname } = requestUrl;
+    if (pathname === "/incidents/INC-F1-01/run") {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: baselineRunSseBody,
+      });
+      return;
+    }
+    if (pathname === "/risk/envelope") {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: riskEnvelopeSseBody,
+      });
+      return;
+    }
+    if (pathname === "/watchdog/recommendations/REC-WD-001/approve") {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        headers: {
+          "X-Recommendation-Id": "REC-WD-001",
+          "X-Fork-Branch-Id": "fork-2",
+        },
+        body: watchdogApproveSseBody,
+      });
+      return;
+    }
+    if (pathname === "/watchdog/recommendations/REC-WD-002/reject") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          recommendation_id: "REC-WD-002",
+          queue_id: 2,
+          status: "rejected",
+          actor: "ops-lead",
+          reason: "Awaiting carrier confirmation",
+          branch_id: null,
+          decided_at: "2026-12-21T18:04:00Z",
+          card_sha256: "c".repeat(64),
+          audit_event_id: 42,
+        }),
+      });
+      return;
+    }
+    if (pathname === "/incidents/INC-F1-01/what-if") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(whatIfFixture),
+      });
+      return;
+    }
+    if (pathname === "/incidents/INC-F1-01/why-this-plan") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(whyThisPlanFixture),
+      });
+      return;
+    }
+    if (pathname.startsWith("/incidents/INC-F1-01/post-mortem/")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/pdf",
+        headers: {
+          "Content-Disposition":
+            'attachment; filename="post-mortem-INC-F1-01-thread-INC-F1-01.pdf"',
+          "X-Postmortem-SHA256": "a".repeat(64),
+          "X-Postmortem-Signature": "sig-ed25519-demo",
+          "X-Postmortem-Content-SHA256": "b".repeat(64),
+          "X-Postmortem-Ledger-Signature": "ledger-sig-demo",
+          "X-Postmortem-Cost-EUR": "0.00",
+        },
+        body: "%PDF-1.4\n%Control Tower Signed Post-Mortem\n%%EOF\n",
+      });
+      return;
+    }
+    const fixture = API_RESPONSES[pathname];
     if (fixture !== undefined) {
       await route.fulfill({
         status: 200,
@@ -179,6 +266,80 @@ test("Command Rail switches between Operations Theatre and Forensics Workbench",
   await expect(
     page.getByRole("region", { name: "Iberian 2.5D Operations Theatre" }),
   ).toBeVisible();
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("v2.0 surfaces: Cost Meter HUD, Watchdog cards + map preview, async P50/P90 Pareto, What-If IIS, Why-this-plan & Post-mortem PDF", async ({
+  page,
+}) => {
+  const pageErrors = collectPageErrors(page);
+  await mockApi(page);
+  await page.goto("/?fallback=1&tab=pareto");
+
+  // 1. Cost Meter HUD: Replay €0.00 + Kill Switch drawer
+  const costTrigger = page.getByTestId("cost-meter-trigger");
+  await expect(costTrigger).toContainText("€0.00");
+  await costTrigger.click();
+  await expect(page.getByTestId("cost-meter-drawer-hero")).toContainText("€0.00");
+  await page.getByTestId("cost-meter-kill-switch").click();
+  await expect(costTrigger).toContainText("LLM OFF");
+  await page.getByTestId("cost-meter-kill-switch").click();
+  await costTrigger.click();
+
+  // 2. Proactive Watchdog Recommendation Cards tray + hover impact preview + Approve & Fork / Reject
+  await page.getByTestId("watchdog-tray-toggle").click();
+  const card1 = page.getByTestId("recommendation-card-REC-WD-001");
+  await expect(card1).toBeVisible();
+  await card1.hover();
+  await expect(page.getByTestId("map-impact-preview-banner")).toContainText(
+    "Impact Preview · TERM-CAR",
+  );
+
+  // Reject card 2 with traceable reason
+  const card2 = page.getByTestId("recommendation-card-REC-WD-002");
+  await card2.getByRole("button", { name: "Reject" }).click();
+  await card2.locator("input").fill("Awaiting carrier confirmation");
+  await card2.getByRole("button", { name: "Confirm reject" }).click();
+  await expect(card2).toContainText("rejected");
+
+  // Approve & Fork card 1 -> live SSE fork_created
+  await card1.getByRole("button", { name: "Approve & Fork" }).click();
+  await expect(card1).toContainText("fork-2");
+  await page.getByTestId("watchdog-tray-toggle").click();
+
+  // 3. Inject baseline run -> async Monte Carlo SSE P50/P90 bands on Pareto SVG (2D+Z & 3D ISO)
+  await page.getByRole("button", { name: "Inject", exact: true }).click();
+  await expect(page.getByTestId("pareto-risk-strip")).toContainText("MC P50/P90");
+  await expect(page.getByTestId("pareto-risk-strip")).toContainText("€189.0k");
+  await expect(page.getByTestId("pareto-risk-band-svg")).toBeVisible();
+  await page.getByRole("button", { name: "3D ISO" }).click();
+  await expect(page.getByTestId("pareto-risk-band-svg")).toBeVisible();
+
+  // 4. What-If NL multi-restriction + active constraint/IIS editor
+  await page.getByTestId("what-if-editor-toggle").click();
+  await expect(page.getByTestId("what-if-constraint-editor")).toBeVisible();
+  await page.locator("#ct-what-if-input").fill("No uses Valencia y evita tren");
+  await page.getByTestId("what-if-solve-btn").click();
+  await expect(page.getByTestId("what-if-result-banner")).toContainText("INFEASIBLE");
+  await expect(page.getByTestId("what-if-active-constraints")).toContainText("HUB-VAL");
+
+  // 5. Why-this-plan drawer
+  await page.getByTestId("why-this-plan-btn").click();
+  const whyDrawer = page.getByTestId("why-this-plan-drawer");
+  await expect(whyDrawer).toBeVisible();
+  await expect(whyDrawer).toContainText("Discarded Alternatives (2)");
+  await expect(whyDrawer).toContainText("CAP-TERM-CAR-T18");
+  await whyDrawer.getByRole("button", { name: "Close" }).click();
+  await expect(whyDrawer).toHaveCount(0);
+
+  // 6. Signed Post-mortem PDF download in Commit tab
+  await page.getByRole("tab", { name: /Commit/ }).click();
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByTestId("post-mortem-pdf-btn").click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toContain("post-mortem-INC-F1-01");
+  await expect(page.getByTestId("post-mortem-receipt-banner")).toContainText("€0.00");
 
   expect(pageErrors).toEqual([]);
 });

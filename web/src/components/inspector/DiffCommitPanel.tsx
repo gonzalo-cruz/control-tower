@@ -8,6 +8,7 @@ import type {
   HitlInterruptPayload,
   LegalNoticePacket,
   LegalPacketCitation,
+  PostMortemDownloadReceipt,
   RunOutcome,
   TelemetryProofRecord,
 } from "@/types/control-tower";
@@ -47,6 +48,13 @@ export interface DiffCommitPanelProps {
   }) => void;
   /** Optional hook to open the cited PDF clause inside the Evidence inspector. */
   onInspectCitation?: (citation: LegalPacketCitation) => void;
+  /** Optional handler to download the signed ReportLab Post-mortem PDF (V20-05). */
+  onDownloadPostMortem?: () => void;
+  postMortemDownloading?: boolean;
+  postMortemReceipt?: PostMortemDownloadReceipt | null;
+  postMortemError?: string | null;
+  /** Optional hook to open the Why-this-plan explainability drawer. */
+  onOpenWhyThisPlan?: () => void;
 }
 
 const EUR_FORMATTER = new Intl.NumberFormat("en-IE", {
@@ -747,6 +755,11 @@ export function DiffCommitPanel({
   onRetry,
   onSubmitDecision,
   onInspectCitation,
+  onDownloadPostMortem,
+  postMortemDownloading = false,
+  postMortemReceipt = null,
+  postMortemError = null,
+  onOpenWhyThisPlan,
 }: DiffCommitPanelProps) {
   const actorInputId = useId();
   const notesInputId = useId();
@@ -930,12 +943,51 @@ export function DiffCommitPanel({
                 <span className="text-success">+{parsedDiff.totalAdded}</span> /{" "}
                 <span className="text-error">-{parsedDiff.totalRemoved}</span>
               </span>
-              <span className="ct-measure text-muted-2">
-                {parsedDiff.tables.length > 0
-                  ? parsedDiff.tables.map((t) => t.replace(/^erp\./, "")).join(", ")
-                  : "erp.*"}
-              </span>
+              <div className="flex items-center gap-xs shrink-0">
+                {onOpenWhyThisPlan ? (
+                  <button
+                    type="button"
+                    onClick={onOpenWhyThisPlan}
+                    className="ct-measure text-[11px] px-xs py-[2px] border border-rule-2 bg-paper text-ink-2 hover:text-ink hover:border-muted cursor-pointer"
+                  >
+                    Why this plan?
+                  </button>
+                ) : null}
+                {onDownloadPostMortem ? (
+                  <CtButton
+                    type="button"
+                    data-testid="post-mortem-pdf-btn"
+                    loading={postMortemDownloading}
+                    onClick={onDownloadPostMortem}
+                    className="!min-h-[24px] !text-[11px] !px-xs"
+                  >
+                    Post-mortem PDF
+                  </CtButton>
+                ) : null}
+              </div>
             </div>
+
+            {postMortemReceipt ? (
+              <div
+                data-testid="post-mortem-receipt-banner"
+                className="border-t border-rule pt-2xs flex flex-wrap items-center justify-between gap-xs text-[11px] ct-measure"
+              >
+                <span className="text-success truncate">
+                  Signed PDF: {postMortemReceipt.filename} (€{postMortemReceipt.costEur})
+                </span>
+                {postMortemReceipt.pdfSha256 ? (
+                  <span className="text-accent-2 shrink-0">
+                    sha:{postMortemReceipt.pdfSha256.slice(0, 10)}…
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+
+            {postMortemError ? (
+              <p role="alert" className="text-[11px] text-error">
+                {postMortemError}
+              </p>
+            ) : null}
           </header>
 
           {/* Idempotency key & SHA-256 fingerprint strip */}

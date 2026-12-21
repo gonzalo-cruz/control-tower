@@ -270,6 +270,13 @@ export interface ApiHealthResponse {
   app_mode?: AppRuntimeMode;
   external_feeds_mode?: "live" | "snapshot";
   decision_engine?: string;
+  effective_decision_engine?: string;
+  live_admin_key_required?: boolean;
+  llm_disabled?: boolean;
+  llm_max_calls_per_run?: number;
+  llm_max_cost_per_run_eur?: number;
+  llm_daily_budget_eur?: number;
+  llm_daily_spend_eur?: number;
   timestamp_utc?: string;
 }
 
@@ -1023,3 +1030,345 @@ export type ControlTowerSseEvent =
   | StreamErrorEvent;
 
 export type ControlTowerSseEventName = ControlTowerSseEvent["event"];
+
+/* --- v2.0 Contracts: Watchdog Recommendations (V20-03), Risk Envelope (V20-02), What-If/Why/Post-mortem (V20-05) --- */
+
+export type AlertSeverity = "low" | "medium" | "high" | "critical";
+export type BreachKind = "threshold" | "ewma_shock" | "threshold+ewma_shock";
+export type RecommendationStatus = "pending" | "approved" | "rejected";
+
+export interface WatchdogAlert {
+  dedupe_key: string;
+  source: string;
+  entity_id: string;
+  metric: string;
+  value: number;
+  unit: string;
+  threshold: number;
+  comparison: "ge" | "gt" | "le" | "lt";
+  severity: AlertSeverity;
+  breach_kind: BreachKind;
+  ewma_value: number;
+  previous_ewma: number | null;
+  sample_count: number;
+  observed_at: string;
+  telemetry_sha256: string;
+  description: string;
+  details: Record<string, string>;
+}
+
+export interface RecommendationAction {
+  move_type: UnlockMoveType;
+  unlock_id: string;
+  clause_id: string;
+  fork_reason: string;
+}
+
+export interface ExpectedImpact {
+  baseline_cost_eur: number;
+  expected_cost_eur: number;
+  expected_cost_delta_eur: number;
+  expected_savings_eur: number;
+  fee_eur: number;
+  expected_delay_hours: number;
+  expected_scope3_tco2e: number;
+  unmet_avoided_tonnes: number;
+  solver_status: SolverStatus;
+  counterfactual_plan_id: string;
+  counterfactual_status: SolverStatus;
+}
+
+export interface CausalShadowPrice {
+  constraint_id: string;
+  category: string;
+  shadow_price_eur_per_unit: number;
+  unit: "tonne" | "lot" | string;
+  edge_id: string | null;
+  node_id: string | null;
+  sku_id: string | null;
+  mode: string | null;
+  bucket_index: number | null;
+  bucket_label: string | null;
+  source_constraint_id: string | null;
+  current_rhs: number;
+  slack: number;
+  description: string;
+  matched_unlock_source_ids: string[];
+}
+
+export interface RecommendationCitation {
+  pdf_id: string;
+  doc_type: string;
+  entity_id: string;
+  clause_id: string;
+  page_number: number;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+}
+
+export interface RecommendationHashes {
+  alert_sha256: string;
+  trigger_evidence_sha256: string;
+  solver_evidence_sha256: string;
+  citation_sha256: string;
+  telemetry_proof_sha256: string | null;
+  dry_run_diff_sha256: string | null;
+  legal_notice_sha256: string | null;
+  evidence_sha256: string;
+}
+
+export interface RecommendationCard {
+  recommendation_id: string;
+  dedupe_key: string;
+  incident_id: string;
+  scenario_code: string | null;
+  thread_id: string;
+  source_branch_id: string;
+  trigger: WatchdogAlert;
+  action: RecommendationAction;
+  title: string;
+  summary: string;
+  expected_impact: ExpectedImpact;
+  net_roi_eur: number;
+  roi_ratio: number | null;
+  shadow_price: CausalShadowPrice;
+  citation: RecommendationCitation;
+  evidence_hashes: RecommendationHashes;
+  created_at: string;
+  card_sha256: string;
+}
+
+export interface WatchdogRecommendationRecord {
+  recommendation_id: string;
+  queue_id: number;
+  dedupe_key: string;
+  incident_id: string;
+  thread_id: string;
+  status: RecommendationStatus;
+  card: RecommendationCard;
+  card_sha256: string;
+  actor: string | null;
+  reason: string | null;
+  branch_id: string | null;
+  created_at: string;
+  updated_at: string;
+  decided_at: string | null;
+}
+
+export interface WatchdogRecommendationListResponse {
+  count: number;
+  items: WatchdogRecommendationRecord[];
+}
+
+export interface WatchdogScanResult {
+  scanned_at: string;
+  duration_ms: number;
+  sources: string[];
+  observations_evaluated: number;
+  alerts_detected: number;
+  queue_inserted: number;
+  queue_deduped: number;
+  recommendations_created: number;
+  recommendations: RecommendationCard[];
+}
+
+export interface WatchdogDecisionResult {
+  recommendation_id: string;
+  queue_id: number;
+  status: "approved" | "rejected";
+  actor: string;
+  reason: string | null;
+  branch_id: string | null;
+  decided_at: string;
+  card_sha256: string;
+  audit_event_id: number | null;
+}
+
+export interface RiskDistribution {
+  p50: number;
+  p90: number;
+  mean: number;
+  min: number;
+  max: number;
+}
+
+export interface RiskScenarioMetrics {
+  scenario_index: number;
+  scenario_seed: number;
+  event_count: number;
+  event_types: string[];
+  events_sha256: string;
+  cost_eur: number;
+  delay_hours: number;
+  scope3_tco2e: number;
+  cost_delta_eur: number;
+  delay_delta_hours: number;
+  scope3_delta_tco2e: number;
+}
+
+export interface RiskEnvelope {
+  incident_id: string;
+  seed: number;
+  scenario: string;
+  event_rate: number;
+  n_scenarios: number;
+  horizon_hours: number;
+  baseline_cost_eur: number;
+  baseline_delay_hours: number;
+  baseline_scope3_tco2e: number;
+  cost_eur: RiskDistribution;
+  delay_hours: RiskDistribution;
+  scope3_tco2e: RiskDistribution;
+  var_95_eur: number;
+  var_95_loss_eur: number;
+  events_sha256: string;
+  scenarios: RiskScenarioMetrics[];
+}
+
+export interface RiskScenarioFrame {
+  stream_id: string;
+  seq: number;
+  metrics: RiskScenarioMetrics;
+}
+
+export interface RiskEnvelopeFrame {
+  stream_id: string;
+  seq: number;
+  envelope: RiskEnvelope;
+  total_compute_ms: number;
+}
+
+export type WhatIfConstraintKind = "ban_node" | "ban_edge" | "ban_mode";
+
+export interface WhatIfConstraintInput {
+  kind: WhatIfConstraintKind;
+  target_id: string;
+  nl_text?: string;
+}
+
+export interface WhatIfConstraintDslItem {
+  kind: WhatIfConstraintKind;
+  target_id: string;
+  nl_text: string;
+  constraint_id?: string | null;
+}
+
+export interface WhatIfDsl {
+  raw_text: string | null;
+  constraints: WhatIfConstraintDslItem[];
+  warnings: string[];
+  confidence: number;
+  requires_review: boolean;
+  source: "nl" | "structured" | "mixed";
+}
+
+export interface WhatIfRequestBody {
+  nl_command?: string | null;
+  nl_text?: string | null;
+  pending_nl_constraints?: string[];
+  constraints?: WhatIfConstraintInput[];
+  thread_id?: string | null;
+  branch_id?: string | null;
+}
+
+export interface WhatIfResponse {
+  incident_id: string;
+  thread_id: string | null;
+  branch_id: string | null;
+  dsl: WhatIfDsl;
+  operator_constraints: Array<{
+    constraint_id: string;
+    kind: WhatIfConstraintKind;
+    target_id: string;
+    nl_text: string;
+  }>;
+  warnings: string[];
+  requires_review: boolean;
+  status: SolverStatus | string;
+  feasible: boolean;
+  selected_plan: Record<string, unknown> | null;
+  pareto_frontier: {
+    status?: SolverStatus;
+    plans?: Array<Record<string, unknown>>;
+    applied_constraint_ids?: string[];
+    applied_waiver_ids?: string[];
+    infeasible_reason?: string | null;
+  };
+  sensitivity_report: SensitivityReportSummary | null;
+  iis: IisConflictSummary | null;
+  cost_eur: number;
+  deterministic: boolean;
+}
+
+export interface WhyPlanMetrics {
+  total_cost_eur: number;
+  total_delay_hours: number;
+  weighted_transit_hours?: number;
+  scope3_tco2e: number;
+  vip_cliffs_triggered?: string[];
+}
+
+export type AlternativeReason =
+  | "higher_cost"
+  | "higher_delay"
+  | "higher_carbon"
+  | "pareto_tradeoff"
+  | "dominates_selected"
+  | "dominated_by_selected";
+
+export interface DiscardedAlternative {
+  plan_id: string;
+  anchor: string;
+  status: string;
+  metrics: WhyPlanMetrics;
+  delta_cost_eur: number;
+  delta_delay_hours: number;
+  delta_scope3_tco2e: number;
+  reason: AlternativeReason;
+  summary: string;
+}
+
+export interface ConstraintMarginalCost {
+  constraint_id: string;
+  kind: string;
+  target_id: string;
+  description: string;
+  binding: boolean;
+  restores_feasibility: boolean;
+  baseline_status: string;
+  relaxation_status: string;
+  baseline_cost_eur: number | null;
+  relaxed_cost_eur: number | null;
+  marginal_cost_eur: number | null;
+  marginal_delay_hours: number | null;
+  marginal_scope3_tco2e: number | null;
+  relaxed_plan_id: string | null;
+  explanation: string;
+}
+
+export interface WhyThisPlanReport {
+  incident_id: string;
+  branch_id: string | null;
+  status: string;
+  selected_plan_id: string | null;
+  selected_anchor: string | null;
+  selected_metrics: WhyPlanMetrics | null;
+  pareto_frontier_size: number;
+  alternatives: DiscardedAlternative[];
+  marginal_constraints: ConstraintMarginalCost[];
+  sensitivity_status: string | null;
+  iis_constraint_ids: string[];
+  explanation: string;
+  deterministic: boolean;
+  cost_eur: number;
+}
+
+export interface PostMortemDownloadReceipt {
+  filename: string;
+  pdfSha256: string | null;
+  signature: string | null;
+  contentSha256: string | null;
+  ledgerSignature: string | null;
+  costEur: string;
+  sizeBytes: number;
+}
