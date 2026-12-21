@@ -675,30 +675,52 @@ def _resolve_risk_problem(
     """Resolve the active branch problem/plan or fall back to a fresh baseline."""
     problem: SolverProblem | None = None
     baseline_plan: SolutionPlan | None = None
-    if payload.thread_id is not None and runtime.replay.session_exists(
-        payload.thread_id
-    ):
+    if payload.branch_id is not None and payload.thread_id is None:
+        raise ValueError("branch_id requires thread_id for branch risk")
+    if payload.thread_id is not None:
+        if not runtime.replay.session_exists(payload.thread_id):
+            raise KeyError(f"Replay thread {payload.thread_id!r} not found")
         session = runtime.replay.get_session(payload.thread_id)
-        if session.incident_id == payload.incident_id:
-            branch_id = payload.branch_id or (
-                session.order[-1] if session.order else "v1"
+        if session.incident_id != payload.incident_id:
+            raise ValueError(
+                f"Thread {payload.thread_id!r} belongs to incident "
+                f"{session.incident_id!r}, not {payload.incident_id!r}"
             )
-            branch = session.branches.get(branch_id)
-            if branch is not None:
-                state = branch.state
-                raw_problem = state.get("solver_problem") or state.get(
-                    "base_solver_problem"
+        branch_id = payload.branch_id or (session.order[-1] if session.order else "v1")
+        branch = session.branches.get(branch_id)
+        if branch is None:
+            raise KeyError(
+                f"Branch {branch_id!r} not found for thread {payload.thread_id!r}"
+            )
+        state = branch.state
+        for key in ("solver_problem", "base_solver_problem"):
+            raw_problem = state.get(key)
+            if not isinstance(raw_problem, Mapping):
+                continue
+            try:
+                problem = SolverProblem.model_validate(raw_problem)
+                break
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping invalid %s on replay branch %s: %s",
+                    key,
+                    branch_id,
+                    exc,
                 )
-                if isinstance(raw_problem, Mapping):
-                    problem = SolverProblem.model_validate(raw_problem)
-                for key in ("selected_plan", "baseline_plan", "plan"):
-                    raw_plan = state.get(key)
-                    if isinstance(raw_plan, Mapping):
-                        try:
-                            baseline_plan = SolutionPlan.model_validate(raw_plan)
-                            break
-                        except ValueError:
-                            continue
+        for key in ("selected_plan", "baseline_plan", "plan"):
+            raw_plan = state.get(key)
+            if not isinstance(raw_plan, Mapping):
+                continue
+            try:
+                baseline_plan = SolutionPlan.model_validate(raw_plan)
+                break
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping invalid %s on replay branch %s: %s",
+                    key,
+                    branch_id,
+                    exc,
+                )
     if problem is None:
         incident = runtime.get_incident(payload.incident_id)
         from control_tower.evals.runner import build_incident_problem

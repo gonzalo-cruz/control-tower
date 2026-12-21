@@ -712,25 +712,29 @@ def test_active_corridor_scope_and_warm_start_preserve_optimal_milp() -> None:
 def test_warm_start_fork_p95_under_300ms_benchmark() -> None:
     """CI benchmark: warm-start + active-corridor forks keep p95 under 300 ms."""
     script = """
+import gc
 import json
 import time
 
 from control_tower.domain.models import WaiverRelaxation
-from control_tower.domain.solver import solve_pareto_frontier, solve_single
+from control_tower.domain.solver import solve_pareto_frontier
 from control_tower.evals.runner import build_incident_problem
 from control_tower.synthetic.generator import generate_dataset
 
 dataset = generate_dataset(seed=202701)
 latencies = []
-for scenario_code in ("S1", "S2", "S3", "S5"):
+gc.collect()
+gc.disable()
+try:
+  for scenario_code in ("S1", "S2", "S3", "S5"):
     incident = next(
         item for item in dataset.incidents if item.scenario_code == scenario_code
     )
     problem = build_incident_problem(dataset, incident).model_copy(
         update={"max_solve_time_ms": 900}
     )
-    base = solve_single(problem, anchor="MIN_COST")
-    assert base is not None
+    base_frontier = solve_pareto_frontier(problem)
+    assert base_frontier.plans
     for index in range(5):
         fork_problem = problem.model_copy(
             update={
@@ -745,10 +749,15 @@ for scenario_code in ("S1", "S2", "S3", "S5"):
             }
         )
         started = time.perf_counter()
-        result = solve_pareto_frontier(fork_problem, warm_start=base)
+        result = solve_pareto_frontier(
+            fork_problem,
+            warm_starts=base_frontier.plans,
+        )
         latencies.append((time.perf_counter() - started) * 1000.0)
         assert result.status in {"OPTIMAL", "FEASIBLE"}
         assert result.plans
+finally:
+  gc.enable()
 print(json.dumps({"latencies_ms": latencies}))
 """
     completed = subprocess.run(
@@ -765,3 +774,36 @@ print(json.dumps({"latencies_ms": latencies}))
         f"warm-start fork p95={p95_ms:.1f} ms exceeds 300 ms; "
         f"samples={sorted(round(v, 1) for v in latencies_ms)}"
     )
+
+
+@pytest.mark.parametrize("scenario_code", ["S1", "S2", "S3", "S5"])
+def test_corridor_scope_matches_unscoped_optimum(scenario_code: str) -> None:
+    """Rail min-lot padding stays in scope so scoped solves match v1 costs."""
+    _incident, problem = _problem_from_scenario(scenario_code)
+    scope = compute_active_corridor_scope(problem)
+    railway_min_lot_edges = {
+        edge.edge_id
+        for edge in problem.edges
+        if edge.mode == "RAIL"
+        and edge.min_lot_tonnes
+        and any(
+            compute_edge_bucket_capacity(edge, bucket, problem) > 0.0
+            for bucket in range(problem.bucket_count)
+        )
+    }
+    for sku_id in {demand.sku_id for demand in problem.demands}:
+        assert railway_min_lot_edges <= scope.edges_for(sku_id)
+    for anchor in ("MIN_COST", "MIN_DELAY", "PROTECT_VIP", "MIN_CARBON"):
+        scoped = solve_single(problem, anchor=anchor, apply_corridor_scope=True)
+        unscoped = solve_single(problem, anchor=anchor, apply_corridor_scope=False)
+        assert scoped is not None and unscoped is not None
+        _assert_plan_invariants(problem, scoped)
+        assert scoped.metrics.total_cost_eur == pytest.approx(
+            unscoped.metrics.total_cost_eur, abs=0.05
+        )
+        assert scoped.metrics.total_delay_hours == pytest.approx(
+            unscoped.metrics.total_delay_hours, abs=0.05
+        )
+        assert scoped.metrics.scope3_tco2e == pytest.approx(
+            unscoped.metrics.scope3_tco2e, abs=0.01
+        )

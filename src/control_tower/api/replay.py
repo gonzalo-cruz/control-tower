@@ -592,9 +592,35 @@ def _warm_start_from_state(state: Mapping[str, Any]) -> SolutionPlan | None:
             continue
         try:
             return SolutionPlan.model_validate(raw)
-        except ValueError:
+        except ValueError as exc:
+            logger.debug("Ignoring invalid warm-start plan key %s: %s", key, exc)
             continue
     return None
+
+
+def _warm_starts_from_state(state: Mapping[str, Any]) -> tuple[SolutionPlan, ...]:
+    """Extract recorded parent frontier plans keyed by their objective weights."""
+    plans: list[SolutionPlan] = []
+    seen_ids: set[str] = set()
+    frontier = state.get("pareto_frontier")
+    if isinstance(frontier, Mapping):
+        raw_plans = frontier.get("plans") or ()
+        if isinstance(raw_plans, Sequence) and not isinstance(raw_plans, str | bytes):
+            for raw_plan in raw_plans:
+                if not isinstance(raw_plan, Mapping):
+                    continue
+                try:
+                    plan = SolutionPlan.model_validate(raw_plan)
+                except ValueError as exc:
+                    logger.debug("Ignoring invalid warm-start frontier plan: %s", exc)
+                    continue
+                if plan.plan_id not in seen_ids:
+                    plans.append(plan)
+                    seen_ids.add(plan.plan_id)
+    fallback = _warm_start_from_state(state)
+    if fallback is not None and fallback.plan_id not in seen_ids:
+        plans.append(fallback)
+    return tuple(plans)
 
 
 def _select_primary_plan(frontier: ParetoFrontierResult) -> SolutionPlan | None:
@@ -681,6 +707,7 @@ def _solve_frontier_and_sensitivity(
     problem: SolverProblem,
     *,
     warm_start: SolutionPlan | None = None,
+    warm_starts: Sequence[SolutionPlan] = (),
 ) -> tuple[ParetoFrontierResult, SensitivityReport | None, SolutionPlan | None]:
     """Solve the multi-period Pareto frontier and sensitivity concurrently.
 
@@ -704,6 +731,7 @@ def _solve_frontier_and_sensitivity(
         problem,
         on_primary_plan=_analyze,
         warm_start=warm_start,
+        warm_starts=warm_starts,
     )
     selected = _select_primary_plan(frontier)
     report: SensitivityReport | None = None
@@ -1160,6 +1188,7 @@ class ReplayEngine:
         *,
         interactive: bool,
         warm_start: SolutionPlan | None = None,
+        warm_starts: Sequence[SolutionPlan] = (),
     ) -> None:
         try:
             self._acquire_compute(interactive=interactive)
@@ -1167,6 +1196,7 @@ class ReplayEngine:
                 result = _solve_frontier_and_sensitivity(
                     problem,
                     warm_start=warm_start,
+                    warm_starts=warm_starts,
                 )
             finally:
                 self._release_compute()
@@ -1217,6 +1247,7 @@ class ReplayEngine:
         problem: SolverProblem,
         *,
         warm_start: SolutionPlan | None = None,
+        warm_starts: Sequence[SolutionPlan] = (),
     ) -> tuple[ParetoFrontierResult, SensitivityReport | None, SolutionPlan | None]:
         """Solve a live MILP frontier+sensitivity, deduplicated by problem hash.
 
@@ -1232,7 +1263,11 @@ class ReplayEngine:
                 thread = threading.Thread(
                     target=self._solve_into_future,
                     args=(key, future, problem),
-                    kwargs={"interactive": True, "warm_start": warm_start},
+                    kwargs={
+                        "interactive": True,
+                        "warm_start": warm_start,
+                        "warm_starts": warm_starts,
+                    },
                     name="replay-solver",
                     daemon=True,
                 )
@@ -1748,9 +1783,11 @@ class ReplayEngine:
             base_problem, parsed_constraints, selected_waivers
         )
         warm_start = _warm_start_from_state(parent_branch.state)
+        warm_starts = _warm_starts_from_state(parent_branch.state)
         frontier, sensitivity, selected = runtime.replay.solve_problem(
             effective_problem,
             warm_start=warm_start,
+            warm_starts=warm_starts,
         )
         if sensitivity is None:
             sensitivity = analyze_sensitivity(

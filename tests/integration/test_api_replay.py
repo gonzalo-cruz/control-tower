@@ -14,11 +14,15 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+import control_tower.api.replay as replay_module
 from control_tower.api.main import create_app
 from control_tower.api.replay import ReplayEngine
 from control_tower.api.runtime import DEFAULT_REPLAY_DIR, ApiRuntime
 from control_tower.config import Settings
-from control_tower.domain.models import SolverProblem
+from control_tower.domain.models import SolutionPlan, SolverProblem
+from control_tower.domain.solver import (
+    solve_pareto_frontier as original_solve_pareto_frontier,
+)
 from control_tower.graph.llm import OpenAICompatibleLLM
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -570,3 +574,54 @@ def test_replay_all_headline_scenarios_s1_to_s5_e2e(
             }
             assert unlock_interrupt["dry_run_diff"]["diff_sha256"]
             assert not _by_type(unlock_events, "error")
+
+
+def test_replay_fork_propagates_parent_plan_warm_start(
+    replay_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Production replay wiring passes the parent plan as warm_start to forks."""
+    client: TestClient = replay_env["client"]
+    captured: list[tuple[Any, Any]] = []
+
+    def _spy(problem: Any, *args: Any, **kwargs: Any) -> Any:
+        captured.append((kwargs.get("warm_start"), kwargs.get("warm_starts")))
+        return original_solve_pareto_frontier(problem, *args, **kwargs)
+
+    monkeypatch.setattr(replay_module, "solve_pareto_frontier", _spy)
+    thread_id = f"replay-warm-{uuid.uuid4().hex[:10]}"
+    run_response = client.post(
+        f"/incidents/{S1_INCIDENT_ID}/run",
+        json={"thread_id": thread_id},
+    )
+    assert run_response.status_code == 200
+    # Background pre-warm solves use no parent plan; clear before the fork.
+    captured.clear()
+
+    bad_branch = client.post(
+        "/risk/envelope",
+        json={
+            "incident_id": S1_INCIDENT_ID,
+            "thread_id": thread_id,
+            "branch_id": "fork-missing",
+            "n_scenarios": 20,
+        },
+    )
+    assert bad_branch.status_code == 404
+
+    fork_response = client.post(
+        f"/incidents/{S1_INCIDENT_ID}/time-travel",
+        json={
+            "thread_id": thread_id,
+            "nl_command": "No uses ferrocarril",
+        },
+    )
+    assert fork_response.status_code == 200
+    fork_events = _parse_sse(fork_response.text)
+    assert not _by_type(fork_events, "error")
+    warm_plans = [item for item in captured if item[0] is not None]
+    assert warm_plans
+    assert isinstance(warm_plans[-1][0], SolutionPlan)
+    assert warm_plans[-1][0].flows
+    assert warm_plans[-1][0].metrics.total_cost_eur > 0.0
+    assert any(item[1] for item in captured)
