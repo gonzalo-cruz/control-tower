@@ -28,6 +28,7 @@ dependencies = [
 eval = "control_tower.evals.runner:main"
 chaos = "control_tower.evals.chaos:main"
 gate = "control_tower.evals.gate:main"
+record-replays = "control_tower.api.replay_recording:main"
 
 [build-system]
 requires = ["uv_build>=0.11.14,<0.12.0"]

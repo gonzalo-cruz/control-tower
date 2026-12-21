@@ -381,16 +381,55 @@ function normalizeUnlockMoves(
       title: String(obj.title ?? obj.label ?? `${mechanism} (${clauseId || waiverId})`),
       mechanism,
       clause_id: clauseId,
+      entity_id: typeof obj.entity_id === "string" ? obj.entity_id : null,
       fee_eur: fee,
       gross_savings_eur: gross,
       net_roi_eur: net,
       roi_multiple: finiteNumber(obj.roi_multiple),
+      baseline_cost_eur: finiteNumber(obj.baseline_cost_eur),
+      counterfactual_cost_eur: finiteNumber(obj.counterfactual_cost_eur),
+      counterfactual_status:
+        typeof obj.counterfactual_status === "string"
+          ? (obj.counterfactual_status as UnlockMoveSummary["counterfactual_status"])
+          : null,
+      rescues_infeasible:
+        typeof obj.rescues_infeasible === "boolean"
+          ? obj.rescues_infeasible
+          : undefined,
+      unmet_avoided_tonnes: finiteNumber(obj.unmet_avoided_tonnes) ?? undefined,
+      roi_verified:
+        typeof obj.roi_verified === "boolean" ? obj.roi_verified : undefined,
+      verified: typeof obj.verified === "boolean" ? obj.verified : undefined,
+      solve_time_ms: finiteNumber(obj.solve_time_ms),
+      source_bottleneck_ids: Array.isArray(obj.source_bottleneck_ids)
+        ? obj.source_bottleneck_ids.map(String)
+        : undefined,
       telemetry_sha256:
         typeof obj.telemetry_sha256 === "string" ? obj.telemetry_sha256 : null,
       notice_deadline_hours: finiteNumber(obj.notice_deadline_hours),
       citation:
         obj.citation && typeof obj.citation === "object"
-          ? (obj.citation as UnlockMoveSummary["citation"])
+          ? {
+              pdf_id: String(
+                (obj.citation as Record<string, unknown>).pdf_id ?? "",
+              ),
+              page_number:
+                Number((obj.citation as Record<string, unknown>).page_number) || 1,
+              clause_id: String(
+                (obj.citation as Record<string, unknown>).clause_id ?? clauseId,
+              ),
+              bbox: normalizeBbox(
+                (obj.citation as Record<string, unknown>).bbox ??
+                  (obj.citation as Record<string, unknown>).bbox_json,
+              ),
+              verbatim_quote: String(
+                (obj.citation as Record<string, unknown>).verbatim_quote ?? "",
+              ),
+              doc_type:
+                typeof (obj.citation as Record<string, unknown>).doc_type === "string"
+                  ? String((obj.citation as Record<string, unknown>).doc_type)
+                  : undefined,
+            }
           : obj.pdf_id
             ? {
                 pdf_id: String(obj.pdf_id),

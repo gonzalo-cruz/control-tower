@@ -778,7 +778,8 @@ export function decodeControlTowerEvent(
 
   if (candidateEvent === "interrupt_waiting") {
     const payload = asRecord(record.payload);
-    const dryRun = asRecord(payload?.dry_run_artifact);
+    const dryRun =
+      asRecord(payload?.dry_run_artifact) ?? asRecord(payload?.dry_run_diff);
     return {
       ...record,
       ...base,
