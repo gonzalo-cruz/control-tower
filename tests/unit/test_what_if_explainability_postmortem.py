@@ -6,7 +6,10 @@ from datetime import UTC, datetime
 
 import pytest
 
-from control_tower.domain.explainability import build_why_this_plan
+from control_tower.domain.explainability import (
+    _alternative_reason,
+    build_why_this_plan,
+)
 from control_tower.domain.models import OperatorConstraint, SolverProblem
 from control_tower.domain.solver import solve_pareto_frontier, solve_single
 from control_tower.domain.what_if import (
@@ -20,6 +23,7 @@ from control_tower.reporting.post_mortem import (
     PostMortemCitation,
     PostMortemContent,
     PostMortemLedgerEntry,
+    PostMortemTelemetryProof,
     build_post_mortem_pdf,
     compute_ledger_signature,
     verify_post_mortem_pdf,
@@ -105,9 +109,32 @@ def test_why_this_plan_reports_alternatives_and_marginal_constraint_costs() -> N
     assert marginal["OP-BAN-MODE-SEA"].marginal_cost_eur is not None
     assert marginal["OP-BAN-MODE-SEA"].marginal_cost_eur >= 0.0
     assert marginal["OP-BAN-MODE-SEA"].relaxed_plan_id
-    first_payload = first.model_dump(mode="json", exclude={"solve_time_ms"})
-    second_payload = second.model_dump(mode="json", exclude={"solve_time_ms"})
+    first_payload = first.model_dump(mode="json")
+    second_payload = second.model_dump(mode="json")
     assert first_payload == second_payload
+
+
+def test_alternative_reason_distinguishes_dominates_and_dominated_cases() -> None:
+    assert (
+        _alternative_reason(delta_cost=-10.0, delta_delay=-5.0, delta_carbon=-1.0)
+        == "dominates_selected"
+    )
+    assert (
+        _alternative_reason(delta_cost=10.0, delta_delay=5.0, delta_carbon=1.0)
+        == "dominated_by_selected"
+    )
+    assert (
+        _alternative_reason(delta_cost=10.0, delta_delay=1.0, delta_carbon=0.5)
+        == "dominated_by_selected"
+    )
+    assert (
+        _alternative_reason(delta_cost=-10.0, delta_delay=-1.0, delta_carbon=0.0)
+        == "dominates_selected"
+    )
+    assert (
+        _alternative_reason(delta_cost=10.0, delta_delay=-5.0, delta_carbon=0.0)
+        == "pareto_tradeoff"
+    )
 
 
 def test_infeasible_why_this_plan_identifies_feasibility_restoring_relaxation() -> None:
@@ -195,3 +222,47 @@ def test_post_mortem_pdf_is_deterministic_signed_and_tamper_evident() -> None:
         verify_post_mortem_pdf(first.pdf_bytes, expected_signature="0" * 64).valid
         is False
     )
+
+
+def test_post_mortem_pdf_escapes_special_chars_in_preformatted_blocks() -> None:
+    entry = PostMortemLedgerEntry(
+        idempotency_key="INC-F1-01:v1:PLAN&<1>",
+        incident_id="INC-F1-01",
+        thread_id="thread-1",
+        branch_id="v1",
+        selected_plan="PLAN<&>1",
+        diff_sha256="c" * 64,
+        legal_notice_sha256="d" * 64,
+        rows_affected=1,
+        executed_by="ops & <lead>",
+        executed_at=datetime(2027, 1, 1, 12, 0, tzinfo=UTC),
+    )
+    content = PostMortemContent(
+        incident_id="INC-F1-01",
+        thread_id="thread-1",
+        branch_id="v1",
+        selected_plan="PLAN<&>1",
+        ledger_entries=(entry,),
+        telemetry_proofs=(
+            PostMortemTelemetryProof(
+                feed="open_meteo_weather&<marine>",
+                sha256="e" * 64,
+            ),
+        ),
+    )
+    bundle = build_post_mortem_pdf(content)
+    assert (
+        verify_post_mortem_pdf(
+            bundle.pdf_bytes,
+            expected_signature=bundle.signature,
+            expected_pdf_sha256=bundle.pdf_sha256,
+        ).valid
+        is True
+    )
+    import pymupdf
+
+    with pymupdf.open(stream=bundle.pdf_bytes, filetype="pdf") as document:  # type: ignore[no-untyped-call]
+        text = "\n".join(page.get_text("text") for page in document)
+    assert "INC-F1-01:v1:PLAN&<1>" in text
+    assert "ops & <lead>" in text
+    assert "open_meteo_weather&<marine>" in text

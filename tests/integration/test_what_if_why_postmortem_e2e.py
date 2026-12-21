@@ -95,6 +95,16 @@ def test_what_if_multi_restriction_feasible_and_exact_iis_infeasible(
     assert payload["sensitivity_report"]["status"] == "FEASIBLE"
     assert payload["cost_eur"] == 0.0
     assert payload["deterministic"] is True
+    repeat_feasible = client.post(
+        f"/incidents/{S1_INCIDENT_ID}/what-if",
+        json={
+            "nl_command": (
+                "No uses el transporte maritimo ni transporte por ferrocarril"
+            )
+        },
+    )
+    assert repeat_feasible.status_code == 200
+    assert repeat_feasible.json() == payload
 
     infeasible = client.post(
         f"/incidents/{S1_INCIDENT_ID}/what-if",
@@ -146,6 +156,9 @@ def test_why_this_plan_endpoint_and_infeasible_branch(
     assert "RAIL-MIN-LOTS" in marginal
     assert "ADR-SEGREGATION" in marginal
     assert marginal["RAIL-MIN-LOTS"]["marginal_cost_eur"] is not None
+    repeat_report = client.get(f"/incidents/{S1_INCIDENT_ID}/why-this-plan")
+    assert repeat_report.status_code == 200
+    assert repeat_report.json() == report
 
     thread_id = f"why-e2e-{uuid.uuid4().hex[:8]}"
     run = client.post(

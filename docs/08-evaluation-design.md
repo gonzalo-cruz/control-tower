@@ -204,8 +204,12 @@ scenarios, and scores six v2.0 metrics:
 | `zero_recompute_rate` | `== 100%` |
 | `llm_cost_eur_per_event` | `== 0.0 EUR/event` |
 
-Artifacts: `data/evals/eval_events_dev.{json,md}`. Gate:
-`uv run gate --events-dev-report data/evals/eval_events_dev.json` (or pass the
-report to `--eval-report`, which auto-detects `split=events_dev`) recomputes all
-metrics from `metadata.event_outcomes` and fails closed if any event outcome is
-regressed or golden isolation is broken.
+Artifacts: `data/evals/eval_events_dev.{json,md}`. Fork latency is a runtime
+benchmark recorded separately under `metadata.runtime_fork_latencies_ms` so the
+per-event `event_outcomes` contract stays free of wall-clock fields. Gate:
+`uv run gate --eval-report data/evals/eval_events_dev.json` (or pass the
+report to `--events-dev-report`, which also gates the default v1 `eval_dev`
+report fail-closed) recomputes all metrics from `metadata.event_outcomes`,
+validates every outcome `incident_id` against the seeded `dev` split and its
+disjointness from `golden`, and fails closed if any event outcome is regressed
+or golden isolation is broken.

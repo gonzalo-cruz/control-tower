@@ -16,7 +16,6 @@ identical reports.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -39,6 +38,7 @@ AlternativeReason = Literal[
     "higher_delay",
     "higher_carbon",
     "pareto_tradeoff",
+    "dominates_selected",
     "dominated_by_selected",
 ]
 
@@ -104,7 +104,6 @@ class WhyThisPlanReport(BaseModel):
     explanation: str
     deterministic: bool = True
     cost_eur: float = Field(default=0.0, ge=0.0)
-    solve_time_ms: float = Field(default=0.0, ge=0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,16 +121,23 @@ def _alternative_reason(
     delta_delay: float,
     delta_carbon: float,
 ) -> AlternativeReason:
-    if delta_cost > _EPS and delta_delay > _EPS and delta_carbon > _EPS:
+    deltas = (delta_cost, delta_delay, delta_carbon)
+    # Alternative is no worse than the selected plan on every axis.
+    if all(delta <= _EPS for delta in deltas):
+        if any(delta < -_EPS for delta in deltas):
+            return "dominates_selected"
+        return "pareto_tradeoff"
+    # Alternative is no better than the selected plan on every axis.
+    if all(delta >= -_EPS for delta in deltas):
+        if any(delta > _EPS for delta in deltas):
+            return "dominated_by_selected"
+        return "pareto_tradeoff"
+    if delta_cost > _EPS and abs(delta_delay) <= _EPS and abs(delta_carbon) <= _EPS:
         return "higher_cost"
-    if delta_cost <= _EPS and delta_delay <= _EPS and delta_carbon <= _EPS:
-        return "dominated_by_selected"
-    if delta_delay > _EPS and delta_cost <= _EPS and delta_carbon <= _EPS:
+    if delta_delay > _EPS and abs(delta_cost) <= _EPS and abs(delta_carbon) <= _EPS:
         return "higher_delay"
-    if delta_carbon > _EPS and delta_cost <= _EPS and delta_delay <= _EPS:
+    if delta_carbon > _EPS and abs(delta_cost) <= _EPS and abs(delta_delay) <= _EPS:
         return "higher_carbon"
-    if delta_cost > _EPS and delta_delay <= _EPS and delta_carbon <= _EPS:
-        return "higher_cost"
     return "pareto_tradeoff"
 
 
@@ -348,7 +354,6 @@ def build_why_this_plan(
     Returns:
         A deterministic :class:`WhyThisPlanReport`.
     """
-    started = time.perf_counter()
     baseline_status = frontier.status
     alternatives = (
         _discarded_alternatives(frontier, selected_plan)
@@ -405,7 +410,6 @@ def build_why_this_plan(
         explanation=explanation,
         deterministic=True,
         cost_eur=0.0,
-        solve_time_ms=round((time.perf_counter() - started) * 1000.0, 2),
     )
 
 

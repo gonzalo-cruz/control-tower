@@ -19,15 +19,15 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 import pymupdf
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
     Paragraph,
-    Preformatted,
     SimpleDocTemplate,
     Spacer,
+    XPreformatted,
 )
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -38,6 +38,13 @@ _FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
     "content_sha256": re.compile(r"Content-SHA256:\s*([0-9a-f\s]{64,})"),
     "ledger_signature": re.compile(r"Ledger-Signature:\s*([0-9a-f\s]{64,})"),
 }
+
+
+def _validate_printable(value: str) -> str:
+    """Reject control characters that cannot be safely rendered in a PDF."""
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("post-mortem text fields must not contain control chars")
+    return value
 
 
 class PostMortemLedgerEntry(BaseModel):
@@ -55,6 +62,18 @@ class PostMortemLedgerEntry(BaseModel):
     rows_affected: int = Field(ge=0)
     executed_by: str = Field(min_length=1)
     executed_at: datetime
+
+    @field_validator(
+        "idempotency_key",
+        "incident_id",
+        "thread_id",
+        "branch_id",
+        "selected_plan",
+        "executed_by",
+    )
+    @classmethod
+    def _printable(cls, value: str) -> str:
+        return _validate_printable(value)
 
 
 class PostMortemBranch(BaseModel):
@@ -92,6 +111,11 @@ class PostMortemTelemetryProof(BaseModel):
 
     feed: str = Field(min_length=1)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("feed")
+    @classmethod
+    def _printable_feed(cls, value: str) -> str:
+        return _validate_printable(value)
 
 
 class PostMortemContent(BaseModel):
@@ -217,6 +241,10 @@ def _paragraph(text: str, style: ParagraphStyle) -> Paragraph:
     return Paragraph(escape(text), style)
 
 
+def _mono(text: str, style: ParagraphStyle) -> XPreformatted:
+    return XPreformatted(escape(text), style)
+
+
 def _render_pdf(
     content: PostMortemContent,
     *,
@@ -253,7 +281,7 @@ def _render_pdf(
             styles["body"],
         ),
         Spacer(1, 4 * mm),
-        Preformatted(
+        _mono(
             "\n".join(
                 [
                     f"Post-Mortem-Signature: {signature}",
@@ -267,7 +295,7 @@ def _render_pdf(
     ]
     for entry in content.ledger_entries:
         story.append(
-            Preformatted(
+            _mono(
                 "\n".join(
                     [
                         f"Idempotency-Key: {entry.idempotency_key}",
@@ -321,7 +349,7 @@ def _render_pdf(
         story.append(_paragraph("Telemetry provenance", styles["heading"]))
         for proof in content.telemetry_proofs:
             story.append(
-                Preformatted(
+                _mono(
                     f"{proof.feed}: {proof.sha256}",
                     styles["mono"],
                 )

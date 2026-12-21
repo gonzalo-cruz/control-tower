@@ -601,6 +601,32 @@ def evaluate_events_dev_report(
             "events_dev:event_outcomes_schema",
             "every event outcome must be a JSON object",
         )
+    try:
+        from control_tower.synthetic.generator import generate_dataset
+
+        dev_ids = {
+            item.incident_id
+            for item in generate_dataset(seed=report.seed, split="dev").incidents
+        }
+        golden_ids = {
+            item.incident_id
+            for item in generate_dataset(seed=report.seed, split="golden").incidents
+        }
+    except Exception as exc:  # pragma: no cover - defensive isolation guard
+        return _invalid_check(
+            "events_dev:golden_isolation",
+            f"could not derive split incident ids for seed={report.seed}: {exc}",
+        )
+    observed_ids = {outcome.incident_id for outcome in outcomes}
+    golden_overlap = sorted(observed_ids & golden_ids)
+    non_dev_ids = sorted(observed_ids - dev_ids)
+    isolation_passed = (
+        report.metadata.get("source_split") == "dev"
+        and report.metadata.get("golden_split_isolated") is True
+        and report.metadata.get("golden_incidents_used") == 0
+        and not golden_overlap
+        and not non_dev_ids
+    )
     checks: list[GateCheck] = [
         GateCheck(
             name="events_dev:split",
@@ -624,19 +650,20 @@ def evaluate_events_dev_report(
         ),
         GateCheck(
             name="events_dev:golden_isolation",
-            passed=(
-                report.metadata.get("source_split") == "dev"
-                and report.metadata.get("golden_split_isolated") is True
-                and report.metadata.get("golden_incidents_used") == 0
-            ),
+            passed=isolation_passed,
             observed=(
                 f"source_split={report.metadata.get('source_split')}, "
                 "golden_split_isolated="
                 f"{report.metadata.get('golden_split_isolated')}, "
                 f"golden_incidents_used="
-                f"{report.metadata.get('golden_incidents_used')}"
+                f"{report.metadata.get('golden_incidents_used')}, "
+                f"golden_overlap={len(golden_overlap)}, "
+                f"non_dev_ids={len(non_dev_ids)}"
             ),
-            threshold="source_split=dev & 0 golden incidents used",
+            threshold=(
+                "source_split=dev, 0 golden incidents used, all outcome "
+                "incident_ids in dev and disjoint from golden"
+            ),
         ),
     ]
     if not outcomes:
@@ -649,7 +676,21 @@ def evaluate_events_dev_report(
             )
         )
         return _build_report(checks)
-    computed = compute_events_dev_metrics(outcomes)
+    raw_latencies = report.metadata.get("runtime_fork_latencies_ms")
+    fork_latencies: list[float] | None = None
+    if isinstance(raw_latencies, list):
+        parsed: list[float] = []
+        for item in raw_latencies:
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                parsed = []
+                break
+            parsed.append(float(item))
+        if len(parsed) == len(raw_latencies):
+            fork_latencies = parsed
+    computed = compute_events_dev_metrics(
+        outcomes,
+        fork_latencies_ms=fork_latencies,
+    )
     computed_names = tuple(metric.name for metric in computed)
     checks.append(
         GateCheck(
@@ -756,8 +797,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval-report",
         type=Path,
-        default=None,
-        help=f"Path to eval_<split>.json (default: {DEFAULT_EVAL_REPORT}).",
+        default=DEFAULT_EVAL_REPORT,
+        help=(
+            "Path to eval_<split>.json (default: "
+            f"{DEFAULT_EVAL_REPORT}; auto-detects events_dev split)."
+        ),
     )
     parser.add_argument(
         "--events-dev-report",
@@ -787,15 +831,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     reports: list[GateReport] = []
     eval_path = args.eval_report
-    if eval_path is None and args.events_dev_report is None:
-        eval_path = DEFAULT_EVAL_REPORT
-    if eval_path is not None:
-        try:
-            eval_payload = _load_json_report(eval_path)
-        except (OSError, ValueError) as exc:
-            logger.error("Could not read eval report %s: %s", eval_path, exc)
-            return 1
-        reports.append(evaluate_eval_report(eval_payload))
+    try:
+        eval_payload = _load_json_report(eval_path)
+    except (OSError, ValueError) as exc:
+        logger.error("Could not read eval report %s: %s", eval_path, exc)
+        return 1
+    reports.append(evaluate_eval_report(eval_payload))
     if args.events_dev_report is not None:
         try:
             events_payload = _load_json_report(args.events_dev_report)

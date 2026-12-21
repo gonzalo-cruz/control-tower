@@ -223,7 +223,6 @@ class WhatIfResponse(BaseModel):
     pareto_frontier: ParetoFrontierResult
     sensitivity_report: SensitivityReport | None = None
     iis: IISConflict | None = None
-    solve_time_ms: float = Field(default=0.0, ge=0.0)
     cost_eur: float = Field(default=0.0, ge=0.0)
     deterministic: bool = True
 

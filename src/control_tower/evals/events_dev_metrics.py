@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from control_tower.evals.metrics import MetricResult, percentile
 
@@ -52,17 +52,29 @@ class EventsDevOutcome(BaseModel):
     recommendation_accepted: bool
     plan_status: str = Field(min_length=1)
     p90_predicted_eur: float = Field(ge=0.0)
-    realized_cost_eur: float = Field(ge=0.0)
-    p90_covered: bool
-    fork_latency_ms: float = Field(ge=0.0)
+    p90_holdout_total: int = Field(default=1, ge=1)
+    p90_covered_count: int = Field(default=0, ge=0)
     zero_recompute: bool
     llm_cost_eur: float = Field(ge=0.0)
+    decision_engine: str = "deterministic"
+
+    @model_validator(mode="after")
+    def _validate_holdout(self) -> Self:
+        if self.p90_covered_count > self.p90_holdout_total:
+            raise ValueError("p90_covered_count cannot exceed p90_holdout_total")
+        return self
 
 
 def compute_events_dev_metrics(
     outcomes: Sequence[EventsDevOutcome],
+    *,
+    fork_latencies_ms: Sequence[float] | None = None,
 ) -> tuple[MetricResult, ...]:
-    """Compute the six thresholded ``events_dev`` metrics from event outcomes."""
+    """Compute the six thresholded ``events_dev`` metrics from event outcomes.
+
+    Fork latency is supplied separately as a runtime benchmark sample so the
+    deterministic per-event outcome contract stays free of wall-clock fields.
+    """
     count = len(outcomes)
     if count == 0:
         return tuple(
@@ -78,15 +90,23 @@ def compute_events_dev_metrics(
         )
     detected = sum(1 for item in outcomes if item.detected)
     accepted = sum(1 for item in outcomes if item.recommendation_accepted)
-    covered = sum(1 for item in outcomes if item.p90_covered)
+    holdout_total = sum(item.p90_holdout_total for item in outcomes)
+    covered = sum(item.p90_covered_count for item in outcomes)
     zero_recompute = sum(1 for item in outcomes if item.zero_recompute)
     detection_pct = round(100.0 * detected / count, 4)
     acceptance_pct = round(100.0 * accepted / count, 4)
-    coverage_pct = round(100.0 * covered / count, 4)
+    coverage_pct = round(100.0 * covered / holdout_total, 4) if holdout_total else 0.0
     zero_pct = round(100.0 * zero_recompute / count, 4)
-    latencies = [item.fork_latency_ms for item in outcomes]
-    fork_p50 = percentile(latencies, 50.0)
-    fork_p95 = percentile(latencies, 95.0)
+    latency_values = (
+        [float(value) for value in fork_latencies_ms]
+        if fork_latencies_ms is not None
+        else []
+    )
+    latency_valid = len(latency_values) == count and all(
+        value >= 0.0 and math.isfinite(value) for value in latency_values
+    )
+    fork_p50 = percentile(latency_values, 50.0) if latency_valid else 0.0
+    fork_p95 = percentile(latency_values, 95.0) if latency_valid else 0.0
     mean_llm_cost = round(sum(item.llm_cost_eur for item in outcomes) / count, 8)
     return (
         MetricResult(
@@ -111,19 +131,24 @@ def compute_events_dev_metrics(
             unit="%",
             threshold=EVENTS_DEV_THRESHOLDS["p90_calibration_coverage"],
             passed=coverage_pct >= 80.0,
-            details={"covered": covered, "total": count},
+            details={
+                "covered": covered,
+                "holdout_total": holdout_total,
+                "events": count,
+            },
         ),
         MetricResult(
             name="fork_p95_latency_ms",
             value=fork_p95,
             unit="ms",
             threshold=EVENTS_DEV_THRESHOLDS["fork_p95_latency_ms"],
-            passed=fork_p95 < 300.0,
+            passed=latency_valid and fork_p95 < 300.0,
             details={
                 "p50_ms": fork_p50,
                 "p95_ms": fork_p95,
-                "max_ms": round(max(latencies), 4),
-                "samples": count,
+                "max_ms": round(max(latency_values), 4) if latency_values else 0.0,
+                "samples": len(latency_values),
+                "valid": latency_valid,
             },
         ),
         MetricResult(

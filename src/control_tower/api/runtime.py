@@ -1031,7 +1031,6 @@ class ApiRuntime:
         state: Mapping[str, Any] | None = None,
     ) -> WhatIfResponse:
         """Parse multi-restriction NL/DSL and solve the effective MILP problem."""
-        started = time.perf_counter()
         incident = self.get_incident(incident_id)
         problem = self._base_problem(incident)
         resolved_branch = request.branch_id
@@ -1107,7 +1106,6 @@ class ApiRuntime:
             pareto_frontier=frontier,
             sensitivity_report=sensitivity,
             iis=iis,
-            solve_time_ms=round((time.perf_counter() - started) * 1000.0, 2),
             cost_eur=0.0,
             deterministic=True,
         )
