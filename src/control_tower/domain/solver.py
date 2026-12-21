@@ -68,6 +68,9 @@ _FAST_RELATIVE_MIP_GAP = 0.02
 _FALLBACK_RELATIVE_MIP_GAP = 0.01
 _SPOT_TIEBREAK_EUR = 0.05
 _SCIP_FAST_PARAMS = "separating/maxrounds = 2\npresolving/maxrounds = 3"
+# Interactive warm-start forks are anytime solves: cap each concurrent fast
+# profile to leave headroom inside the <300 ms Time-Travel SLA.
+_WARM_FORK_PROFILE_LIMIT_MS = 150
 
 # Zero-delay Pareto probes use small symmetry-breaking tie-breaks (EUR impact
 # < 0.05%) to collapse branch-and-bound degeneracy across identical corridors.
@@ -191,6 +194,29 @@ _FALLBACK_PROFILES: tuple[tuple[ParetoAnchor, ObjectiveWeights], ...] = (
 _ANCHOR_WEIGHTS: dict[ParetoAnchor, ObjectiveWeights] = dict(_FALLBACK_PROFILES)
 
 
+@dataclass(frozen=True, slots=True)
+class CorridorScope:
+    """Active supply-to-demand corridor edges reachable per demanded SKU (D22).
+
+    Scoping removes variables for ``(edge, sku)`` pairs that cannot carry flow
+    from any reachable stock/replenishment source to a customer that actually
+    demands that SKU. Because every lane cost and emission factor is
+    non-negative, pruning deadhead corridors preserves all optimal plans while
+    keeping fork solve times inside the interactive ``<300 ms`` SLA.
+    """
+
+    edge_ids_by_sku: dict[str, frozenset[str]]
+
+    def edges_for(self, sku_id: str) -> frozenset[str]:
+        """Return active edge ids for ``sku_id`` (empty when unreachable)."""
+        return self.edge_ids_by_sku.get(sku_id, frozenset())
+
+    @property
+    def edge_ids(self) -> frozenset[str]:
+        """Return the union of active edge ids across all demanded SKUs."""
+        return frozenset().union(*self.edge_ids_by_sku.values())
+
+
 @dataclass(frozen=True)
 class _ActiveWaiverState:
     fee_eur: float
@@ -227,6 +253,7 @@ class _ProblemContext:
     edge_lag: dict[str, int]
     edge_cap: dict[tuple[str, int], float]
     hub_direct_skus: dict[str, frozenset[str]]
+    corridor_scope: CorridorScope
 
 
 @dataclass(frozen=True)
@@ -428,6 +455,16 @@ def _build_context(problem: SolverProblem) -> _ProblemContext:
                 cust_sku_sets.get(target.node_id, ())
             )
     hub_direct_skus = {hid: frozenset(skus) for hid, skus in hub_direct_sets.items()}
+    corridor_scope = _compute_corridor_scope(
+        problem,
+        node_by_id=node_by_id,
+        active_sku_ids=active_sku_ids,
+        stock=stock,
+        replen_map=replen_map,
+        customer_demanded_skus=customer_demanded_skus,
+        edge_cap=edge_cap,
+        edge_lag=edge_lag,
+    )
 
     return _ProblemContext(
         problem=problem,
@@ -451,7 +488,88 @@ def _build_context(problem: SolverProblem) -> _ProblemContext:
         edge_lag=edge_lag,
         edge_cap=edge_cap,
         hub_direct_skus=hub_direct_skus,
+        corridor_scope=corridor_scope,
     )
+
+
+def _compute_corridor_scope(
+    problem: SolverProblem,
+    *,
+    node_by_id: dict[str, DomainNode],
+    active_sku_ids: tuple[str, ...],
+    stock: dict[tuple[str, str], float],
+    replen_map: dict[tuple[str, str, int], float],
+    customer_demanded_skus: dict[str, tuple[str, ...]],
+    edge_cap: dict[tuple[str, int], float],
+    edge_lag: dict[str, int],
+) -> CorridorScope:
+    """Compute safe active corridors per demanded SKU via reachability (D22).
+
+    An edge is in scope for a SKU only when it has positive capacity in some
+    operable bucket, its transit lag fits the horizon, and it lies on a directed
+    path from a node with stock/replenishment of that SKU to a customer that
+    demands it. This is a necessary condition for any useful shipment, so it
+    cannot remove an optimal multi-period schedule.
+    """
+    bucket_count = problem.bucket_count
+    usable_edges: list[DomainEdge] = []
+    forward_adj: dict[str, set[str]] = defaultdict(set)
+    backward_adj: dict[str, set[str]] = defaultdict(set)
+    for edge in problem.edges:
+        lag = edge_lag[edge.edge_id]
+        if lag >= bucket_count:
+            continue
+        if not any(
+            edge_cap[(edge.edge_id, t)] > _FLOW_EPS for t in range(bucket_count - lag)
+        ):
+            continue
+        usable_edges.append(edge)
+        forward_adj[edge.source_node_id].add(edge.target_node_id)
+        backward_adj[edge.target_node_id].add(edge.source_node_id)
+
+    supply_by_sku: dict[str, set[str]] = defaultdict(set)
+    for (node_id, sku_id), quantity in stock.items():
+        if quantity > _FLOW_EPS and node_id in node_by_id:
+            supply_by_sku[sku_id].add(node_id)
+    for (node_id, sku_id, _t), quantity in replen_map.items():
+        if quantity > _FLOW_EPS and node_id in node_by_id:
+            supply_by_sku[sku_id].add(node_id)
+    demand_nodes_by_sku: dict[str, set[str]] = defaultdict(set)
+    for customer_id, skus in customer_demanded_skus.items():
+        for sku_id in skus:
+            demand_nodes_by_sku[sku_id].add(customer_id)
+
+    def _reachable(starts: set[str], adjacency: dict[str, set[str]]) -> set[str]:
+        visited = set(starts)
+        stack = list(starts)
+        while stack:
+            current = stack.pop()
+            for neighbour in adjacency.get(current, ()):
+                if neighbour not in visited:
+                    visited.add(neighbour)
+                    stack.append(neighbour)
+        return visited
+
+    edges_by_sku: dict[str, frozenset[str]] = {}
+    for sku_id in active_sku_ids:
+        supplies = supply_by_sku.get(sku_id, set())
+        demands = demand_nodes_by_sku.get(sku_id, set())
+        if not supplies or not demands:
+            edges_by_sku[sku_id] = frozenset()
+            continue
+        forward = _reachable(supplies, forward_adj)
+        backward = _reachable(demands, backward_adj)
+        edges_by_sku[sku_id] = frozenset(
+            edge.edge_id
+            for edge in usable_edges
+            if edge.source_node_id in forward and edge.target_node_id in backward
+        )
+    return CorridorScope(edge_ids_by_sku=edges_by_sku)
+
+
+def compute_active_corridor_scope(problem: SolverProblem) -> CorridorScope:
+    """Return the deterministic active-corridor scope for ``problem`` (D22)."""
+    return _build_context(problem).corridor_scope
 
 
 def _check_quick_supply_feasibility(
@@ -552,6 +670,12 @@ def _solve_layer0_hazmat(
             )
         else:
             ask = haz_skus
+        if not ask:
+            continue
+        scoped_edges = ctx.corridor_scope
+        ask = tuple(
+            sku_id for sku_id in ask if edge.edge_id in scoped_edges.edges_for(sku_id)
+        )
         if not ask:
             continue
         lag = ctx.edge_lag[edge.edge_id]
@@ -690,6 +814,11 @@ def _build_fast_layer1_base(
             )
         else:
             ask = non_haz
+        ask = tuple(
+            sku_id
+            for sku_id in ask
+            if edge.edge_id in ctx.corridor_scope.edges_for(sku_id)
+        )
         if not ask:
             continue
 
@@ -820,6 +949,92 @@ def _compute_hazmat_inventory(
     return points
 
 
+def _warm_start_compatible(
+    ctx: _ProblemContext,
+    warm_start: SolutionPlan,
+) -> bool:
+    """Return whether a baseline plan still satisfies capacity/ban/rail/ADR rules.
+
+    OR-Tools ``SetHint`` accepts partial starts but an infeasible hint can slow
+    SCIP branch-and-bound. Skipping clearly incompatible plans keeps warm-start
+    forks faster than cold solves while never blocking feasibility.
+    """
+    problem = ctx.problem
+    bucket_count = problem.bucket_count
+    totals_by_edge_bucket: dict[tuple[str, int], dict[str, float]] = defaultdict(dict)
+    for flow in warm_start.flows:
+        edge = ctx.edge_by_id.get(flow.edge_id)
+        if edge is None or not 0 <= flow.bucket_index < bucket_count:
+            return False
+        if (
+            edge.source_node_id in ctx.banned_nodes
+            or edge.target_node_id in ctx.banned_nodes
+            or edge.edge_id in ctx.banned_edges
+            or edge.mode in ctx.banned_modes
+        ):
+            return False
+        bucket_totals = totals_by_edge_bucket[(edge.edge_id, flow.bucket_index)]
+        bucket_totals[flow.sku_id] = bucket_totals.get(flow.sku_id, 0.0) + flow.tonnes
+    for (eid, t), sku_totals in totals_by_edge_bucket.items():
+        total = sum(sku_totals.values())
+        if total > ctx.edge_cap[(eid, t)] + 1e-2:
+            return False
+        edge = ctx.edge_by_id[eid]
+        min_lot = _effective_rail_min_lot(edge, problem, ctx.waiver_state)
+        if (
+            edge.mode == "RAIL"
+            and min_lot > _FLOW_EPS
+            and total > _FLOW_EPS
+            and total + 1e-2 < min_lot
+        ):
+            return False
+        if problem.enforce_adr_segregation:
+            for sku_a, sku_b in ctx.incompat_pairs:
+                if (
+                    sku_totals.get(sku_a, 0.0) > 1e-2
+                    and sku_totals.get(sku_b, 0.0) > 1e-2
+                ):
+                    return False
+    return True
+
+
+def _positive_flow_hints(
+    warm_start: SolutionPlan | None,
+) -> dict[tuple[str, str, int], float]:
+    """Index positive warm-start lane flows by ``(edge_id, sku_id, bucket)``."""
+    if warm_start is None:
+        return {}
+    return {
+        (flow.edge_id, flow.sku_id, flow.bucket_index): flow.tonnes
+        for flow in warm_start.flows
+        if flow.tonnes > _FLOW_EPS
+    }
+
+
+def _apply_flow_hints(
+    solver: pywraplp.Solver,
+    hints: list[tuple[pywraplp.Variable, float]],
+    *,
+    include_zero: bool = False,
+) -> None:
+    """Submit a MIP start to OR-Tools; infeasible hints are ignored by solver."""
+    if not hints:
+        return
+    variables: list[pywraplp.Variable] = []
+    values: list[float] = []
+    for variable, value in hints:
+        lower = max(0.0, variable.lb())
+        upper = variable.ub()
+        if not math.isfinite(upper):
+            upper = value
+        bounded = min(max(lower, value), max(lower, upper))
+        if include_zero or bounded > _FLOW_EPS:
+            variables.append(variable)
+            values.append(bounded)
+    if variables:
+        solver.SetHint(variables, values)
+
+
 def _solve_fast_profile(
     ctx: _ProblemContext,
     base: _FastBaseModel,
@@ -829,6 +1044,7 @@ def _solve_fast_profile(
     weights: ObjectiveWeights,
     plan_id: str,
     time_limit_ms: int,
+    warm_start: SolutionPlan | None = None,
 ) -> tuple[SolutionPlan | None, SolverStatus]:
     t0 = time.perf_counter()
     problem = ctx.problem
@@ -855,6 +1071,33 @@ def _solve_fast_profile(
         )
         if coeff > 0.0:
             obj.SetCoefficient(solver.variable(vidx), coeff)
+
+    if warm_start is not None and warm_start.weights != weights:
+        warm_start = None
+    if warm_start is not None:
+        flow_hints = _positive_flow_hints(warm_start)
+        inventory_hints = {
+            (point.node_id, point.sku_id, point.bucket_index): point.ending_tonnes
+            for point in warm_start.inventory_trajectory
+        }
+        hinted_rail_lots = set(warm_start.active_rail_lots)
+        complete_hints: list[tuple[pywraplp.Variable, float]] = []
+        for vidx, eid, sku_id, t in base.x_keys:
+            complete_hints.append(
+                (solver.variable(vidx), flow_hints.get((eid, sku_id, t), 0.0))
+            )
+        for vidx, node_id, sku_id, t in base.inv_keys:
+            complete_hints.append(
+                (
+                    solver.variable(vidx),
+                    inventory_hints.get((node_id, sku_id, t), 0.0),
+                )
+            )
+        for vidx, eid, t in base.rail_keys:
+            complete_hints.append(
+                (solver.variable(vidx), 1.0 if (eid, t) in hinted_rail_lots else 0.0)
+            )
+        _apply_flow_hints(solver, complete_hints, include_zero=True)
 
     # Thread-local MPSolverParameters avoids races across concurrent C++ solves.
     local_params = pywraplp.MPSolverParameters()
@@ -1007,6 +1250,7 @@ def _try_fast_path(
     *,
     time_limit_ms: int,
     on_primary_plan: Callable[[SolutionPlan], None] | None = None,
+    warm_start: SolutionPlan | None = None,
 ) -> tuple[list[SolutionPlan], int, int] | None:
     if not _can_use_fast_decomposition(ctx.problem):
         return None
@@ -1027,6 +1271,12 @@ def _try_fast_path(
     base = _build_fast_layer1_base(ctx, haz_skus, layer0)
     haz_inv = tuple(_compute_hazmat_inventory(ctx, haz_skus, layer0.flows))
 
+    profile_time_limit_ms = (
+        min(time_limit_ms, _WARM_FORK_PROFILE_LIMIT_MS)
+        if warm_start is not None
+        else time_limit_ms
+    )
+
     def _run(
         item: tuple[int, tuple[ParetoAnchor, ObjectiveWeights]],
     ) -> tuple[SolutionPlan | None, SolverStatus]:
@@ -1038,7 +1288,8 @@ def _try_fast_path(
             anchor=anchor,
             weights=weights,
             plan_id=f"{ctx.problem.incident_id}-p{idx}-{anchor.lower()}",
-            time_limit_ms=time_limit_ms,
+            time_limit_ms=profile_time_limit_ms,
+            warm_start=warm_start,
         )
 
     target_anchor = _primary_anchor(profiles)
@@ -1127,10 +1378,15 @@ def _build_coupled_model(
 
     for edge in problem.edges:
         target = ctx.node_by_id[edge.target_node_id]
-        allowed_skus = (
+        raw_allowed = (
             ctx.customer_demanded_skus.get(target.node_id, ())
             if target.node_type == "customer"
             else ctx.active_sku_ids
+        )
+        allowed_skus = tuple(
+            sku_id
+            for sku_id in raw_allowed
+            if edge.edge_id in ctx.corridor_scope.edges_for(sku_id)
         )
         if not allowed_skus:
             continue
@@ -1361,12 +1617,23 @@ def _solve_coupled_profile(
     weights: ObjectiveWeights,
     plan_id: str,
     time_limit_ms: int,
+    warm_start: SolutionPlan | None = None,
 ) -> tuple[SolutionPlan | None, SolverStatus, int, int]:
     t0 = time.perf_counter()
     model = _build_coupled_model(ctx, time_limit_ms=time_limit_ms)
     var_count = model.solver.NumVariables()
     con_count = model.solver.NumConstraints()
     _apply_coupled_objective(model, weights)
+    if warm_start is not None and warm_start.weights != weights:
+        warm_start = None
+    if warm_start is not None:
+        flow_hints = _positive_flow_hints(warm_start)
+        hints = [
+            (variable, flow_hints[key])
+            for key, variable in model.x_vars.items()
+            if key in flow_hints
+        ]
+        _apply_flow_hints(model.solver, hints)
     params = pywraplp.MPSolverParameters()
     params.SetDoubleParam(
         pywraplp.MPSolverParameters.RELATIVE_MIP_GAP, _FALLBACK_RELATIVE_MIP_GAP
@@ -1657,15 +1924,20 @@ def solve_single(
     anchor: ParetoAnchor = "MIN_COST",
     weights: ObjectiveWeights | None = None,
     plan_id: str | None = None,
+    warm_start: SolutionPlan | None = None,
 ) -> SolutionPlan | None:
     """Solve one scalarized instance of the multi-period MILP.
 
     Uses the 2-layer ADR decomposition fast path when zero-delay feasible and
     automatically falls back to the full coupled ``CBC`` MILP for backlog,
-    stoppage-cliff, hub-rail, or tightly coupled ADR instances.
+    stoppage-cliff, hub-rail, or tightly coupled ADR instances. An optional
+    ``warm_start`` baseline plan supplies a partial OR-Tools MIP start; the
+    active-corridor scope is always applied to prune unreachable variables.
     """
     profile_weights = weights or _ANCHOR_WEIGHTS[anchor]
     ctx = _build_context(problem)
+    if warm_start is not None and not _warm_start_compatible(ctx, warm_start):
+        warm_start = None
     reason, _shortfalls = _check_quick_supply_feasibility(ctx)
     if reason is not None:
         return None
@@ -1674,6 +1946,7 @@ def solve_single(
         ctx,
         ((anchor, profile_weights),),
         time_limit_ms=max(200, problem.max_solve_time_ms),
+        warm_start=warm_start,
     )
     if fast is not None:
         return fast[0][0].model_copy(update={"plan_id": resolved_plan_id})
@@ -1683,6 +1956,7 @@ def solve_single(
         weights=profile_weights,
         plan_id=resolved_plan_id,
         time_limit_ms=max(200, problem.max_solve_time_ms),
+        warm_start=warm_start,
     )
     return plan
 
@@ -1692,6 +1966,7 @@ def solve_pareto_frontier(
     *,
     max_points: int = 7,
     on_primary_plan: Callable[[SolutionPlan], None] | None = None,
+    warm_start: SolutionPlan | None = None,
 ) -> ParetoFrontierResult:
     """Compute the 3-axis Pareto frontier (Cost EUR x Delay h x Scope 3 tCO2e).
 
@@ -1704,9 +1979,13 @@ def solve_pareto_frontier(
     primary plan (``PROTECT_VIP`` if present, otherwise ``MIN_COST``) as soon
     as that profile finishes solving while the remaining profiles continue in
     the background (used by Replay forks to overlap sensitivity analysis).
+    ``warm_start`` seeds every profile with a partial MIP start from the parent
+    plan while the active-corridor scope keeps the model compact.
     """
     start = time.perf_counter()
     ctx = _build_context(problem)
+    if warm_start is not None and not _warm_start_compatible(ctx, warm_start):
+        warm_start = None
     waiver_ids = tuple(w.waiver_id for w in problem.waivers)
     active_constraint_ids = tuple(
         c.constraint_id
@@ -1738,6 +2017,7 @@ def solve_pareto_frontier(
         fast_profiles,
         time_limit_ms=time_budget_ms,
         on_primary_plan=on_primary_plan,
+        warm_start=warm_start,
     )
     if fast is not None:
         candidates, var_count, con_count = fast
@@ -1761,6 +2041,7 @@ def solve_pareto_frontier(
                     weights=profile[1],
                     plan_id=f"{problem.incident_id}-p{idx}-{profile[0].lower()}",
                     time_limit_ms=time_budget_ms,
+                    warm_start=warm_start,
                 ): (idx, profile[0])
                 for idx, profile in enumerate(fallback_profiles)
             }

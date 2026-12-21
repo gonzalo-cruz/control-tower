@@ -14,6 +14,13 @@ from control_tower.domain.events import (
     DEFAULT_SEED,
     EventType,
 )
+from control_tower.domain.risk import (
+    DEFAULT_MONTE_CARLO_SCENARIOS,
+    MAX_MONTE_CARLO_SCENARIOS,
+    MIN_MONTE_CARLO_SCENARIOS,
+    RiskEnvelope,
+    RiskScenarioMetrics,
+)
 from control_tower.evals.metrics import AblationRow, MetricResult
 from control_tower.graph.time_travel import BranchRecord
 from control_tower.lakehouse.health import (
@@ -91,6 +98,55 @@ class SimEventBatchSummary(BaseModel):
     bronze_table: str | None = None
     bronze_version: int | None = None
     rows_written: int = Field(default=0, ge=0)
+
+
+class RiskEnvelopeRequest(BaseModel):
+    """Request body for async Monte Carlo risk envelope SSE (D22)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    incident_id: str = Field(default="INC-F1-01", min_length=1, max_length=128)
+    seed: int = Field(default=DEFAULT_SEED, ge=0, le=9_223_372_036_854_775_807)
+    scenario: str = Field(default=DEFAULT_SCENARIO, min_length=1, max_length=128)
+    event_rate: float = Field(default=DEFAULT_EVENT_RATE, gt=0.0, le=10.0)
+    n_scenarios: int = Field(
+        default=DEFAULT_MONTE_CARLO_SCENARIOS,
+        ge=MIN_MONTE_CARLO_SCENARIOS,
+        le=MAX_MONTE_CARLO_SCENARIOS,
+    )
+    thread_id: str | None = Field(default=None, min_length=1, max_length=128)
+    branch_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("incident_id", "scenario", "thread_id", "branch_id")
+    @classmethod
+    def _strip_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("identifier must not be blank")
+        return cleaned
+
+
+class RiskScenarioFrame(BaseModel):
+    """One streamed Monte Carlo scenario frame (``risk_scenario``)."""
+
+    model_config = _FROZEN
+
+    stream_id: str = Field(min_length=1)
+    seq: int = Field(ge=1)
+    metrics: RiskScenarioMetrics
+
+
+class RiskEnvelopeFrame(BaseModel):
+    """Terminal aggregated risk frame (``risk_completed``)."""
+
+    model_config = _FROZEN
+
+    stream_id: str = Field(min_length=1)
+    seq: int = Field(ge=1)
+    envelope: RiskEnvelope
+    total_compute_ms: float = Field(ge=0.0)
 
 
 class HitlResumeRequest(BaseModel):
@@ -518,6 +574,9 @@ __all__ = [
     "NodeInventoryBaselineView",
     "NodeWeatherView",
     "OsrmRouteView",
+    "RiskEnvelopeFrame",
+    "RiskEnvelopeRequest",
+    "RiskScenarioFrame",
     "RunIncidentRequest",
     "SimEventBatchSummary",
     "SimEventsRequest",

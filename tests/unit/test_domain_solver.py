@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from collections import defaultdict
 
 import pytest
@@ -20,10 +23,12 @@ from control_tower.domain.models import (
     WaiverRelaxation,
 )
 from control_tower.domain.solver import (
+    compute_active_corridor_scope,
     compute_edge_bucket_capacity,
     solve_pareto_frontier,
     solve_single,
 )
+from control_tower.evals.metrics import percentile
 from control_tower.synthetic.generator import IncidentSpec, generate_dataset
 from control_tower.synthetic.network import NETWORK
 
@@ -663,3 +668,100 @@ def test_telemetry_enrichment_miteco_redata_and_marine_closure() -> None:
     )
     assert compute_edge_bucket_capacity(sea_calm, 0, prob) == pytest.approx(300.0)
     assert compute_edge_bucket_capacity(sea_storm, 0, prob) == 0.0
+
+
+def test_active_corridor_scope_and_warm_start_preserve_optimal_milp() -> None:
+    """Active-corridor scoping prunes deadhead lanes; warm start keeps the optimum."""
+    _incident, problem = _problem_from_scenario("S1")
+    scope = compute_active_corridor_scope(problem)
+    demanded_skus = {demand.sku_id for demand in problem.demands}
+    scoped_pairs = sum(len(scope.edges_for(sku_id)) for sku_id in demanded_skus)
+    assert scoped_pairs > 0
+    assert scoped_pairs < len(problem.edges) * len(demanded_skus)
+    assert scope.edge_ids <= {edge.edge_id for edge in problem.edges}
+
+    base = solve_single(problem, anchor="MIN_COST")
+    assert base is not None
+    _assert_plan_invariants(problem, base)
+
+    fork_problem = problem.model_copy(
+        update={
+            "operator_constraints": (
+                *problem.operator_constraints,
+                OperatorConstraint(
+                    constraint_id="OP-BAN-MODE-RAIL",
+                    kind="ban_mode",
+                    target_id="RAIL",
+                    nl_text="No uses ferrocarril",
+                ),
+            )
+        }
+    )
+    cold = solve_single(fork_problem, anchor="MIN_COST")
+    warm = solve_single(fork_problem, anchor="MIN_COST", warm_start=base)
+    assert cold is not None and warm is not None
+    _assert_plan_invariants(fork_problem, warm)
+    assert warm.metrics.total_cost_eur == pytest.approx(
+        cold.metrics.total_cost_eur, abs=0.05
+    )
+    assert warm.metrics.total_delay_hours == pytest.approx(
+        cold.metrics.total_delay_hours, abs=0.05
+    )
+
+
+def test_warm_start_fork_p95_under_300ms_benchmark() -> None:
+    """CI benchmark: warm-start + active-corridor forks keep p95 under 300 ms."""
+    script = """
+import json
+import time
+
+from control_tower.domain.models import WaiverRelaxation
+from control_tower.domain.solver import solve_pareto_frontier, solve_single
+from control_tower.evals.runner import build_incident_problem
+from control_tower.synthetic.generator import generate_dataset
+
+dataset = generate_dataset(seed=202701)
+latencies = []
+for scenario_code in ("S1", "S2", "S3", "S5"):
+    incident = next(
+        item for item in dataset.incidents if item.scenario_code == scenario_code
+    )
+    problem = build_incident_problem(dataset, incident).model_copy(
+        update={"max_solve_time_ms": 900}
+    )
+    base = solve_single(problem, anchor="MIN_COST")
+    assert base is not None
+    for index in range(5):
+        fork_problem = problem.model_copy(
+            update={
+                "incident_id": f"BENCH-{scenario_code}-{index}",
+                "waivers": (
+                    *problem.waivers,
+                    WaiverRelaxation(
+                        waiver_id=f"BENCH-{scenario_code}-W{index}",
+                        fee_eur=25.0 + 10.0 * index,
+                    ),
+                ),
+            }
+        )
+        started = time.perf_counter()
+        result = solve_pareto_frontier(fork_problem, warm_start=base)
+        latencies.append((time.perf_counter() - started) * 1000.0)
+        assert result.status in {"OPTIMAL", "FEASIBLE"}
+        assert result.plans
+print(json.dumps({"latencies_ms": latencies}))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    latencies_ms = json.loads(completed.stdout)["latencies_ms"]
+    assert len(latencies_ms) == 20
+    p95_ms = percentile(latencies_ms, 95.0)
+    assert p95_ms < 300.0, (
+        f"warm-start fork p95={p95_ms:.1f} ms exceeds 300 ms; "
+        f"samples={sorted(round(v, 1) for v in latencies_ms)}"
+    )

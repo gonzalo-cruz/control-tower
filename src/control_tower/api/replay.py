@@ -584,6 +584,19 @@ def _compute_dry_run_updates(
     )
 
 
+def _warm_start_from_state(state: Mapping[str, Any]) -> SolutionPlan | None:
+    """Extract the parent branch plan to seed a fork MILP with hints."""
+    for key in ("selected_plan", "baseline_plan", "plan"):
+        raw = state.get(key)
+        if not isinstance(raw, Mapping):
+            continue
+        try:
+            return SolutionPlan.model_validate(raw)
+        except ValueError:
+            continue
+    return None
+
+
 def _select_primary_plan(frontier: ParetoFrontierResult) -> SolutionPlan | None:
     if not frontier.plans:
         return None
@@ -666,6 +679,8 @@ def _merge_problem_with_branch_inputs(
 
 def _solve_frontier_and_sensitivity(
     problem: SolverProblem,
+    *,
+    warm_start: SolutionPlan | None = None,
 ) -> tuple[ParetoFrontierResult, SensitivityReport | None, SolutionPlan | None]:
     """Solve the multi-period Pareto frontier and sensitivity concurrently.
 
@@ -685,7 +700,11 @@ def _solve_frontier_and_sensitivity(
             verify_degeneracy=False,
         )
 
-    frontier = solve_pareto_frontier(problem, on_primary_plan=_analyze)
+    frontier = solve_pareto_frontier(
+        problem,
+        on_primary_plan=_analyze,
+        warm_start=warm_start,
+    )
     selected = _select_primary_plan(frontier)
     report: SensitivityReport | None = None
     boxed = report_box.get("report")
@@ -1140,11 +1159,15 @@ class ReplayEngine:
         problem: SolverProblem,
         *,
         interactive: bool,
+        warm_start: SolutionPlan | None = None,
     ) -> None:
         try:
             self._acquire_compute(interactive=interactive)
             try:
-                result = _solve_frontier_and_sensitivity(problem)
+                result = _solve_frontier_and_sensitivity(
+                    problem,
+                    warm_start=warm_start,
+                )
             finally:
                 self._release_compute()
         except Exception as exc:
@@ -1192,6 +1215,8 @@ class ReplayEngine:
     def solve_problem(
         self,
         problem: SolverProblem,
+        *,
+        warm_start: SolutionPlan | None = None,
     ) -> tuple[ParetoFrontierResult, SensitivityReport | None, SolutionPlan | None]:
         """Solve a live MILP frontier+sensitivity, deduplicated by problem hash.
 
@@ -1207,7 +1232,7 @@ class ReplayEngine:
                 thread = threading.Thread(
                     target=self._solve_into_future,
                     args=(key, future, problem),
-                    kwargs={"interactive": True},
+                    kwargs={"interactive": True, "warm_start": warm_start},
                     name="replay-solver",
                     daemon=True,
                 )
@@ -1722,8 +1747,10 @@ class ReplayEngine:
         effective_problem = _merge_problem_with_branch_inputs(
             base_problem, parsed_constraints, selected_waivers
         )
+        warm_start = _warm_start_from_state(parent_branch.state)
         frontier, sensitivity, selected = runtime.replay.solve_problem(
-            effective_problem
+            effective_problem,
+            warm_start=warm_start,
         )
         if sensitivity is None:
             sensitivity = analyze_sensitivity(

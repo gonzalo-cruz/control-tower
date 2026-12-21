@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Annotated, Literal
 
 from fastapi import (
@@ -23,6 +26,13 @@ from control_tower.domain.events import (
     compute_events_sha256,
     generate_events,
 )
+from control_tower.domain.models import SolutionPlan, SolverProblem
+from control_tower.domain.risk import (
+    RiskScenarioMetrics,
+    aggregate_risk_envelope,
+    iter_risk_scenarios,
+)
+from control_tower.domain.solver import solve_single
 from control_tower.evals.chaos_models import ChaosReport
 from control_tower.lakehouse.delta_io import DeltaVersionError
 from control_tower.lakehouse.event_ingest import (
@@ -59,6 +69,9 @@ from .schemas import (
     LakehouseDeltaDiffResponse,
     NetworkResponse,
     NetworkTelemetryResponse,
+    RiskEnvelopeFrame,
+    RiskEnvelopeRequest,
+    RiskScenarioFrame,
     RunIncidentRequest,
     SimEventBatchSummary,
     SimEventsRequest,
@@ -649,6 +662,142 @@ def stream_sim_events(
     )
     return StreamingResponse(
         _sim_events_stream(events, summary),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+# --- Asynchronous Monte Carlo risk envelope (velocity 2, D22) --------------
+def _resolve_risk_problem(
+    runtime: ApiRuntime,
+    payload: RiskEnvelopeRequest,
+) -> tuple[SolverProblem, SolutionPlan]:
+    """Resolve the active branch problem/plan or fall back to a fresh baseline."""
+    problem: SolverProblem | None = None
+    baseline_plan: SolutionPlan | None = None
+    if payload.thread_id is not None and runtime.replay.session_exists(
+        payload.thread_id
+    ):
+        session = runtime.replay.get_session(payload.thread_id)
+        if session.incident_id == payload.incident_id:
+            branch_id = payload.branch_id or (
+                session.order[-1] if session.order else "v1"
+            )
+            branch = session.branches.get(branch_id)
+            if branch is not None:
+                state = branch.state
+                raw_problem = state.get("solver_problem") or state.get(
+                    "base_solver_problem"
+                )
+                if isinstance(raw_problem, Mapping):
+                    problem = SolverProblem.model_validate(raw_problem)
+                for key in ("selected_plan", "baseline_plan", "plan"):
+                    raw_plan = state.get(key)
+                    if isinstance(raw_plan, Mapping):
+                        try:
+                            baseline_plan = SolutionPlan.model_validate(raw_plan)
+                            break
+                        except ValueError:
+                            continue
+    if problem is None:
+        incident = runtime.get_incident(payload.incident_id)
+        from control_tower.evals.runner import build_incident_problem
+
+        problem = build_incident_problem(runtime.dataset, incident)
+    if baseline_plan is None:
+        baseline_plan = solve_single(problem, anchor="MIN_COST")
+    if baseline_plan is None:
+        raise ValueError(
+            f"Incident {payload.incident_id!r} has no feasible baseline plan "
+            "for risk envelope evaluation"
+        )
+    return problem, baseline_plan
+
+
+async def _risk_envelope_stream(
+    problem: SolverProblem,
+    baseline_plan: SolutionPlan,
+    payload: RiskEnvelopeRequest,
+) -> AsyncIterator[str]:
+    """Stream per-scenario risk metrics then the aggregated P50/P90/VaR envelope."""
+    stream_id = uuid.uuid4().hex
+    started = time.perf_counter()
+    seq = 0
+    iterator = iter_risk_scenarios(
+        problem,
+        baseline_plan,
+        seed=payload.seed,
+        scenario=payload.scenario,
+        event_rate=payload.event_rate,
+        n_scenarios=payload.n_scenarios,
+    )
+    collected: list[RiskScenarioMetrics] = []
+    while True:
+        metrics = await asyncio.to_thread(next, iterator, None)
+        if metrics is None:
+            break
+        collected.append(metrics)
+        seq += 1
+        frame = RiskScenarioFrame(
+            stream_id=stream_id,
+            seq=seq,
+            metrics=metrics,
+        )
+        yield (
+            f"id: {stream_id}:{seq}\n"
+            f"event: risk_scenario\n"
+            f"data: {frame.model_dump_json()}\n\n"
+        )
+    envelope = await asyncio.to_thread(
+        aggregate_risk_envelope,
+        problem,
+        baseline_plan,
+        collected,
+        seed=payload.seed,
+        scenario=payload.scenario,
+        event_rate=payload.event_rate,
+    )
+    seq += 1
+    completed_frame = RiskEnvelopeFrame(
+        stream_id=stream_id,
+        seq=seq,
+        envelope=envelope,
+        total_compute_ms=round((time.perf_counter() - started) * 1000.0, 3),
+    )
+    yield (
+        f"id: {stream_id}:{seq}\n"
+        f"event: risk_completed\n"
+        f"data: {completed_frame.model_dump_json()}\n\n"
+    )
+
+
+@router.post("/risk/envelope")
+@router.post("/sim/risk", include_in_schema=False)
+async def stream_risk_envelope(
+    request: Request,
+    body: Annotated[RiskEnvelopeRequest | None, Body()] = None,
+) -> StreamingResponse:
+    """Stream an asynchronous Monte Carlo P50/P90/VaR envelope over SSE.
+
+    Velocidad 2 runs purely over the deterministic Event Engine and never
+    acquires the interactive solver lock, so the ``<300 ms`` Time-Travel fork
+    SLA is preserved. Each sampled scenario emits a ``risk_scenario`` frame and
+    the stream terminates with one ``risk_completed`` envelope frame.
+    """
+    runtime = _runtime(request)
+    payload = body if body is not None else RiskEnvelopeRequest()
+    try:
+        problem, baseline_plan = await asyncio.to_thread(
+            _resolve_risk_problem,
+            runtime,
+            payload,
+        )
+    except KeyError as exc:
+        raise _not_found(str(exc)) from exc
+    except ValueError as exc:
+        raise _conflict(str(exc)) from exc
+    return StreamingResponse(
+        _risk_envelope_stream(problem, baseline_plan, payload),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
