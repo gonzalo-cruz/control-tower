@@ -128,7 +128,7 @@ export function BleedHud({
     deltaVsV1Eur !== null && Math.abs(deltaVsV1Eur) >= 1
       ? { label: "vs v1", value: deltaVsV1Eur }
       : !isNoAction && Math.abs(deltaVsNoActionEur) >= 1
-        ? { label: "vs Sin Acción", value: deltaVsNoActionEur }
+        ? { label: "vs Base", value: deltaVsNoActionEur }
         : null;
 
   return (

@@ -35,7 +35,7 @@ export function MedallionFlowStrip({
     <section
       id="wb-medallion"
       aria-label="Medallion Bronze to Silver to Gold pipeline"
-      className="border-b border-rule bg-paper"
+      className="scroll-mt-[144px] border-b border-rule bg-paper"
     >
       <div className="flex flex-wrap items-center justify-between gap-sm px-md py-sm border-b border-rule bg-paper-2">
         <div className="flex items-baseline gap-sm">

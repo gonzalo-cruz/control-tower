@@ -226,15 +226,15 @@ function DiffLineRow({
 
   return (
     <tr className={`${rowClass} border-b border-rule/40 last:border-b-0`}>
-      <td className="ct-measure text-xs text-muted-2 text-right pl-xs pr-2xs py-2xs select-none align-top w-[34px]">
+      <td className="ct-measure text-xs text-muted text-right pl-xs pr-2xs py-2xs select-none align-top w-[34px]">
         {line.oldLine ?? ""}
       </td>
-      <td className="ct-measure text-xs text-muted-2 text-right pr-xs py-2xs select-none align-top border-r border-rule w-[34px]">
+      <td className="ct-measure text-xs text-muted text-right pr-xs py-2xs select-none align-top border-r border-rule w-[34px]">
         {line.newLine ?? ""}
       </td>
       <td
-        className={`ct-measure text-xs px-xs py-2xs align-top ${
-          wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+        className={`ct-measure text-xs leading-[1.45] px-xs py-2xs align-top ${
+          wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre"
         }`}
       >
         <span className={`${sigilClass} inline-block w-3 select-none`} aria-hidden="true">
@@ -262,7 +262,7 @@ function SqlDiffView({
   mutationCount: number;
 }) {
   const [tableFilter, setTableFilter] = useState<string>("all");
-  const [wrapLines, setWrapLines] = useState(false);
+  const [wrapLines, setWrapLines] = useState(true);
 
   const visibleSections = useMemo(() => {
     if (tableFilter === "all") {

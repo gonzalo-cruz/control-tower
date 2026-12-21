@@ -139,134 +139,134 @@ textarea {
     bottom: -1px;
     border-width: 0 1px 1px 0;
   }
-}
 
-/* Eight-state control primitives (Hallmark Floor + interaction-and-states) */
-.ct-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-xs);
-  min-height: var(--height-control);
-  padding: 0 var(--space-sm);
-  border: var(--rule-hair) solid var(--color-rule-2);
-  border-radius: var(--radius-pill);
-  background-color: var(--color-paper-2);
-  color: var(--color-ink);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  position: relative;
-  transition: background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out),
-    color var(--dur-micro) var(--ease-out),
-    transform var(--dur-micro) var(--ease-out);
-}
-
-.ct-btn::after {
-  content: "";
-  position: absolute;
-  inset: -4px;
-}
-
-@media (hover: hover) {
-  .ct-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-    background-color: var(--color-paper-3);
-    border-color: var(--color-muted);
+  /* Eight-state control primitives inside @layer components so Tailwind utilities compose cleanly */
+  .ct-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-xs);
+    min-height: var(--height-control);
+    padding: 0 var(--space-sm);
+    border: var(--rule-hair) solid var(--color-rule-2);
+    border-radius: var(--radius-pill);
+    background-color: var(--color-paper-2);
+    color: var(--color-ink);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    position: relative;
+    transition: background-color var(--dur-micro) var(--ease-out),
+      border-color var(--dur-micro) var(--ease-out),
+      color var(--dur-micro) var(--ease-out),
+      transform var(--dur-micro) var(--ease-out);
   }
-}
 
-.ct-btn:active:not(:disabled):not([aria-disabled="true"]) {
-  transform: translateY(1px);
-}
+  .ct-btn::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
 
-.ct-btn:disabled,
-.ct-btn[aria-disabled="true"] {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
+  @media (hover: hover) {
+    .ct-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+      background-color: var(--color-paper-3);
+      border-color: var(--color-muted);
+    }
+  }
 
-.ct-btn--primary {
-  background-color: var(--color-accent);
-  border-color: var(--color-accent);
-  color: var(--color-accent-ink);
-}
+  .ct-btn:active:not(:disabled):not([aria-disabled="true"]) {
+    transform: translateY(1px);
+  }
 
-@media (hover: hover) {
-  .ct-btn--primary:hover:not(:disabled):not([aria-disabled="true"]) {
-    background-color: var(--color-focus);
-    border-color: var(--color-focus);
+  .ct-btn:disabled,
+  .ct-btn[aria-disabled="true"] {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .ct-btn--primary {
+    background-color: var(--color-accent);
+    border-color: var(--color-accent);
     color: var(--color-accent-ink);
   }
-}
 
-.ct-btn--ghost {
-  background-color: transparent;
-  border-color: transparent;
-  color: var(--color-ink-2);
-}
-
-@media (hover: hover) {
-  .ct-btn--ghost:hover:not(:disabled):not([aria-disabled="true"]) {
-    background-color: var(--color-paper-2);
-    border-color: var(--color-rule);
-    color: var(--color-ink);
+  @media (hover: hover) {
+    .ct-btn--primary:hover:not(:disabled):not([aria-disabled="true"]) {
+      background-color: var(--color-focus);
+      border-color: var(--color-focus);
+      color: var(--color-accent-ink);
+    }
   }
-}
 
-.ct-btn--danger {
-  background-color: transparent;
-  border-color: var(--color-error);
-  color: var(--color-error);
-}
+  .ct-btn--ghost {
+    background-color: transparent;
+    border-color: transparent;
+    color: var(--color-ink-2);
+  }
 
-@media (hover: hover) {
-  .ct-btn--danger:hover:not(:disabled):not([aria-disabled="true"]) {
-    background-color: var(--color-error-soft);
+  @media (hover: hover) {
+    .ct-btn--ghost:hover:not(:disabled):not([aria-disabled="true"]) {
+      background-color: var(--color-paper-2);
+      border-color: var(--color-rule);
+      color: var(--color-ink);
+    }
+  }
+
+  .ct-btn--danger {
+    background-color: transparent;
     border-color: var(--color-error);
+    color: var(--color-error);
+  }
+
+  @media (hover: hover) {
+    .ct-btn--danger:hover:not(:disabled):not([aria-disabled="true"]) {
+      background-color: var(--color-error-soft);
+      border-color: var(--color-error);
+      color: var(--color-ink);
+    }
+  }
+
+  .ct-input {
+    width: 100%;
+    min-height: var(--height-control);
+    padding: 0 var(--space-sm);
+    border: var(--rule-hair) solid var(--color-muted-2);
+    border-radius: var(--radius-pill);
+    background-color: var(--color-paper-3);
     color: var(--color-ink);
+    font-size: var(--text-sm);
+    line-height: 1.3;
+    outline: 2px solid transparent;
+    outline-offset: -3px;
+    transition: background-color var(--dur-micro) var(--ease-out),
+      border-color var(--dur-micro) var(--ease-out);
   }
-}
 
-.ct-input {
-  width: 100%;
-  min-height: var(--height-control);
-  padding: 0 var(--space-sm);
-  border: var(--rule-hair) solid var(--color-muted-2);
-  border-radius: var(--radius-pill);
-  background-color: var(--color-paper-3);
-  color: var(--color-ink);
-  font-size: var(--text-sm);
-  line-height: 1.3;
-  outline: 2px solid transparent;
-  outline-offset: -3px;
-  transition: background-color var(--dur-micro) var(--ease-out),
-    border-color var(--dur-micro) var(--ease-out);
-}
-
-.ct-input::placeholder {
-  color: var(--color-muted-2);
-}
-
-@media (hover: hover) {
-  .ct-input:hover:not(:disabled) {
-    background-color: var(--color-paper-2);
+  .ct-input::placeholder {
+    color: var(--color-muted);
   }
-}
 
-.ct-input:focus-visible {
-  outline-color: var(--color-focus);
-  border-color: var(--color-ink-2);
-}
+  @media (hover: hover) {
+    .ct-input:hover:not(:disabled) {
+      background-color: var(--color-paper-2);
+    }
+  }
 
-.ct-input:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
+  .ct-input:focus-visible {
+    outline-color: var(--color-focus);
+    border-color: var(--color-ink-2);
+  }
 
-.ct-input[aria-invalid="true"] {
-  border-color: var(--color-error);
+  .ct-input:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .ct-input[aria-invalid="true"] {
+    border-color: var(--color-error);
+  }
 }
 
 /* Loading skeleton pulse (respects prefers-reduced-motion) */

@@ -112,12 +112,16 @@ function FlowCanvasInner({
   const { fitView } = useReactFlow();
 
   useEffect(() => {
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const timer = window.setTimeout(() => {
       void fitView({
-        padding: expanded ? 0.14 : 0.18,
-        duration: 220,
+        padding: expanded ? 0.14 : 0.08,
+        duration: reducedMotion ? 0 : 220,
         minZoom: 0.25,
-        maxZoom: 1.15,
+        maxZoom: expanded ? 1.15 : 0.92,
       });
     }, 30);
     return () => window.clearTimeout(timer);
@@ -131,7 +135,11 @@ function FlowCanvasInner({
       nodeTypes={AGENT_GRAPH_NODE_TYPES}
       onNodeClick={onNodeClick}
       fitView
-      fitViewOptions={{ padding: expanded ? 0.14 : 0.18, minZoom: 0.25, maxZoom: 1.15 }}
+      fitViewOptions={{
+        padding: expanded ? 0.14 : 0.08,
+        minZoom: 0.25,
+        maxZoom: expanded ? 1.15 : 0.92,
+      }}
       minZoom={0.2}
       maxZoom={1.6}
       nodesDraggable={false}
@@ -179,7 +187,7 @@ function FlowCanvasInner({
                 return "var(--color-rule-2)";
             }
           }}
-          maskColor="rgba(10, 12, 16, 0.72)"
+          maskColor="color-mix(in oklab, var(--color-paper-3) 72%, transparent)"
         />
       ) : null}
     </ReactFlow>
@@ -518,7 +526,7 @@ export function AgentGraphPanel({
       {cachedBanner}
 
       {/* Inline React Flow interactive canvas */}
-      <div className="border border-rule bg-paper-3 h-[430px] w-full relative overflow-hidden">
+      <div className="border border-rule bg-paper-3 h-[356px] xl:h-[392px] w-full relative overflow-hidden">
         <ReactFlowProvider>
           <FlowCanvasInner
             nodes={layout.nodes as Node<FlowNodeData>[]}

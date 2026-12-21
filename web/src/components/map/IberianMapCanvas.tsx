@@ -220,7 +220,7 @@ export function IberianMapCanvas({
               "text-field": ["concat", ["get", "id"], "\n", ["get", "city"]],
               "text-font": ["Open Sans Regular", "Arial Unicode MS Regular"],
               "text-size": 11,
-              "text-offset": [0, 1.35],
+              "text-offset": [0, 1.95],
               "text-anchor": "top",
               "text-allow-overlap": true,
             },
@@ -232,7 +232,7 @@ export function IberianMapCanvas({
                 MAP_PAINT_TOKENS.labelInk,
               ],
               "text-halo-color": MAP_PAINT_TOKENS.haloStroke,
-              "text-halo-width": 1.8,
+              "text-halo-width": 2.2,
             },
           });
 
@@ -293,12 +293,16 @@ export function IberianMapCanvas({
   }, [selectedScenarioId, disruptedNodeId, hoveredNode, mapLoaded]);
 
   const resetCamera = () => {
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     mapRef.current?.easeTo({
       center: IBERIA_INITIAL_CAMERA.center,
       zoom: IBERIA_INITIAL_CAMERA.zoom,
       pitch: IBERIA_INITIAL_CAMERA.pitch,
       bearing: IBERIA_INITIAL_CAMERA.bearing,
-      duration: 380,
+      duration: reducedMotion ? 0 : 380,
     });
   };
 

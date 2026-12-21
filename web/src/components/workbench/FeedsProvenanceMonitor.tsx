@@ -29,7 +29,7 @@ export function FeedsProvenanceMonitor({
     <section
       id="wb-feeds"
       aria-label="Iberian public telemetry feeds monitor"
-      className="border-b border-rule bg-paper"
+      className="scroll-mt-[144px] border-b border-rule bg-paper"
     >
       <div className="flex flex-wrap items-center justify-between gap-sm px-md py-sm border-b border-rule bg-paper-2">
         <div className="flex flex-wrap items-baseline gap-sm">

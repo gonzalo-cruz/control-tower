@@ -51,6 +51,9 @@ const config: Config = {
         xs: ["var(--text-xs)", { lineHeight: "1.35" }],
         sm: ["var(--text-sm)", { lineHeight: "1.4" }],
         md: ["var(--text-md)", { lineHeight: "1.5" }],
+        title: ["var(--text-title)", { lineHeight: "1.3", letterSpacing: "-0.01em" }],
+        section: ["var(--text-xl)", { lineHeight: "1.15", letterSpacing: "-0.025em" }],
+        display: ["var(--text-display)", { lineHeight: "1.08", letterSpacing: "-0.03em" }],
         lg: ["var(--text-lg)", { lineHeight: "1.25" }],
         xl: ["var(--text-xl)", { lineHeight: "1.1" }],
         "hud-hero": [

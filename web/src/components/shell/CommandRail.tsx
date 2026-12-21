@@ -131,15 +131,17 @@ export function CommandRail({
                       : "bg-transparent hover:bg-paper-2"
                   }`}
                 >
-                  <span className="text-[11px] text-muted-2 whitespace-nowrap">
+                  <span className="text-[11px] text-muted whitespace-nowrap">
                     {feed.shortName}
                   </span>
                   <span
-                    className={`ct-measure text-[11px] font-medium whitespace-nowrap ${valueColorClass}`}
+                    className={`ct-measure text-[11px] font-medium whitespace-nowrap ${
+                      valueColorClass === "text-ink-2" ? "text-ink" : valueColorClass
+                    }`}
                   >
                     {feedsLoading ? "…" : feed.valueDisplay}
                   </span>
-                  <span className="ct-measure text-[11px] text-muted-2 whitespace-nowrap hidden xl:inline">
+                  <span className="ct-measure text-[11px] text-muted whitespace-nowrap hidden xl:inline">
                     {feed.unitDisplay}
                   </span>
                 </button>

@@ -16,95 +16,337 @@ import {
   type SeaArcDatum,
 } from "@/lib/deck-scene";
 
+export interface DeckStaticLayerBundle {
+  osrmTracks: Layer | null;
+  ghostTrails: Layer | null;
+  calmSeaArcs: Layer | null;
+  columns: Layer | null;
+  dgtPins: Layer | null;
+}
+
+export interface BuildDeckLayersOptions {
+  staticBundle?: DeckStaticLayerBundle | null;
+  reducedMotion?: boolean;
+}
+
+/**
+ * Returns true only when at least one time-varying WebGL layer is visible and has
+ * active data, allowing IberianDeckOverlay to idle its rAF clock at 0% CPU otherwise.
+ */
+export function hasAnimatedDeckLayers(
+  scene: PreparedDeckScene,
+  visibility: DeckLayerVisibility,
+): boolean {
+  if (visibility.trips && scene.trips.length > 0) {
+    return true;
+  }
+  if (visibility.arcs && scene.stormFracturedCount > 0 && scene.seaArcs.length > 0) {
+    return true;
+  }
+  if (visibility.columns && scene.cliffBeacons.length > 0) {
+    return true;
+  }
+  if (visibility.dgt && scene.dgtPulsePins.length > 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Build and cache static Deck.gl layers keyed on (scene, visibility, reducedMotion).
+ * Reusing these instances across 60 fps rAF ticks avoids re-diffing extruded 3D columns,
+ * OSRM tracks, ghost trails, and DGT pins on every animation frame.
+ */
+export function buildStaticDeckLayers(
+  scene: PreparedDeckScene,
+  visibility: DeckLayerVisibility,
+  onHover: (info: DeckHoverInfo | null) => void,
+  reducedMotion = false,
+): DeckStaticLayerBundle {
+  const showGhostDiff = visibility.ghostDiff !== false;
+
+  const osrmTracks =
+    visibility.trips && scene.tracks.length > 0
+      ? new PathLayer<OsrmTrackDatum>({
+          id: "ct-deck-osrm-tracks",
+          data: scene.tracks,
+          getPath: (d) => d.path,
+          getColor: (d) =>
+            d.disrupted
+              ? DECK_COLOR_TOKENS.osrmTrackDisrupted!
+              : d.forkHighlight
+                ? DECK_COLOR_TOKENS.osrmTrackForkActive!
+                : d.active
+                  ? DECK_COLOR_TOKENS.osrmTrackActive!
+                  : DECK_COLOR_TOKENS.osrmTrackBase!,
+          getWidth: (d) => (d.forkHighlight ? 3.2 : d.active ? 2.2 : 1.2),
+          widthUnits: "pixels",
+          widthMinPixels: 1,
+          capRounded: true,
+          jointRounded: true,
+          pickable: false,
+        })
+      : null;
+
+  const ghostTrails =
+    showGhostDiff && scene.ghostTrails.length > 0
+      ? new PathLayer<GhostTrailSegmentDatum>({
+          id: "ct-deck-ghost-v1-trails",
+          data: scene.ghostTrails,
+          getPath: (d) => d.path,
+          getColor: (d) =>
+            d.removedInFork
+              ? DECK_COLOR_TOKENS.ghostV1TrailRemoved!
+              : DECK_COLOR_TOKENS.ghostV1Trail!,
+          getWidth: (d) => (d.removedInFork ? 3.2 : 1.8),
+          widthUnits: "pixels",
+          widthMinPixels: 1.5,
+          capRounded: false,
+          jointRounded: false,
+          pickable: true,
+          onHover: ({ object }) => {
+            if (!object) {
+              onHover(null);
+              return;
+            }
+            onHover({
+              kind: "ghost_trail",
+              title: `GHOST v1 · ${object.sourceNodeId} -> ${object.targetNodeId}`,
+              subtitle: object.removedInFork
+                ? `Superseded / bypassed in ${scene.spatialDiffSummary?.activeBranchId ?? "fork"}`
+                : `Shared corridor (${object.corridor})`,
+              metrics: [
+                {
+                  label: "v1 flow",
+                  value: object.v1Tonnes > 0 ? `${object.v1Tonnes} t` : "Baseline",
+                },
+                {
+                  label: "Fork flow",
+                  value:
+                    object.forkTonnes > 0 ? `${object.forkTonnes} t` : "0 t (BYPASSED)",
+                  tone: object.removedInFork ? "warn" : "success",
+                },
+                {
+                  label: "Corridor",
+                  value: object.corridor,
+                },
+              ],
+            });
+          },
+        })
+      : null;
+
+  const calmSeaArcs =
+    visibility.arcs && scene.seaArcs.length > 0 && scene.stormFracturedCount === 0
+      ? new ArcLayer<SeaArcDatum>({
+          id: "ct-deck-sea-cabotage-arcs",
+          data: scene.seaArcs,
+          getSourcePosition: (d) => d.sourcePosition,
+          getTargetPosition: (d) => d.targetPosition,
+          getSourceColor: (d) => d.sourceColor,
+          getTargetColor: (d) => d.targetColor,
+          getWidth: (d) => d.width,
+          getHeight: (d) => d.height,
+          getTilt: (d) => d.tilt,
+          widthUnits: "pixels",
+          widthMinPixels: 1.5,
+          pickable: true,
+          onHover: ({ object }) => {
+            if (!object) {
+              onHover(null);
+              return;
+            }
+            onHover({
+              kind: "sea_arc",
+              title: object.label,
+              subtitle: `${object.basin} 3D Sea Cabotage`,
+              metrics: [
+                {
+                  label: "Status",
+                  value: object.fractured ? "FRACTURED" : "OPERATIONAL",
+                  tone: object.fractured ? "error" : "accent",
+                },
+                {
+                  label: "Wave",
+                  value:
+                    object.waveHeightM !== null
+                      ? `${object.waveHeightM.toFixed(2)} m`
+                      : "—",
+                  tone: object.fractured
+                    ? "error"
+                    : object.elevatedSwell
+                      ? "warn"
+                      : "default",
+                },
+                {
+                  label: "Gust",
+                  value:
+                    object.windGustsKmh !== null
+                      ? `${object.windGustsKmh.toFixed(1)} km/h`
+                      : "—",
+                },
+              ],
+            });
+          },
+        })
+      : null;
+
+  const columns =
+    visibility.columns && scene.columns.length > 0
+      ? new ColumnLayer<InventoryColumnDatum>({
+          id: "ct-deck-inventory-columns",
+          data: scene.columns,
+          diskResolution: 8,
+          radius: 10500,
+          extruded: true,
+          elevationScale: 0.92,
+          coverage: 0.94,
+          wireframe: false,
+          material: {
+            ambient: 0.62,
+            diffuse: 0.55,
+            shininess: 24,
+          },
+          getPosition: (d) => d.position,
+          getElevation: (d) => d.elevationMeters,
+          getFillColor: (d) => d.color,
+          getLineColor: DECK_COLOR_TOKENS.columnStroke!,
+          stroked: true,
+          lineWidthMinPixels: 1,
+          pickable: true,
+          transitions: reducedMotion
+            ? undefined
+            : {
+                getElevation: 160,
+                getFillColor: 160,
+              },
+          onHover: ({ object }) => {
+            if (!object) {
+              onHover(null);
+              return;
+            }
+            onHover({
+              kind: "inventory",
+              title: `${object.nodeId} · ${object.city}`,
+              subtitle: `${object.sourceLabel} @ T+${object.bucketHours}h`,
+              metrics: [
+                {
+                  label: "Stock",
+                  value: object.banned
+                    ? "BANNED"
+                    : object.depleted
+                      ? "0.0 t · CLIFF"
+                      : `${object.tonnes.toFixed(1)} t`,
+                  tone:
+                    object.disrupted || object.depleted
+                      ? "error"
+                      : object.banned || object.fillRatio < 0.44
+                        ? "warn"
+                        : "accent",
+                },
+                {
+                  label: "Fill",
+                  value: `${Math.round(object.fillRatio * 100)}%`,
+                },
+                {
+                  label: "Cap",
+                  value: `${object.capacityTonnes} t`,
+                },
+              ],
+            });
+          },
+        })
+      : null;
+
+  const dgtPins =
+    visibility.dgt && scene.dgtPins.length > 0
+      ? new ScatterplotLayer<DgtPinDatum>({
+          id: "ct-deck-dgt-pins",
+          data: scene.dgtPins,
+          getPosition: (d) => d.position,
+          getRadius: (d) => d.radiusMeters,
+          getFillColor: (d) => d.color,
+          getLineColor: DECK_COLOR_TOKENS.dgtStroke!,
+          stroked: true,
+          filled: true,
+          lineWidthMinPixels: 1.2,
+          radiusMinPixels: 2.5,
+          radiusMaxPixels: 6.5,
+          pickable: true,
+          onHover: ({ object }) => {
+            if (!object) {
+              onHover(null);
+              return;
+            }
+            const { pin } = object;
+            onHover({
+              kind: "dgt_pin",
+              title: `DGT ${pin.road_name} (${pin.alert_level})`,
+              subtitle: `${pin.corridor_id}${pin.province ? ` · ${pin.province}` : ""}`,
+              metrics: [
+                {
+                  label: "Closure",
+                  value: pin.is_full_closure
+                    ? "FULL"
+                    : pin.is_closure
+                      ? "PARTIAL"
+                      : "ALERT",
+                  tone: pin.is_full_closure
+                    ? "error"
+                    : pin.is_closure
+                      ? "warn"
+                      : "default",
+                },
+                {
+                  label: "FM 11.3",
+                  value: pin.force_majeure_eligible ? "ELIGIBLE" : "NO",
+                  tone: pin.force_majeure_eligible ? "error" : "default",
+                },
+                {
+                  label: "SHA",
+                  value: pin.telemetry_sha256.slice(0, 8),
+                },
+              ],
+            });
+          },
+        })
+      : null;
+
+  return { osrmTracks, ghostTrails, calmSeaArcs, columns, dgtPins };
+}
+
 /**
  * Construct the Deck.gl layer stack for the current animation frame `currentTime`.
  * Dynamically imported client-only by IberianDeckOverlay so SSR stays zero-WebGL.
  *
- * Layer ordering ensures Counterfactual Spatial Diff dashed silver `v1` ghost trails
- * render cleanly underneath vivid live `fork-N` corridors and draining 3D stock columns.
+ * Accepts an optional cached `staticBundle` so 60 fps rAF ticks reuse static
+ * tracks, ghost trails, 3D stock columns, and DGT pin layers without re-allocating
+ * GPU buffers every frame.
  */
 export function buildDeckLayers(
   scene: PreparedDeckScene,
   visibility: DeckLayerVisibility,
   currentTime: number,
   onHover: (info: DeckHoverInfo | null) => void,
+  options?: BuildDeckLayersOptions,
 ): Layer[] {
   const layers: Layer[] = [];
-  const pulsePhase = (currentTime % 45) / 45;
-  const stormWave = 0.5 + 0.5 * Math.sin((currentTime / 14) * Math.PI * 2);
-  const showGhostDiff = visibility.ghostDiff !== false;
+  const reducedMotion = Boolean(options?.reducedMotion);
+  const bundle =
+    options?.staticBundle ??
+    buildStaticDeckLayers(scene, visibility, onHover, reducedMotion);
+  const pulsePhase = reducedMotion ? 0.35 : (currentTime % 45) / 45;
+  const stormWave = reducedMotion
+    ? 0.5
+    : 0.5 + 0.5 * Math.sin((currentTime / 14) * Math.PI * 2);
 
-  if (visibility.trips && scene.tracks.length > 0) {
-    layers.push(
-      new PathLayer<OsrmTrackDatum>({
-        id: "ct-deck-osrm-tracks",
-        data: scene.tracks,
-        getPath: (d) => d.path,
-        getColor: (d) =>
-          d.disrupted
-            ? DECK_COLOR_TOKENS.osrmTrackDisrupted!
-            : d.forkHighlight
-              ? DECK_COLOR_TOKENS.osrmTrackForkActive!
-              : d.active
-                ? DECK_COLOR_TOKENS.osrmTrackActive!
-                : DECK_COLOR_TOKENS.osrmTrackBase!,
-        getWidth: (d) => (d.forkHighlight ? 3.2 : d.active ? 2.2 : 1.2),
-        widthUnits: "pixels",
-        widthMinPixels: 1,
-        capRounded: true,
-        jointRounded: true,
-        pickable: false,
-      }),
-    );
+  if (bundle.osrmTracks) {
+    layers.push(bundle.osrmTracks);
   }
 
   // Counterfactual Spatial Diff: dashed silver v1 ghost trails rendered UNDERNEATH live fork-N convoys
-  if (showGhostDiff && scene.ghostTrails.length > 0) {
-    layers.push(
-      new PathLayer<GhostTrailSegmentDatum>({
-        id: "ct-deck-ghost-v1-trails",
-        data: scene.ghostTrails,
-        getPath: (d) => d.path,
-        getColor: (d) =>
-          d.removedInFork
-            ? DECK_COLOR_TOKENS.ghostV1TrailRemoved!
-            : DECK_COLOR_TOKENS.ghostV1Trail!,
-        getWidth: (d) => (d.removedInFork ? 3.2 : 1.8),
-        widthUnits: "pixels",
-        widthMinPixels: 1.5,
-        capRounded: false,
-        jointRounded: false,
-        pickable: true,
-        onHover: ({ object }) => {
-          if (!object) {
-            onHover(null);
-            return;
-          }
-          onHover({
-            kind: "ghost_trail",
-            title: `GHOST v1 · ${object.sourceNodeId} -> ${object.targetNodeId}`,
-            subtitle: object.removedInFork
-              ? `Superseded / bypassed in ${scene.spatialDiffSummary?.activeBranchId ?? "fork"}`
-              : `Shared corridor (${object.corridor})`,
-            metrics: [
-              {
-                label: "v1 flow",
-                value: object.v1Tonnes > 0 ? `${object.v1Tonnes} t` : "Baseline",
-              },
-              {
-                label: "Fork flow",
-                value: object.forkTonnes > 0 ? `${object.forkTonnes} t` : "0 t (BYPASSED)",
-                tone: object.removedInFork ? "warn" : "success",
-              },
-              {
-                label: "Corridor",
-                value: object.corridor,
-              },
-            ],
-          });
-        },
-      }),
-    );
+  if (bundle.ghostTrails) {
+    layers.push(bundle.ghostTrails);
   }
 
   if (visibility.trips && scene.trips.length > 0) {
@@ -166,7 +408,10 @@ export function buildDeckLayers(
     );
   }
 
-  if (visibility.arcs && scene.seaArcs.length > 0) {
+  if (bundle.calmSeaArcs) {
+    layers.push(bundle.calmSeaArcs);
+  } else if (visibility.arcs && scene.seaArcs.length > 0) {
+    const stormQuant = Math.round(stormWave * 10);
     layers.push(
       new ArcLayer<SeaArcDatum>({
         id: "ct-deck-sea-cabotage-arcs",
@@ -193,8 +438,8 @@ export function buildDeckLayers(
         widthMinPixels: 1.5,
         pickable: true,
         updateTriggers: {
-          getSourceColor: [Math.round(stormWave * 10)],
-          getWidth: [Math.round(stormWave * 10)],
+          getSourceColor: [stormQuant],
+          getWidth: [stormQuant],
         },
         onHover: ({ object }) => {
           if (!object) {
@@ -240,6 +485,7 @@ export function buildDeckLayers(
   // Depletion cliff / banned hub beacons (e.g. HUB-VAL @ T+18h in Sin Acción or HUB-VAL banned in fork-1)
   if (visibility.columns && scene.cliffBeacons.length > 0) {
     const ringAlpha = Math.round((1 - pulsePhase) * 215);
+    const pulseQuant = Math.round(pulsePhase * 30);
     layers.push(
       new ScatterplotLayer<CliffBeaconDatum>({
         id: "ct-deck-cliff-rings",
@@ -255,83 +501,22 @@ export function buildDeckLayers(
         radiusMaxPixels: 42,
         pickable: false,
         updateTriggers: {
-          getRadius: [Math.round(pulsePhase * 30)],
-          getFillColor: [Math.round(pulsePhase * 30)],
-          getLineColor: [Math.round(pulsePhase * 30)],
+          getRadius: [pulseQuant],
+          getFillColor: [pulseQuant],
+          getLineColor: [pulseQuant],
         },
       }),
     );
   }
 
-  if (visibility.columns && scene.columns.length > 0) {
-    layers.push(
-      new ColumnLayer<InventoryColumnDatum>({
-        id: "ct-deck-inventory-columns",
-        data: scene.columns,
-        diskResolution: 8,
-        radius: 10500,
-        extruded: true,
-        elevationScale: 0.92,
-        coverage: 0.94,
-        wireframe: false,
-        material: {
-          ambient: 0.62,
-          diffuse: 0.55,
-          shininess: 24,
-        },
-        getPosition: (d) => d.position,
-        getElevation: (d) => d.elevationMeters,
-        getFillColor: (d) => d.color,
-        getLineColor: DECK_COLOR_TOKENS.columnStroke!,
-        stroked: true,
-        lineWidthMinPixels: 1,
-        pickable: true,
-        transitions: {
-          getElevation: 160,
-          getFillColor: 160,
-        },
-        onHover: ({ object }) => {
-          if (!object) {
-            onHover(null);
-            return;
-          }
-          onHover({
-            kind: "inventory",
-            title: `${object.nodeId} · ${object.city}`,
-            subtitle: `${object.sourceLabel} @ T+${object.bucketHours}h`,
-            metrics: [
-              {
-                label: "Stock",
-                value: object.banned
-                  ? "BANNED"
-                  : object.depleted
-                    ? "0.0 t · CLIFF"
-                    : `${object.tonnes.toFixed(1)} t`,
-                tone:
-                  object.disrupted || object.depleted
-                    ? "error"
-                    : object.banned || object.fillRatio < 0.44
-                      ? "warn"
-                      : "accent",
-              },
-              {
-                label: "Fill",
-                value: `${Math.round(object.fillRatio * 100)}%`,
-              },
-              {
-                label: "Cap",
-                value: `${object.capacityTonnes} t`,
-              },
-            ],
-          });
-        },
-      }),
-    );
+  if (bundle.columns) {
+    layers.push(bundle.columns);
   }
 
   if (visibility.dgt && scene.dgtPins.length > 0) {
     if (scene.dgtPulsePins.length > 0) {
       const pulseAlpha = Math.round((1 - pulsePhase) * 165);
+      const pulseQuant = Math.round(pulsePhase * 30);
       const [pr, pg, pb] = DECK_COLOR_TOKENS.dgtPulseRing!;
       layers.push(
         new ScatterplotLayer<DgtPinDatum>({
@@ -348,66 +533,17 @@ export function buildDeckLayers(
           radiusMaxPixels: 22,
           pickable: false,
           updateTriggers: {
-            getRadius: [Math.round(pulsePhase * 30)],
-            getFillColor: [Math.round(pulsePhase * 30)],
-            getLineColor: [Math.round(pulsePhase * 30)],
+            getRadius: [pulseQuant],
+            getFillColor: [pulseQuant],
+            getLineColor: [pulseQuant],
           },
         }),
       );
     }
 
-    layers.push(
-      new ScatterplotLayer<DgtPinDatum>({
-        id: "ct-deck-dgt-pins",
-        data: scene.dgtPins,
-        getPosition: (d) => d.position,
-        getRadius: (d) => d.radiusMeters,
-        getFillColor: (d) => d.color,
-        getLineColor: DECK_COLOR_TOKENS.dgtStroke!,
-        stroked: true,
-        filled: true,
-        lineWidthMinPixels: 1.2,
-        radiusMinPixels: 2.5,
-        radiusMaxPixels: 6.5,
-        pickable: true,
-        onHover: ({ object }) => {
-          if (!object) {
-            onHover(null);
-            return;
-          }
-          const { pin } = object;
-          onHover({
-            kind: "dgt_pin",
-            title: `DGT ${pin.road_name} (${pin.alert_level})`,
-            subtitle: `${pin.corridor_id}${pin.province ? ` · ${pin.province}` : ""}`,
-            metrics: [
-              {
-                label: "Closure",
-                value: pin.is_full_closure
-                  ? "FULL"
-                  : pin.is_closure
-                    ? "PARTIAL"
-                    : "ALERT",
-                tone: pin.is_full_closure
-                  ? "error"
-                  : pin.is_closure
-                    ? "warn"
-                    : "default",
-              },
-              {
-                label: "FM 11.3",
-                value: pin.force_majeure_eligible ? "ELIGIBLE" : "NO",
-                tone: pin.force_majeure_eligible ? "error" : "default",
-              },
-              {
-                label: "SHA",
-                value: pin.telemetry_sha256.slice(0, 8),
-              },
-            ],
-          });
-        },
-      }),
-    );
+    if (bundle.dgtPins) {
+      layers.push(bundle.dgtPins);
+    }
   }
 
   return layers;

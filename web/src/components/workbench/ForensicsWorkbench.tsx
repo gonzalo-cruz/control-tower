@@ -306,7 +306,14 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
 
   const jumpToSection = useCallback((id: string) => {
     const target = document.getElementById(id);
-    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target?.scrollIntoView({
+      behavior: reducedMotion ? "auto" : "smooth",
+      block: "start",
+    });
   }, []);
 
   const overallQuarantineState: DataRegionState =
@@ -324,18 +331,21 @@ export function ForensicsWorkbench({ onReloadHealth }: ForensicsWorkbenchProps) 
     >
       {/* Workbench Header + Anchor Strip */}
       <header className="border-b border-rule bg-paper-2 sticky top-[var(--height-rail)] z-sticky">
-        <div className="flex flex-wrap items-center justify-between gap-md px-md py-sm">
-          <div>
-            <h1 className="text-section font-medium text-ink">
-              Lakehouse &amp; AgentOps Forensics
+        <div className="flex flex-wrap items-end justify-between gap-md px-md py-md">
+          <div className="min-w-0">
+            <span className="ct-measure text-[10px] uppercase tracking-[0.08em] text-accent-2 block">
+              Lakehouse &amp; AgentOps Audit Surface
+            </span>
+            <h1 className="text-display font-medium text-ink mt-3xs">
+              Forensics Workbench
             </h1>
-            <p className="text-xs text-muted mt-3xs">
+            <p className="text-xs text-muted mt-2xs max-w-[70ch]">
               Medallion lineage, Delta _delta_log Time-Travel, Silver quarantine
               counterfactuals, public telemetry digests, MLflow 3 ablation, and
               Chaos resilience.
             </p>
           </div>
-          <div className="flex items-center gap-xs">
+          <div className="flex items-center gap-xs shrink-0">
             <span className="ct-measure text-xs text-muted hidden sm:inline">
               {getApiBaseUrl()}
             </span>
