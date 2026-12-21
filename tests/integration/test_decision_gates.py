@@ -36,6 +36,7 @@ from control_tower.graph.constraint_parser import (
     run_constraint_parser,
 )
 from control_tower.graph.decision_engine import (
+    ChoiceQuestion,
     DeterministicDecisionEngine,
     JevDecisionEngine,
     LLMDecisionEngine,
@@ -44,6 +45,7 @@ from control_tower.graph.decision_engine import (
 from control_tower.graph.verifier_guardrail import (
     CitationCheck,
     UnlockMoveCheck,
+    _build_questions,
     run_verifier_guardrail,
     verifier_guardrail_node,
 )
@@ -381,6 +383,175 @@ def test_constraint_parser_maps_acceptance_phrases_across_all_backends() -> None
     assert "llm error" in malformed.fallback_reason
     assert malformed.requires_review is True
     assert malformed.operator_constraints[0].target_id == "HUB-VAL"
+
+
+def test_llm_decision_engine_accepts_deepseek_list_choices_and_one_based_levels() -> (
+    None
+):
+    """Regression: DeepSeek returns ordered choice lists and 1-based score keys."""
+
+    class DeepSeekQuirksTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            payload = json.loads(body["messages"][1]["content"])
+            state = payload["state"]
+            if state.get("gate") == "constraint_parser":
+                choices, _ = _fake_constraint_answer(state)
+                ordered = [
+                    {
+                        "choice": answer["choice"],
+                        "confidence": answer["confidence"],
+                    }
+                    for answer in choices.values()
+                ]
+                content = json.dumps({"choices": ordered, "nouls": {}, "scores": {}})
+            else:
+                content = json.dumps(
+                    {
+                        "choices": {
+                            "escalation_tier": {
+                                "choice": "CRITICAL_BLOCK",
+                                "confidence": 0.92,
+                            }
+                        },
+                        "nouls": {"semantic_contradiction": {"probability": 0.94}},
+                        "scores": {
+                            "operational_risk": {
+                                "score": 10,
+                                "confidence": 0.78,
+                                "probabilities": {
+                                    str(level): (
+                                        0.9
+                                        if level == 10
+                                        else (0.1 if level == 9 else 0.0)
+                                    )
+                                    for level in range(1, 11)
+                                },
+                            }
+                        },
+                    }
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": content}}]},
+                request=request,
+            )
+
+    engine = LLMDecisionEngine(_llm_config(), transport=DeepSeekQuirksTransport())
+    parsed = run_constraint_parser("No uses el almacen de Valencia", engine=engine)
+    assert parsed.engine == "llm"
+    assert parsed.fallback_used is False
+    assert parsed.operator_constraints[0].target_id == "HUB-VAL"
+
+    guardrail = engine.decide({"gate": "verifier_guardrail"}, _build_questions())
+    assert guardrail.engine == "llm"
+    assert guardrail.fallback_used is False
+    risk = guardrail.scores["operational_risk"]
+    assert risk.score == 10.0
+    probability_levels = list(risk.probabilities)
+    assert probability_levels[-1].startswith("10 -")
+    assert risk.probabilities[probability_levels[-1]] == pytest.approx(0.9)
+    assert sum(risk.probabilities.values()) == pytest.approx(1.0)
+
+    # Some DeepSeek completions emit a 0..10 grid (both endpoints); the
+    # spurious zero endpoint must be dropped rather than triggering fallback.
+    content = json.dumps(
+        {
+            "choices": {
+                "escalation_tier": {
+                    "choice": "CRITICAL_BLOCK",
+                    "confidence": 0.92,
+                }
+            },
+            "nouls": {"semantic_contradiction": {"probability": 0.94}},
+            "scores": {
+                "operational_risk": {
+                    "score": 10,
+                    "confidence": 0.78,
+                    "probabilities": {
+                        **{str(level): 0.0 for level in range(0, 10)},
+                        "9": 0.1,
+                        "10": 0.9,
+                    },
+                }
+            },
+        }
+    )
+    parsed_choice, parsed_nouls, parsed_scores = engine._parse_content(
+        content, _build_questions()
+    )
+    assert parsed_choice["escalation_tier"].choice == "CRITICAL_BLOCK"
+    assert parsed_nouls["semantic_contradiction"].probability == pytest.approx(0.94)
+    assert parsed_scores["operational_risk"].probabilities[
+        probability_levels[-1]
+    ] == pytest.approx(0.9)
+
+
+def test_llm_decision_parser_follows_sorted_prompt_order_and_zero_peak() -> None:
+    """Positional answers use prompt sort order; 0..N grids keep a level-0 peak."""
+
+    engine = LLMDecisionEngine(_llm_config())
+    questions = {
+        f"seg{index}_kind": ChoiceQuestion(
+            instructions="classify",
+            options=(f"opt-seg{index}_kind",),
+        )
+        for index in range(1, 12)
+    }
+    sorted_ids = sorted(questions)
+    assert sorted_ids[:3] == ["seg10_kind", "seg11_kind", "seg1_kind"]
+    ordered_answers = [
+        {"choice": f"opt-{question_id}", "confidence": 0.9}
+        for question_id in sorted_ids
+    ]
+    choices, _, _ = engine._parse_content(
+        json.dumps({"choices": ordered_answers, "nouls": {}, "scores": {}}),
+        questions,
+    )
+    for question_id in questions:
+        assert choices[question_id].choice == f"opt-{question_id}"
+
+    guardrail_questions = _build_questions()
+    score_probs = {str(level): 0.0 for level in range(0, 11)}
+    score_probs["0"] = 0.9
+    content = json.dumps(
+        {
+            "choices": {"escalation_tier": {"choice": "AUTO_SAFE", "confidence": 0.9}},
+            "nouls": {"semantic_contradiction": {"probability": 0.05}},
+            "scores": {
+                "operational_risk": {
+                    "score": 1,
+                    "confidence": 0.8,
+                    "probabilities": score_probs,
+                }
+            },
+        }
+    )
+    _, _, scores = engine._parse_content(content, guardrail_questions)
+    risk = scores["operational_risk"]
+    assert risk.probabilities[next(iter(risk.probabilities))] == pytest.approx(1.0)
+
+    tie_probs = {str(level): 0.0 for level in range(0, 11)}
+    tie_probs["5"] = 0.8
+    tie_probs["4"] = 0.2
+    tie_content = json.dumps(
+        {
+            "choices": {"escalation_tier": {"choice": "AUTO_SAFE", "confidence": 0.9}},
+            "nouls": {"semantic_contradiction": {"probability": 0.05}},
+            "scores": {
+                "operational_risk": {
+                    "score": 5,
+                    "confidence": 0.8,
+                    "probabilities": tie_probs,
+                }
+            },
+        }
+    )
+    _, _, tie_scores = engine._parse_content(tie_content, guardrail_questions)
+    tie_risk = tie_scores["operational_risk"]
+    levels = list(tie_risk.probabilities)
+    assert levels[4].startswith("5 -")
+    assert tie_risk.probabilities[levels[4]] == pytest.approx(0.8)
 
 
 def test_constraint_parser_structured_unlock_and_node_contract() -> None:

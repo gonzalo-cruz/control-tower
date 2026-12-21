@@ -1031,11 +1031,13 @@ class JevDecisionEngine:
 _LLM_SYSTEM_PROMPT = (
     "You are a calibrated System One decision classifier for an industrial supply "
     "chain control tower. Answer every question in the batch as strict JSON with "
-    "top-level keys 'choices', 'nouls' and 'scores'. For each choice return "
+    "top-level objects 'choices', 'nouls' and 'scores', each keyed by the exact "
+    "question_id from the input (never arrays). For each choice return "
     '{"choice": <allowed option>, "confidence": 0..1, "probabilities": '
     "{<option>: prob}, ...} with probabilities summing to 1. For each noul return "
     '{"probability": 0..1}. For each score return {"score": <min..max number>, '
-    '"confidence": 0..1, "probabilities": {<level index>: prob, ...}}. Never add '
+    '"confidence": 0..1, "probabilities": {<0-based level index>: prob, ...}} '
+    "where the score probabilities use 0-based rubric indices 0..N-1. Never add "
     "options or levels that were not declared in the questions. Return JSON only."
 )
 
@@ -1087,6 +1089,116 @@ class LLMDecisionEngine:
             },
         ]
 
+    @staticmethod
+    def _answer_map(
+        raw: Any,
+        questions: Mapping[str, DecisionQuestion],
+        *,
+        expected_type: type[DecisionQuestion],
+        label: str,
+    ) -> Mapping[str, Any]:
+        """Accept a question-id mapping or an ordered answer list from the LLM."""
+        if raw is None:
+            return {}
+        if isinstance(raw, Mapping):
+            return cast(Mapping[str, Any], raw)
+        if isinstance(raw, list):
+            if not raw:
+                return {}
+            # The prompt payload is serialized with ``sort_keys=True`` so the
+            # provider sees question IDs in sorted order, not dict insertion
+            # order. Zip positional answers against that same sorted order.
+            ordered_ids = sorted(
+                question_id
+                for question_id, question in questions.items()
+                if isinstance(question, expected_type)
+            )
+            if len(raw) == len(ordered_ids) and all(
+                isinstance(item, Mapping) for item in raw
+            ):
+                return {
+                    question_id: cast(Mapping[str, Any], item)
+                    for question_id, item in zip(ordered_ids, raw, strict=True)
+                }
+        raise DecisionResponseError(
+            f"{label} must be objects keyed by question_id or an ordered answer list"
+        )
+
+    @staticmethod
+    def _score_level_probabilities(
+        *,
+        question_id: str,
+        question: ScoreQuestion,
+        raw_probs: Mapping[str, Any],
+        score_value: float | None = None,
+    ) -> dict[str, float]:
+        """Normalize score-level probabilities from 0-based or 1-based keys."""
+        level_count = len(question.levels)
+        parsed: list[tuple[int, Any]] = []
+        for key, value in raw_probs.items():
+            try:
+                level_index = int(str(key))
+            except ValueError as exc:
+                raise DecisionResponseError(
+                    f"{question_id} probability key {key!r} invalid"
+                ) from exc
+            parsed.append((level_index, value))
+        keys = {index for index, _ in parsed}
+        if keys and all(0 <= index < level_count for index in keys):
+            normalized_indices = dict(parsed)
+        elif keys and all(1 <= index <= level_count for index in keys):
+            # DeepSeek mirrors the 1..10 score range as probability keys 1..10
+            # instead of 0-based rubric indices; map them onto the levels.
+            normalized_indices = {index - 1: value for index, value in parsed}
+        elif keys == set(range(0, level_count + 1)):
+            # Some completions emit both endpoints (0..N); drop the spurious
+            # endpoint with the lower probability mass to recover N contiguous
+            # levels. Tie-break against the reported score's rubric level.
+            values_by_index = dict(parsed)
+
+            def _weight(value: Any) -> float:
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    return 0.0
+                return float(value)
+
+            zero_based = {
+                index: value for index, value in parsed if index < level_count
+            }
+            one_based = {index - 1: value for index, value in parsed if index >= 1}
+            endpoint_zero = _weight(values_by_index[0])
+            endpoint_n = _weight(values_by_index[level_count])
+            if endpoint_zero > endpoint_n:
+                normalized_indices = zero_based
+            elif endpoint_n > endpoint_zero:
+                normalized_indices = one_based
+            else:
+                expected_index: int | None = None
+                if score_value is not None:
+                    span = question.max_value - question.min_value
+                    if span > 0:
+                        ratio = (score_value - question.min_value) / span
+                        expected_index = min(
+                            level_count - 1, max(0, round(ratio * (level_count - 1)))
+                        )
+                if expected_index is not None:
+                    zero_at = _weight(values_by_index.get(expected_index, 0.0))
+                    one_at = _weight(values_by_index.get(expected_index + 1, 0.0))
+                    normalized_indices = one_based if one_at > zero_at else zero_based
+                else:
+                    normalized_indices = zero_based
+        else:
+            invalid = next(
+                (index for index, _ in parsed if not 0 <= index < level_count),
+                parsed[0][0] if parsed else -1,
+            )
+            raise DecisionResponseError(
+                f"{question_id} probability level {invalid} invalid"
+            )
+        mapped = {
+            question.levels[index]: value for index, value in normalized_indices.items()
+        }
+        return _normalize_probabilities(mapped, question.levels)
+
     def _parse_content(
         self,
         content: str,
@@ -1108,16 +1220,24 @@ class LLMDecisionEngine:
             ) from exc
         if not isinstance(body, Mapping):
             raise DecisionResponseError("LLM response must be a JSON object")
-        raw_choices = body.get("choices", {})
-        raw_nouls = body.get("nouls", {})
-        raw_scores = body.get("scores", {})
-        if not all(
-            isinstance(item, Mapping) for item in (raw_choices, raw_nouls, raw_scores)
-        ):
-            raise DecisionResponseError("choices/nouls/scores must be objects")
-        choices_map = cast(Mapping[str, Any], raw_choices)
-        nouls_map = cast(Mapping[str, Any], raw_nouls)
-        scores_map = cast(Mapping[str, Any], raw_scores)
+        choices_map = self._answer_map(
+            body.get("choices", {}),
+            questions,
+            expected_type=ChoiceQuestion,
+            label="choices",
+        )
+        nouls_map = self._answer_map(
+            body.get("nouls", {}),
+            questions,
+            expected_type=NoulQuestion,
+            label="nouls",
+        )
+        scores_map = self._answer_map(
+            body.get("scores", {}),
+            questions,
+            expected_type=ScoreQuestion,
+            label="scores",
+        )
         choices: dict[str, ChoiceAnswer] = {}
         nouls: dict[str, NoulAnswer] = {}
         scores: dict[str, ScoreAnswer] = {}
@@ -1187,20 +1307,12 @@ class LLMDecisionEngine:
                 raw_probs = answer_map.get("probabilities")
                 level_probs: dict[str, float] = {}
                 if isinstance(raw_probs, Mapping):
-                    mapped: dict[str, Any] = {}
-                    for key, value in raw_probs.items():
-                        try:
-                            level_index = int(str(key))
-                        except ValueError as exc:
-                            raise DecisionResponseError(
-                                f"{question_id} probability key {key!r} invalid"
-                            ) from exc
-                        if not 0 <= level_index < len(question.levels):
-                            raise DecisionResponseError(
-                                f"{question_id} probability level {level_index} invalid"
-                            )
-                        mapped[question.levels[level_index]] = value
-                    level_probs = _normalize_probabilities(mapped, question.levels)
+                    level_probs = self._score_level_probabilities(
+                        question_id=question_id,
+                        question=question,
+                        raw_probs=cast(Mapping[str, Any], raw_probs),
+                        score_value=score_value,
+                    )
                 else:
                     level_probs = _score_level_probabilities(
                         question, score_value, confidence
