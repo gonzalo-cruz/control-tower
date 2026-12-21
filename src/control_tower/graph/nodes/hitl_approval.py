@@ -11,8 +11,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, cast
 
-from langgraph.types import interrupt
-
 from control_tower.graph.state import (
     DEFAULT_BRANCH_ID,
     ControlTowerState,
@@ -103,6 +101,8 @@ def _normalize_resume_decision(response: Any) -> HitlDecision:
 
 def hitl_approval_node(state: ControlTowerState) -> dict[str, Any]:
     """Pause the graph via ``interrupt()`` and return the normalized operator decision."""
+    from langgraph.types import interrupt
+
     payload = build_hitl_payload(state)
     response = interrupt(payload)
     decision = _normalize_resume_decision(response)

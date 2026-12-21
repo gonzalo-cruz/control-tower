@@ -27,7 +27,6 @@ from typing import Any, Literal, cast
 
 import psycopg
 import pymupdf
-from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -51,6 +50,7 @@ from control_tower.domain.verifier import (
     ClauseEvidence,
     normalize_whitespace,
 )
+from control_tower.graph.config import make_thread_config
 from control_tower.graph.constraint_parser import (
     AUTO_APPLY_CONFIDENCE,
     constraint_parser_node,
@@ -1037,18 +1037,6 @@ async def open_async_postgres_checkpointer(
         saver = AsyncPostgresSaver(conn)
         await saver.setup()
         yield saver
-
-
-def make_thread_config(
-    thread_id: str,
-    *,
-    checkpoint_id: str | None = None,
-) -> RunnableConfig:
-    """Build a LangGraph ``RunnableConfig`` targeting ``thread_id`` (and checkpoint)."""
-    configurable: dict[str, Any] = {"thread_id": thread_id}
-    if checkpoint_id is not None:
-        configurable["checkpoint_id"] = checkpoint_id
-    return cast(RunnableConfig, {"configurable": configurable})
 
 
 __all__ = [

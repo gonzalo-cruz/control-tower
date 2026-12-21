@@ -1,0 +1,41 @@
+name: Keepalive
+
+# Keeps the public Replay backend warm so recruiters never hit a sleeping
+# container (F6-01). Fly.io is configured always-on (`min_machines_running=1`);
+# this scheduled ping additionally keeps the Render fallback from spinning down.
+# Set repository Actions variables PUBLIC_API_URL / PUBLIC_WEB_URL after deploy.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    name: Warm public endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping web and API health
+        env:
+          PUBLIC_API_URL: ${{ vars.PUBLIC_API_URL }}
+          PUBLIC_WEB_URL: ${{ vars.PUBLIC_WEB_URL }}
+        run: |
+          set -euo pipefail
+          web="${PUBLIC_WEB_URL:-}"
+          api="${PUBLIC_API_URL%/}"
+          if [ -n "$web" ]; then
+            curl -fsS --max-time 20 --retry 2 "$web" > /dev/null \
+              && echo "warm: web ok" || echo "warn: web ping failed"
+          fi
+          if [ -n "$api" ]; then
+            for path in "/health" "/incidents?split=dev" "/network/telemetry"; do
+              curl -fsS --max-time 20 --retry 2 "${api}${path}" > /dev/null \
+                && echo "warm: ${path} ok" || echo "warn: ${path} ping failed"
+            done
+          fi
+          if [ -z "$web" ] && [ -z "$api" ]; then
+            echo "No PUBLIC_WEB_URL or PUBLIC_API_URL repository variable set; skipping."
+          fi

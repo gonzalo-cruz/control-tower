@@ -11,3 +11,9 @@ web/node_modules
 web/.next
 data/raw
 data/delta
+data/contracts
+data/outputs
+data/evals
+data/cache
+*.duckdb
+*.duckdb.wal

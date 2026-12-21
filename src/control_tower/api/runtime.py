@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import psycopg
 
@@ -27,22 +27,11 @@ from control_tower.domain.force_majeure import (
     DEFAULT_WAVE_THRESHOLD_M,
     DEFAULT_WIND_GUST_THRESHOLD_KMH,
 )
-from control_tower.evals.chaos import ChaosReport
+from control_tower.evals.chaos_models import ChaosReport
 from control_tower.evals.metrics import AblationRow, EvalReport, MetricResult
-from control_tower.evals.runner import (
-    build_force_majeure_evaluations,
-    build_incident_problem,
-    contract_specs_from_ground_truth,
-)
 from control_tower.external.dgt_datex2 import DgtTrafficClient
 from control_tower.external.open_meteo import OpenMeteoClient
 from control_tower.external.osrm import OsrmRouteClient
-from control_tower.graph.builder import GraphDependencies
-from control_tower.graph.decision_engine import (
-    DeterministicDecisionEngine,
-    resolve_decision_engine,
-)
-from control_tower.graph.llm import LLMClient, resolve_llm_client
 from control_tower.graph.nodes.dry_run_diff import (
     DryRunRequest,
     ErpMutation,
@@ -84,6 +73,10 @@ from control_tower.synthetic.pdf_factory import (
     build_contract_corpus,
     normalize_ws,
 )
+
+if TYPE_CHECKING:
+    from control_tower.graph.builder import GraphDependencies
+    from control_tower.graph.llm import LLMClient
 
 from .replay import ReplayEngine
 from .schemas import (
@@ -233,6 +226,8 @@ class ApiRuntime:
         }
         self.llm: LLMClient | None = None
         if self.settings.app_mode == "live" and self.settings.llm_api_key is not None:
+            from control_tower.graph.llm import resolve_llm_client
+
             self.llm = resolve_llm_client(self.settings)
         self._contracts_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -690,6 +685,8 @@ class ApiRuntime:
         with self._contracts_lock:
             manifest_path = self.pdf_dir / MANIFEST_FILENAME
             if not manifest_path.is_file():
+                from control_tower.evals.runner import contract_specs_from_ground_truth
+
                 specs = contract_specs_from_ground_truth(
                     self.dataset.ground_truth.contract_documents
                 )
@@ -718,6 +715,11 @@ class ApiRuntime:
         reference_time: datetime | None = None,
     ) -> ControlTowerState:
         """Build the deterministic initial state for a baseline incident run."""
+        from control_tower.evals.runner import (
+            build_force_majeure_evaluations,
+            build_incident_problem,
+        )
+
         problem = build_incident_problem(self.dataset, incident)
         fm_evals = build_force_majeure_evaluations(self.dataset, incident)
         resolved_time = reference_time or BASE_TIME
@@ -740,6 +742,12 @@ class ApiRuntime:
 
     def graph_dependencies(self) -> GraphDependencies:
         """Build request-scoped LangGraph dependencies (no shared handles)."""
+        from control_tower.graph.builder import GraphDependencies
+        from control_tower.graph.decision_engine import (
+            DeterministicDecisionEngine,
+            resolve_decision_engine,
+        )
+
         decision_engine = (
             DeterministicDecisionEngine()
             if self.settings.app_mode == "replay"

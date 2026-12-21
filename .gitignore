@@ -24,6 +24,7 @@ htmlcov/
 # Data & runtime artifacts
 data/raw/
 data/delta/
+data/contracts/
 data/duckdb/
 data/outputs/
 data/evals/
