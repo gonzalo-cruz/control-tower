@@ -7,6 +7,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from control_tower.domain.events import (
+    DEFAULT_EVENT_RATE,
+    DEFAULT_HORIZON_HOURS,
+    DEFAULT_SCENARIO,
+    DEFAULT_SEED,
+    EventType,
+)
 from control_tower.evals.metrics import AblationRow, MetricResult
 from control_tower.graph.time_travel import BranchRecord
 from control_tower.lakehouse.health import (
@@ -45,6 +52,45 @@ class RunIncidentRequest(BaseModel):
         if not cleaned:
             raise ValueError("identifier must not be blank")
         return cleaned
+
+
+class SimEventsRequest(BaseModel):
+    """Request body for ``POST /sim/events`` deterministic event streaming."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int = Field(default=DEFAULT_SEED, ge=0, le=9_223_372_036_854_775_807)
+    scenario: str = Field(default=DEFAULT_SCENARIO, min_length=1, max_length=128)
+    event_rate: float = Field(default=DEFAULT_EVENT_RATE, gt=0.0, le=10.0)
+    horizon_hours: int = Field(default=DEFAULT_HORIZON_HOURS, ge=1, le=168)
+    persist: bool = True
+
+    @field_validator("scenario")
+    @classmethod
+    def _normalize_scenario(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("scenario must not be blank")
+        return cleaned
+
+
+class SimEventBatchSummary(BaseModel):
+    """Terminal SSE summary for one deterministic simulation event batch."""
+
+    model_config = _FROZEN
+
+    stream_id: str = Field(min_length=1)
+    seed: int = Field(ge=0, le=9_223_372_036_854_775_807)
+    scenario: str = Field(min_length=1)
+    event_rate: float = Field(gt=0.0, le=10.0)
+    horizon_hours: int = Field(ge=1, le=168)
+    event_count: int = Field(ge=1)
+    event_types: tuple[EventType, ...]
+    events_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    persisted: bool
+    bronze_table: str | None = None
+    bronze_version: int | None = None
+    rows_written: int = Field(default=0, ge=0)
 
 
 class HitlResumeRequest(BaseModel):
@@ -473,6 +519,8 @@ __all__ = [
     "NodeWeatherView",
     "OsrmRouteView",
     "RunIncidentRequest",
+    "SimEventBatchSummary",
+    "SimEventsRequest",
     "StructuredUnlockAction",
     "ThreadStateResponse",
     "TimeTravelRequest",

@@ -178,6 +178,38 @@ def write_versioned_tables(
     return tuple(commits)
 
 
+def append_table_rows(
+    table_path: Path,
+    table: pa.Table,
+    *,
+    table_name: str | None = None,
+) -> DeltaCommit:
+    """Append ``table`` rows as the next Delta commit (creating v0 if needed)."""
+    table_path.mkdir(parents=True, exist_ok=True)
+    with _table_write_lock(table_path):
+        current = delta_log_versions(table_path)
+        expected_version = 0 if not current else current[-1] + 1
+        write_deltalake(
+            str(table_path),
+            table,
+            mode="append" if current else "overwrite",
+        )
+        actual = table_version(table_path)
+        if actual != expected_version:
+            raise DeltaVersionError(
+                f"Delta append at {table_path} produced v{actual}, "
+                f"expected v{expected_version}"
+            )
+    log_file = table_path / "_delta_log" / f"{actual:020d}.json"
+    return DeltaCommit(
+        table_name=table_name or table_path.name,
+        version=actual,
+        table_path=str(table_path),
+        log_file=str(log_file),
+        row_count=table.num_rows,
+    )
+
+
 def read_table_version(table_path: Path, version: int | None = None) -> pa.Table:
     """Read a Delta table at a specific version (``VERSION AS OF``) or latest."""
     if not (table_path / "_delta_log").is_dir():
