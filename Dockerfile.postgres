@@ -1,7 +1,8 @@
 # Private Fly.io Postgres 16 + pgvector image (see docs/11-deployment.md).
 # Fly's unmanaged `fly postgres create` image does not ship the `vector`
 # extension required by `db/migrations/001_erp_schema.sql`; this app exposes
-# pgvector on the organisation's private 6PN network only (no public IP).
+# pgvector on the organisation's private 6PN/Flycast network only (no public IP).
+# TCP check + Flycast hostname let the API auto-start the DB Machine if idle.
 FROM pgvector/pgvector:pg16
 ENV PGDATA=/var/lib/postgresql/data/pgdata
 CMD ["postgres"]

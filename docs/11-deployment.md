@@ -42,8 +42,10 @@ fly secrets set --app iberian-control-tower-pg POSTGRES_PASSWORD="$PGPASS"
 fly deploy --app iberian-control-tower-pg --config fly.postgres.toml --local-only
 
 # 3. Point the API at the private database and set CORS for the Vercel URL.
+#    Use the persistent *.flycast hostname so the DB Machine auto-starts when
+#    Fly's $1 trial suspends it after 5 minutes (without a card on file).
 fly secrets set --app iberian-control-tower-api \
-  DATABASE_URL="postgresql://control_tower:${PGPASS}@iberian-control-tower-pg.internal:5432/control_tower"
+  DATABASE_URL="postgresql://control_tower:${PGPASS}@iberian-control-tower-pg.flycast:5432/control_tower"
 fly secrets set --app iberian-control-tower-api \
   CORS_ALLOWED_ORIGINS="https://<your-app>.vercel.app"
 
@@ -62,8 +64,11 @@ fly deploy --app iberian-control-tower-api --local-only --ha=false
   <https://control-tower-web-six.vercel.app>
 - API (Fly.io, `fra`, `APP_MODE=replay`): <https://iberian-control-tower-api.fly.dev>
 - PostgreSQL 16 + pgvector (Fly private app `iberian-control-tower-pg`): volume `pg_data` in `fra`.
-  Its `[[services.tcp_checks]]` keeps the database machine awake (without it Fly stopped the
-  idle DB after ~5 minutes, making Time-Travel forks return a 500 with no CORS headers).
+  The DATABASE_URL uses the private Flycast hostname (`iberian-control-tower-pg.flycast`) so
+  Fly auto-starts the database Machine on demand. Note: Fly's $1 Welcome Credit trial without a
+  card stops every Machine 5 minutes after start regardless of `auto_stop_machines`; `.flycast`
+  makes the DB wake transparently (API cold start after idle is ~10–15 s until a card/plan
+  removes the trial stop).
 
 ### Render Blueprint fallback
 
