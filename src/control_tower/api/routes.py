@@ -10,6 +10,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import (
     APIRouter,
     Body,
@@ -20,6 +21,7 @@ from fastapi import (
 )
 from fastapi import Path as PathParam
 from fastapi.responses import Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from control_tower.domain.events import (
     StochasticEvent,
@@ -51,8 +53,14 @@ from control_tower.lakehouse.health import (
 )
 from control_tower.rag.render_page import DEFAULT_DPI, PageRenderError
 from control_tower.synthetic.generator import IncidentSpec
+from control_tower.watchdog.service import (
+    RecommendationNotFoundError,
+    RecommendationStateError,
+    WatchdogValidationError,
+)
 
 from .replay import (
+    ReplayTraceError,
     stream_replay_incident_run,
     stream_replay_resume,
     stream_replay_time_travel,
@@ -76,8 +84,17 @@ from .schemas import (
     SimEventBatchSummary,
     SimEventsRequest,
     SplitFilter,
+    StructuredUnlockAction,
     ThreadStateResponse,
     TimeTravelRequest,
+    WatchdogApproveRequest,
+    WatchdogDecisionResult,
+    WatchdogQueueListResponse,
+    WatchdogRecommendationDetailResponse,
+    WatchdogRecommendationListResponse,
+    WatchdogRejectRequest,
+    WatchdogScanRequest,
+    WatchdogScanResult,
 )
 from .security import require_admin_key
 
@@ -823,6 +840,220 @@ async def stream_risk_envelope(
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
+
+
+# --- Proactive Watchdog & Recommendation Cards (D23) -----------------------
+@router.post("/watchdog/scan", response_model=WatchdogScanResult)
+def watchdog_scan(
+    request: Request,
+    body: Annotated[WatchdogScanRequest | None, Body()] = None,
+) -> WatchdogScanResult:
+    """Run one deterministic 5-feed + ``erp.*`` Watchdog scan."""
+    runtime = _runtime(request)
+    try:
+        return runtime.watchdog.scan(now=body.now if body is not None else None)
+    except (RuntimeError, psycopg.Error) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/watchdog/queue", response_model=WatchdogQueueListResponse)
+def watchdog_queue(
+    request: Request,
+    status: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> WatchdogQueueListResponse:
+    """List persistent deduped/cooldown queue items newest-first."""
+    runtime = _runtime(request)
+    try:
+        items = runtime.watchdog.list_queue(status=status, limit=limit)
+    except WatchdogValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return WatchdogQueueListResponse(count=len(items), items=items)
+
+
+@router.get(
+    "/watchdog/recommendations",
+    response_model=WatchdogRecommendationListResponse,
+)
+def watchdog_recommendations(
+    request: Request,
+    status: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> WatchdogRecommendationListResponse:
+    """List persisted Recommendation Card records newest-first."""
+    runtime = _runtime(request)
+    try:
+        items = runtime.watchdog.list_recommendations(status=status, limit=limit)
+    except WatchdogValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return WatchdogRecommendationListResponse(count=len(items), items=items)
+
+
+@router.get(
+    "/watchdog/recommendations/{recommendation_id}",
+    response_model=WatchdogRecommendationDetailResponse,
+)
+def watchdog_recommendation(
+    request: Request,
+    recommendation_id: str,
+) -> WatchdogRecommendationDetailResponse:
+    """Return one Recommendation Card record and its decision trail."""
+    runtime = _runtime(request)
+    try:
+        record = runtime.watchdog.get_recommendation(recommendation_id)
+    except RecommendationNotFoundError as exc:
+        raise _not_found(str(exc)) from exc
+    return WatchdogRecommendationDetailResponse(recommendation=record)
+
+
+@router.post("/watchdog/recommendations/{recommendation_id}/approve")
+async def approve_watchdog_recommendation(
+    request: Request,
+    recommendation_id: str,
+    body: WatchdogApproveRequest,
+) -> StreamingResponse:
+    """Approve a Recommendation Card and fork at ``evidence_join`` (0 SQL/RAG).
+
+    The approval decision is committed only after the fork branch is
+    materialized, and a per-recommendation advisory lock serializes concurrent
+    approvals. Any failure before branch creation leaves the card pending.
+    """
+    runtime = _runtime(request)
+    lock_conn = runtime.watchdog.acquire_approval_lock(recommendation_id)
+    reserved_branch: str | None = None
+    reserved_thread: str | None = None
+    try:
+        try:
+            record = runtime.watchdog.get_recommendation(recommendation_id)
+        except RecommendationNotFoundError as exc:
+            raise _not_found(str(exc)) from exc
+        if record.status != "pending":
+            raise _conflict(
+                f"Recommendation {recommendation_id!r} is already {record.status}"
+            )
+        try:
+            runtime.watchdog.assert_unlock_available(record)
+        except RecommendationStateError as exc:
+            raise _conflict(str(exc)) from exc
+        card = record.card
+        incident_id = card.incident_id
+        thread_id = card.thread_id
+        parent_branch_id = card.source_branch_id
+        structured = StructuredUnlockAction(
+            move_type=card.action.move_type,
+            unlock_id=card.action.unlock_id,
+            clause_id=card.action.clause_id,
+        )
+        # Recommendation cards always carry deterministic trace evidence, so
+        # approval forks the replay evidence_join in both Replay and Live mode.
+        trace = runtime.replay.get_trace(incident_id, card.scenario_code)
+        if trace is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"No replay trace for incident {incident_id!r}",
+            )
+        if not runtime.replay.session_exists(thread_id):
+            baseline_request = RunIncidentRequest(
+                thread_id=thread_id,
+                branch_id=parent_branch_id,
+            )
+            try:
+                await run_in_threadpool(
+                    runtime.replay.prepare_baseline,
+                    runtime,
+                    trace,
+                    incident_id,
+                    thread_id,
+                    baseline_request,
+                )
+            except ReplayTraceError as exc:
+                raise _conflict(str(exc)) from exc
+        try:
+            existing = set(
+                runtime.replay.branch_ids(
+                    thread_id,
+                    expected_incident_id=incident_id,
+                )
+            )
+        except LookupError as exc:
+            raise _not_found(str(exc)) from exc
+        if parent_branch_id not in existing:
+            raise _conflict(
+                f"Parent branch {parent_branch_id!r} not found for thread {thread_id!r}"
+            )
+        try:
+            reserved_branch = runtime.reserve_fork_branch(thread_id, existing, None)
+        except FileExistsError as exc:
+            raise _conflict(str(exc)) from exc
+        reserved_thread = thread_id
+        branch_id = reserved_branch
+        fork_request = TimeTravelRequest(
+            thread_id=thread_id,
+            branch_id=branch_id,
+            parent_branch_id=parent_branch_id,
+            structured_unlock_action=structured,
+            fork_reason=card.action.fork_reason,
+        )
+
+        def _mark_approved() -> None:
+            runtime.watchdog.mark_approved(
+                recommendation_id,
+                actor=body.actor,
+                branch_id=branch_id,
+            )
+
+        replay_stream = stream_replay_time_travel(
+            runtime,
+            incident_id,
+            thread_id,
+            branch_id,
+            fork_request,
+            on_branch_committed=_mark_approved,
+        )
+    except BaseException:
+        if reserved_branch is not None and reserved_thread is not None:
+            runtime.release_fork_branch(reserved_thread, reserved_branch)
+        runtime.watchdog.release_approval_lock(lock_conn, recommendation_id)
+        raise
+
+    def _cleanup() -> None:
+        runtime.release_fork_branch(thread_id, branch_id)
+        runtime.watchdog.release_approval_lock(lock_conn, recommendation_id)
+
+    return StreamingResponse(
+        _release_after(replay_stream, _cleanup),
+        media_type="text/event-stream",
+        headers={
+            **SSE_HEADERS,
+            "X-Recommendation-Id": recommendation_id,
+            "X-Fork-Branch-Id": branch_id,
+        },
+    )
+
+
+@router.post(
+    "/watchdog/recommendations/{recommendation_id}/reject",
+    response_model=WatchdogDecisionResult,
+)
+def reject_watchdog_recommendation(
+    request: Request,
+    recommendation_id: str,
+    body: WatchdogRejectRequest,
+) -> WatchdogDecisionResult:
+    """Reject a Recommendation Card storing a traceable operator reason."""
+    runtime = _runtime(request)
+    try:
+        return runtime.watchdog.reject_recommendation(
+            recommendation_id,
+            actor=body.actor,
+            reason=body.reason,
+        )
+    except RecommendationNotFoundError as exc:
+        raise _not_found(str(exc)) from exc
+    except RecommendationStateError as exc:
+        raise _conflict(str(exc)) from exc
+    except WatchdogValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # --- Evaluations & chaos ----------------------------------------------------

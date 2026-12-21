@@ -77,6 +77,7 @@ from control_tower.synthetic.pdf_factory import (
 if TYPE_CHECKING:
     from control_tower.graph.builder import GraphDependencies
     from control_tower.graph.llm import LLMClient
+    from control_tower.watchdog.service import WatchdogService
 
 from .replay import ReplayEngine
 from .schemas import (
@@ -237,6 +238,16 @@ class ApiRuntime:
         self._telemetry_cached_at: float | None = None
         self._reserved_threads: set[str] = set()
         self._reserved_branches: dict[str, set[str]] = {}
+        self._watchdog: WatchdogService | None = None
+
+    @property
+    def watchdog(self) -> WatchdogService:
+        """Return the lazily constructed persistent Proactive Watchdog service."""
+        if self._watchdog is None:
+            from control_tower.watchdog.service import WatchdogService
+
+            self._watchdog = WatchdogService(self)
+        return self._watchdog
 
     def try_reserve_thread(self, thread_id: str) -> bool:
         """Reserve a fresh thread id so concurrent runs cannot interleave."""

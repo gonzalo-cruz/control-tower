@@ -34,6 +34,12 @@ from control_tower.synthetic.generator import (
     SplitName,
 )
 from control_tower.synthetic.network import NetworkEdge, Sku
+from control_tower.watchdog.models import (
+    WatchdogDecisionResult,
+    WatchdogQueueRecord,
+    WatchdogRecommendationRecord,
+    WatchdogScanResult,
+)
 
 _FROZEN: ConfigDict = ConfigDict(frozen=True, extra="forbid")
 
@@ -553,6 +559,73 @@ class AblationResponse(BaseModel):
     all_passed: bool | None = None
 
 
+class WatchdogScanRequest(BaseModel):
+    """Optional deterministic clock injection for one watchdog scan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    now: datetime | None = None
+
+
+class WatchdogApproveRequest(BaseModel):
+    """Operator identity approving a Recommendation Card & Fork."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    actor: str = Field(min_length=1, max_length=120)
+
+    @field_validator("actor")
+    @classmethod
+    def _normalize_actor(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("actor must not be blank")
+        return cleaned
+
+
+class WatchdogRejectRequest(BaseModel):
+    """Operator identity + traceable reason rejecting a Recommendation Card."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    actor: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("actor", "reason")
+    @classmethod
+    def _normalize_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("value must not be blank")
+        return cleaned
+
+
+class WatchdogQueueListResponse(BaseModel):
+    """Persisted watchdog queue rows newest-first."""
+
+    model_config = _FROZEN
+
+    count: int = Field(ge=0)
+    items: tuple[WatchdogQueueRecord, ...] = ()
+
+
+class WatchdogRecommendationListResponse(BaseModel):
+    """Persisted Recommendation Card records newest-first."""
+
+    model_config = _FROZEN
+
+    count: int = Field(ge=0)
+    items: tuple[WatchdogRecommendationRecord, ...] = ()
+
+
+class WatchdogRecommendationDetailResponse(BaseModel):
+    """One persisted Recommendation Card record with decision metadata."""
+
+    model_config = _FROZEN
+
+    recommendation: WatchdogRecommendationRecord
+
+
 __all__ = [
     "AblationResponse",
     "BranchListResponse",
@@ -583,4 +656,14 @@ __all__ = [
     "StructuredUnlockAction",
     "ThreadStateResponse",
     "TimeTravelRequest",
+    "WatchdogApproveRequest",
+    "WatchdogDecisionResult",
+    "WatchdogQueueListResponse",
+    "WatchdogQueueRecord",
+    "WatchdogRecommendationDetailResponse",
+    "WatchdogRecommendationListResponse",
+    "WatchdogRecommendationRecord",
+    "WatchdogRejectRequest",
+    "WatchdogScanRequest",
+    "WatchdogScanResult",
 ]

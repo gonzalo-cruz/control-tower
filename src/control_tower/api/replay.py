@@ -19,6 +19,7 @@ sessions live in memory (the deployed Replay process is single-worker).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -26,7 +27,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1325,6 +1326,31 @@ class ReplayEngine:
         """Return a matching replay trace if present."""
         return self.traces.get(incident_id, scenario_code)
 
+    def trace_evidence_state(self, trace: ReplayTrace) -> dict[str, Any]:
+        """Rehydrate downstream solver evidence from recorded SSE events.
+
+        Watchdog recommendations read this read-only evidence snapshot to build
+        typed cards without executing SQL/RAG or touching the database.
+        """
+        state = copy.deepcopy(dict(trace.meta.state))
+        _apply_recorded_events_to_state(state, trace)
+        for record in reversed(trace.events):
+            if record.event != "unlock_moves_ready":
+                continue
+            raw_moves = record.data.get("unlock_moves")
+            if isinstance(raw_moves, Sequence) and not isinstance(
+                raw_moves, str | bytes
+            ):
+                moves = [
+                    copy.deepcopy(dict(item))
+                    for item in raw_moves
+                    if isinstance(item, Mapping)
+                ]
+                state["unlock_moves"] = moves
+                state["available_unlocks"] = copy.deepcopy(moves)
+            break
+        return state
+
     def list_traces(self) -> tuple[ReplayTrace, ...]:
         """Return all indexed replay traces."""
         return self.traces.all()
@@ -2058,6 +2084,19 @@ class ReplayEngine:
             session.branches[branch.branch_id] = branch
             session.order.append(branch.branch_id)
 
+    def discard_branch(self, thread_id: str, branch_id: str) -> bool:
+        """Remove a committed branch (used to compensate failed approvals)."""
+        with self._lock:
+            session = self._sessions.get(thread_id)
+            if session is None:
+                return False
+            if branch_id not in session.branches:
+                return False
+            session.branches.pop(branch_id, None)
+            with contextlib.suppress(ValueError):
+                session.order.remove(branch_id)
+            return True
+
     def compute_resume(
         self,
         runtime: ApiRuntime,
@@ -2319,8 +2358,15 @@ def stream_replay_time_travel(
     thread_id: str,
     branch_id: str,
     request: TimeTravelRequest,
+    *,
+    on_branch_committed: Callable[[], None] | None = None,
 ) -> AsyncIterator[str]:
-    """Fork a replay branch live (constraint_parser + MILP + diff)."""
+    """Fork a replay branch live (constraint_parser + MILP + diff).
+
+    When ``on_branch_committed`` is supplied it runs only after the fork branch
+    is materialized; a failure discards the branch and propagates the error so
+    callers can keep approval decisions atomic with branch creation.
+    """
 
     async def _events() -> AsyncIterator[SSEEvent]:
         session = runtime.replay.get_session(thread_id)
@@ -2361,6 +2407,12 @@ def stream_replay_time_travel(
             fork_checkpoint_id=fork_checkpoint_id,
         )
         runtime.replay.commit_branch(thread_id, computation.branch)
+        if on_branch_committed is not None:
+            try:
+                await run_in_threadpool(on_branch_committed)
+            except BaseException:
+                runtime.replay.discard_branch(thread_id, branch_id)
+                raise
         for event in computation.events:
             yield event
 
