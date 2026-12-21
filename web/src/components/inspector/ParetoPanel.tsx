@@ -24,6 +24,7 @@ import {
   type PlottedParetoNode,
   type QuickTimeTravelChip,
 } from "@/lib/pareto-chart";
+import type { RiskStreamProgress } from "@/lib/v2-surfaces";
 import { CtButton, CtStateFrame } from "@/components/ui/Primitives";
 
 const EUR_FULL = new Intl.NumberFormat("en-IE", {
@@ -200,6 +201,11 @@ export interface ParetoPanelProps {
   onSubmitTimeTravel: (command: string) => void;
   lastForkMeta: ForkReceiptMeta | null;
   showTimeTravelBar?: boolean;
+  /** Async Monte Carlo P50/P90 risk envelope streamed via POST /risk/envelope SSE. */
+  riskProgress?: RiskStreamProgress | null;
+  onRefreshRisk?: () => void;
+  /** Trigger the Why-this-plan explainability drawer. */
+  onOpenWhyThisPlan?: () => void;
 }
 
 /**
@@ -237,8 +243,12 @@ export function ParetoPanel({
   onSubmitTimeTravel,
   lastForkMeta,
   showTimeTravelBar = true,
+  riskProgress = null,
+  onRefreshRisk,
+  onOpenWhyThisPlan,
 }: ParetoPanelProps) {
   const [projection, setProjection] = useState<ParetoProjectionMode>("2d_z");
+  const [showRiskBands, setShowRiskBands] = useState(true);
   const [hoveredUnlockId, setHoveredUnlockId] = useState<string | null>(null);
 
   const rankedUnlocks = useMemo(() => rankUnlockMoves(unlockMoves), [unlockMoves]);
@@ -264,6 +274,7 @@ export function ParetoPanel({
         ghostBranch,
         appliedUnlock,
         previewUnlock,
+        riskEnvelope: showRiskBands ? (riskProgress?.envelope ?? null) : null,
       }),
     [
       paretoPoints,
@@ -273,6 +284,8 @@ export function ParetoPanel({
       ghostBranch,
       appliedUnlock,
       previewUnlock,
+      showRiskBands,
+      riskProgress?.envelope,
     ],
   );
 
@@ -388,33 +401,127 @@ export function ParetoPanel({
                 </span>
               </div>
 
-              <div
-                role="group"
-                aria-label="Pareto axis projection"
-                className="inline-flex items-stretch border border-rule-2 bg-paper-3 shrink-0"
-              >
-                {(
-                  [
-                    { id: "2d_z", label: "2D+Z" },
-                    { id: "iso_3d", label: "3D ISO" },
-                  ] as const
-                ).map((mode) => (
+              <div className="flex items-center gap-xs shrink-0">
+                {onOpenWhyThisPlan ? (
                   <button
-                    key={mode.id}
                     type="button"
-                    aria-pressed={projection === mode.id}
-                    onClick={() => setProjection(mode.id)}
-                    className={`px-xs py-[3px] ct-measure text-[11px] transition-colors duration-micro ease-ct-out cursor-pointer ${
-                      projection === mode.id
-                        ? "bg-accent text-accent-ink font-medium"
-                        : "text-muted hover:text-ink"
-                    }`}
+                    data-testid="why-this-plan-btn"
+                    onClick={onOpenWhyThisPlan}
+                    className="px-xs py-[3px] border border-rule-2 bg-paper-3 text-ink-2 hover:text-ink hover:border-muted ct-measure text-[11px] transition-colors duration-micro ease-ct-out cursor-pointer"
                   >
-                    {mode.label}
+                    Why?
                   </button>
-                ))}
+                ) : null}
+
+                <div
+                  role="group"
+                  aria-label="Pareto axis projection"
+                  className="inline-flex items-stretch border border-rule-2 bg-paper-3 shrink-0"
+                >
+                  {(
+                    [
+                      { id: "2d_z", label: "2D+Z" },
+                      { id: "iso_3d", label: "3D ISO" },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      aria-pressed={projection === mode.id}
+                      onClick={() => setProjection(mode.id)}
+                      className={`px-xs py-[3px] ct-measure text-[11px] transition-colors duration-micro ease-ct-out cursor-pointer ${
+                        projection === mode.id
+                          ? "bg-accent text-accent-ink font-medium"
+                          : "text-muted hover:text-ink"
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
+
+            {/* 1b. Async Monte Carlo P50/P90 Risk Band Telemetry Strip (SSE Velocity 2) */}
+            {riskProgress && riskProgress.status !== "idle" ? (
+              <div
+                data-testid="pareto-risk-strip"
+                className="px-md py-2xs border-b border-rule bg-paper-3 flex flex-col gap-3xs"
+              >
+                <div className="flex items-center justify-between gap-xs">
+                  <div className="flex items-center gap-xs min-w-0">
+                    <span className="ct-measure text-[10px] uppercase tracking-[0.06em] text-warn font-medium">
+                      MC P50/P90
+                    </span>
+                    <span className="ct-measure text-[10px] text-muted truncate">
+                      {riskProgress.status === "streaming"
+                        ? `${riskProgress.receivedCount}/${riskProgress.expectedCount} SSE…`
+                        : riskProgress.source === "sse"
+                          ? `${riskProgress.receivedCount} scen · ${
+                              riskProgress.computeMs !== null
+                                ? `${Math.round(riskProgress.computeMs)} ms`
+                                : "SSE"
+                            }`
+                          : `${riskProgress.receivedCount} scen · seeded`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2xs shrink-0">
+                    <button
+                      type="button"
+                      aria-pressed={showRiskBands}
+                      onClick={() => setShowRiskBands((v) => !v)}
+                      className={`ct-measure text-[10px] px-[5px] py-[1px] border cursor-pointer ${
+                        showRiskBands
+                          ? "border-warn bg-warn-soft text-warn"
+                          : "border-rule-2 bg-paper text-muted hover:text-ink"
+                      }`}
+                    >
+                      {showRiskBands ? "Bands ON" : "Bands OFF"}
+                    </button>
+                    {onRefreshRisk ? (
+                      <button
+                        type="button"
+                        data-testid="pareto-risk-rerun-btn"
+                        disabled={riskProgress.status === "streaming"}
+                        onClick={onRefreshRisk}
+                        className="ct-measure text-[10px] px-[5px] py-[1px] border border-rule-2 bg-paper text-ink-2 hover:text-ink disabled:opacity-50 cursor-pointer"
+                      >
+                        {riskProgress.status === "streaming" ? "…" : "Sample"}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {riskProgress.envelope ? (
+                  <div className="grid grid-cols-3 divide-x divide-rule border border-rule bg-paper">
+                    <div className="px-xs py-[3px]">
+                      <span className="block ct-measure text-[9px] text-muted-2 uppercase">
+                        P50 Cost
+                      </span>
+                      <span className="ct-measure text-[11px] font-medium text-accent-2">
+                        {formatCompactEur(riskProgress.envelope.cost_eur.p50)}
+                      </span>
+                    </div>
+                    <div className="px-xs py-[3px]">
+                      <span className="block ct-measure text-[9px] text-muted-2 uppercase">
+                        P90 Cost
+                      </span>
+                      <span className="ct-measure text-[11px] font-medium text-warn">
+                        {formatCompactEur(riskProgress.envelope.cost_eur.p90)}
+                      </span>
+                    </div>
+                    <div className="px-xs py-[3px]">
+                      <span className="block ct-measure text-[9px] text-muted-2 uppercase">
+                        VaR 95%
+                      </span>
+                      <span className="ct-measure text-[11px] font-medium text-error">
+                        {formatCompactEur(riskProgress.envelope.var_95_eur)}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {/* 2. Scale-Jump Active Plan Telemetry Ledger (Zero Cards, 1px Vertical Rules) */}
             {inspectedNode ? (
@@ -984,6 +1091,118 @@ export function ParetoPanel({
                         >
                           {plot.unlockPreview.label}
                         </text>
+                      </g>
+                    ) : null}
+
+                    {/* Async Monte Carlo P50 / P90 Risk Envelope Overlay (2D+Z & 3D ISO) */}
+                    {plot.riskBand ? (
+                      <g
+                        data-testid="pareto-risk-band-svg"
+                        aria-label={`Monte Carlo P50 to P90 risk band: P50 ${formatCompactEur(plot.riskBand.costP50)}, P90 ${formatCompactEur(plot.riskBand.costP90)}, VaR 95% ${formatCompactEur(plot.riskBand.var95Eur)}`}
+                        pointerEvents="none"
+                      >
+                        {plot.projection === "2d_z" ? (
+                          <>
+                            {/* Shaded P50-P90 uncertainty envelope */}
+                            <rect
+                              x={plot.riskBand.bandRect.x}
+                              y={plot.riskBand.bandRect.y}
+                              width={plot.riskBand.bandRect.width}
+                              height={plot.riskBand.bandRect.height}
+                              fill="var(--color-warn-soft)"
+                              fillOpacity="0.48"
+                              stroke="var(--color-warn)"
+                              strokeWidth="1.1"
+                              strokeDasharray="3 2"
+                            />
+                            {/* VaR 95% tail-risk threshold line */}
+                            <line
+                              x1={plot.riskBand.var95X}
+                              y1={PLOT_2D_BOUNDS.top}
+                              x2={plot.riskBand.var95X}
+                              y2={PLOT_2D_BOUNDS.bottom}
+                              stroke="var(--color-error)"
+                              strokeWidth="1"
+                              strokeDasharray="2 3"
+                              opacity="0.75"
+                            />
+                            <text
+                              x={Math.min(PLOT_2D_BOUNDS.right - 2, plot.riskBand.var95X - 4)}
+                              y={PLOT_2D_BOUNDS.top - 5}
+                              textAnchor="end"
+                              fill="var(--color-error)"
+                              fontSize="8"
+                              fontFamily="var(--font-outlier)"
+                            >
+                              VaR95 {formatCompactEur(plot.riskBand.var95Eur)}
+                            </text>
+                            {/* P50 median diamond */}
+                            <polygon
+                              points={`${plot.riskBand.p50Point.x},${plot.riskBand.p50Point.y - 4} ${plot.riskBand.p50Point.x + 4},${plot.riskBand.p50Point.y} ${plot.riskBand.p50Point.x},${plot.riskBand.p50Point.y + 4} ${plot.riskBand.p50Point.x - 4},${plot.riskBand.p50Point.y}`}
+                              fill="var(--color-accent-2)"
+                              stroke="var(--color-paper)"
+                              strokeWidth="0.9"
+                            />
+                            <text
+                              x={plot.riskBand.bandRect.x + 5}
+                              y={plot.riskBand.bandRect.y + 11}
+                              fill="var(--color-warn)"
+                              fontSize="8"
+                              fontFamily="var(--font-outlier)"
+                            >
+                              P50–P90 ({plot.riskBand.nScenarios}mc)
+                            </text>
+                          </>
+                        ) : (
+                          <>
+                            {/* 3D Isometric P50->P90 risk prism (floor shadow + P50/P90 faces + vertical struts) */}
+                            <polygon
+                              points={plot.riskBand.isoFloorPolygon}
+                              fill="var(--color-warn-soft)"
+                              fillOpacity="0.28"
+                              stroke="var(--color-warn)"
+                              strokeWidth="0.8"
+                              strokeDasharray="2 2"
+                            />
+                            <polygon
+                              points={plot.riskBand.isoP50FacePolygon}
+                              fill="var(--color-accent-2-soft)"
+                              fillOpacity="0.34"
+                              stroke="var(--color-accent-2)"
+                              strokeWidth="1"
+                            />
+                            <polygon
+                              points={plot.riskBand.isoP90FacePolygon}
+                              fill="var(--color-warn-soft)"
+                              fillOpacity="0.38"
+                              stroke="var(--color-warn)"
+                              strokeWidth="1.2"
+                              strokeDasharray="3 2"
+                            />
+                            {plot.riskBand.isoPillars.map((strut, idx) => (
+                              <line
+                                key={`risk-strut-${idx}`}
+                                x1={strut.x1}
+                                y1={strut.y1}
+                                x2={strut.x2}
+                                y2={strut.y2}
+                                stroke="var(--color-warn)"
+                                strokeWidth="0.9"
+                                strokeDasharray="2 2"
+                                opacity="0.85"
+                              />
+                            ))}
+                            <text
+                              x={12}
+                              y={18}
+                              fill="var(--color-warn)"
+                              fontSize="8"
+                              fontFamily="var(--font-outlier)"
+                            >
+                              P50–P90 PRISM · {formatCompactEur(plot.riskBand.costP90)}
+                            </text>
+                          </>
+                        )}
                       </g>
                     ) : null}
 

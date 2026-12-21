@@ -19,6 +19,13 @@ export interface IberianMapCanvasProps {
   onMapReady?: (map: maplibregl.Map) => void;
   /** Force the deterministic 2D schematic fallback (CI / headless WebGL tests). */
   forceFallback?: boolean;
+  /** Optional proactive Recommendation Card hovered by operator for live map impact preview. */
+  impactPreview?: {
+    entityId: string;
+    title: string;
+    clauseId: string;
+    netRoiEur: number;
+  } | null;
 }
 
 function buildNodesGeoJson(disruptedNodeId: string) {
@@ -85,6 +92,7 @@ export function IberianMapCanvas({
   disruptedNodeId,
   onMapReady,
   forceFallback = false,
+  impactPreview = null,
 }: IberianMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -332,24 +340,43 @@ export function IberianMapCanvas({
             const x = ((node.lon + 10) / 13.5) * 640 + 80;
             const y = ((44.2 - node.lat) / 8.5) * 420 + 60;
             const isDisrupted = node.id === disruptedNodeId;
+            const isPreviewTarget =
+              impactPreview !== null && node.id === impactPreview.entityId;
             return (
               <g key={node.id}>
+                {isPreviewTarget ? (
+                  <circle
+                    cx={x}
+                    cy={y}
+                    r={18}
+                    fill="var(--color-success-soft)"
+                    stroke="var(--color-success)"
+                    strokeWidth="2"
+                    strokeDasharray="4 2"
+                  />
+                ) : null}
                 <circle
                   cx={x}
                   cy={y}
-                  r={isDisrupted ? 8 : 4.5}
+                  r={isDisrupted ? 8 : isPreviewTarget ? 7 : 4.5}
                   fill={
-                    isDisrupted
-                      ? "var(--color-error)"
-                      : node.role === "hub"
-                        ? "var(--color-accent-2)"
-                        : "var(--color-ink)"
+                    isPreviewTarget
+                      ? "var(--color-success)"
+                      : isDisrupted
+                        ? "var(--color-error)"
+                        : node.role === "hub"
+                          ? "var(--color-accent-2)"
+                          : "var(--color-ink)"
                   }
                 />
                 <text
                   x={x + 9}
                   y={y + 4}
-                  fill="var(--color-ink-2)"
+                  fill={
+                    isPreviewTarget
+                      ? "var(--color-success)"
+                      : "var(--color-ink-2)"
+                  }
                   fontSize="11"
                   fontFamily="var(--font-outlier)"
                 >

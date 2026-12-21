@@ -48,6 +48,8 @@ export interface DeckOverlaySceneInput {
   v1BaselinePlan?: ParetoPointSummary | null;
   /** Nodes explicitly banned by operator constraints on the active fork (e.g. ["HUB-VAL"]). */
   bannedNodeIds?: readonly string[];
+  /** Node highlighted by hovering a proactive Recommendation Card for live impact preview. */
+  previewImpactNodeId?: string | null;
 }
 
 export interface DeckHoverInfo {
@@ -114,7 +116,7 @@ export interface CliffBeaconDatum {
   nodeId: string;
   city: string;
   position: [number, number];
-  kind: "depleted" | "banned";
+  kind: "depleted" | "banned" | "impact_preview";
   label: string;
   radiusMeters: number;
   color: RgbaTuple;
@@ -981,6 +983,21 @@ export function prepareDeckScene(
     cascadeMode: input.cascadeMode,
     bannedNodeIds,
   });
+
+  if (input.previewImpactNodeId) {
+    const previewNode = NODE_LOOKUP.get(input.previewImpactNodeId);
+    if (previewNode) {
+      cliffBeacons.push({
+        nodeId: previewNode.id,
+        city: previewNode.city,
+        position: [previewNode.lon, previewNode.lat],
+        kind: "impact_preview",
+        label: `IMPACT PREVIEW · ${previewNode.id}`,
+        radiusMeters: 34000,
+        color: DECK_COLOR_TOKENS.columnForkHealthy!,
+      });
+    }
+  }
   const { dgtPins, dgtPulsePins } = buildDgtPins(
     input.telemetry,
     input.selectedScenarioId,

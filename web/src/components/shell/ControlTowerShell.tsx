@@ -22,6 +22,8 @@ import {
   type NetworkTelemetryResponse,
   type NodeRunStatus,
   type ParetoBranchSnapshot,
+  type PostMortemDownloadReceipt,
+  type RiskScenarioMetrics,
   type RunOutcome,
   type ScenarioId,
   type SensitivityReportSummary,
@@ -30,18 +32,32 @@ import {
   type UnlockMoveInput,
   type UnlockMoveSummary,
   type UnlockMoveType,
+  type WatchdogRecommendationRecord,
+  type WhatIfConstraintInput,
+  type WhatIfConstraintKind,
+  type WhatIfResponse,
+  type WhyThisPlanReport,
 } from "@/types/control-tower";
 import {
   ApiClientError,
+  downloadPostMortemPdf,
+  fetchApiHealth,
   fetchIncidentBranches,
   fetchLakehouseHealth,
   fetchNetworkTelemetry,
   fetchPendingHitl,
   fetchThreadState,
+  fetchWatchdogRecommendations,
+  fetchWhyThisPlan,
   getApiBaseUrl,
   openHitlResumeStream,
+  openRiskEnvelopeStream,
   openScenarioSseStream,
   openTimeTravelForkStream,
+  openWatchdogApproveStream,
+  postIncidentWhatIf,
+  rejectWatchdogRecommendation,
+  triggerWatchdogScan,
 } from "@/lib/api";
 import { buildFeedTickers } from "@/lib/feeds";
 import {
@@ -74,13 +90,29 @@ import { CascadeScrubber } from "@/components/map/CascadeScrubber";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
 import {
   ParetoPanel,
-  TimeTravelCommandBar,
   type ForkReceiptMeta,
 } from "@/components/inspector/ParetoPanel";
+import { WhatIfConstraintBar } from "@/components/inspector/WhatIfConstraintBar";
+import { WhyThisPlanDrawer } from "@/components/inspector/WhyThisPlanDrawer";
 import { DiffCommitPanel } from "@/components/inspector/DiffCommitPanel";
 import { ForensicEvidencePanel } from "@/components/inspector/ForensicEvidencePanel";
 import { ForensicsWorkbench } from "@/components/workbench/ForensicsWorkbench";
+import { RecommendationTray } from "@/components/theatre/RecommendationTray";
 import { CtButton } from "@/components/ui/Primitives";
+import {
+  DEFAULT_COST_METER_STATE,
+  aggregateStreamingRiskEnvelope,
+  buildDeterministicFallbackRiskEnvelope,
+  buildFallbackWhyThisPlanReport,
+  buildReplayFallbackRecommendations,
+  constraintToNlClause,
+  constraintToOperatorId,
+  createInitialRiskProgress,
+  extractRecommendationMapPreview,
+  parseLocalWhatIfConstraints,
+  type CostMeterState,
+  type RiskStreamProgress,
+} from "@/lib/v2-surfaces";
 
 const DEFAULT_VALENCIA_FORK_CMD = "No uses el almacén de Valencia";
 
@@ -295,9 +327,51 @@ export function ControlTowerShell() {
   const [activeBucketIndex, setActiveBucketIndex] = useState<number>(0);
   const [isPlayingCascade, setIsPlayingCascade] = useState<boolean>(false);
 
-  /* NL Time-Travel command state */
+  /* NL Time-Travel & What-If v2.0 state */
   const [nlInput, setNlInput] = useState("");
   const [nlError, setNlError] = useState<string | null>(null);
+  const [activeConstraints, setActiveConstraints] = useState<
+    WhatIfConstraintInput[]
+  >([]);
+  const [whatIfBusy, setWhatIfBusy] = useState(false);
+  const [whatIfResult, setWhatIfResult] = useState<WhatIfResponse | null>(null);
+
+  /* v2.0 Cost Meter HUD & Kill Switch (D24) */
+  const [costMeter, setCostMeter] = useState<CostMeterState>(
+    DEFAULT_COST_METER_STATE,
+  );
+
+  /* v2.0 Proactive Watchdog Recommendation Cards tray (D23) */
+  const [watchdogOpen, setWatchdogOpen] = useState(false);
+  const [watchdogSource, setWatchdogSource] = useState<"live" | "replay_preview">(
+    "replay_preview",
+  );
+  const [watchdogItems, setWatchdogItems] = useState<
+    WatchdogRecommendationRecord[] | null
+  >(null);
+  const [watchdogScanning, setWatchdogScanning] = useState(false);
+  const [watchdogError, setWatchdogError] = useState<string | null>(null);
+  const [hoveredRecommendation, setHoveredRecommendation] =
+    useState<WatchdogRecommendationRecord | null>(null);
+  const [approvingRecId, setApprovingRecId] = useState<string | null>(null);
+  const [rejectingRecId, setRejectingRecId] = useState<string | null>(null);
+
+  /* v2.0 Async Monte Carlo P50/P90 Risk Envelope stream (D22) */
+  const riskStreamRef = useRef<{ cancel: () => void } | null>(null);
+  const [riskProgress, setRiskProgress] = useState<RiskStreamProgress>(() =>
+    createInitialRiskProgress(),
+  );
+
+  /* v2.0 Why-this-plan explainability drawer & Post-mortem PDF (D25) */
+  const [whyOpen, setWhyOpen] = useState(false);
+  const [whyLoading, setWhyLoading] = useState(false);
+  const [whyError, setWhyError] = useState<string | null>(null);
+  const [whyReport, setWhyReport] = useState<WhyThisPlanReport | null>(null);
+  const [whySource, setWhySource] = useState<"live" | "fallback">("fallback");
+  const [postMortemDownloading, setPostMortemDownloading] = useState(false);
+  const [postMortemReceipt, setPostMortemReceipt] =
+    useState<PostMortemDownloadReceipt | null>(null);
+  const [postMortemError, setPostMortemError] = useState<string | null>(null);
 
   const selectedScenario = useMemo(
     () =>
@@ -390,6 +464,250 @@ export function ControlTowerShell() {
     [appliedUnlock, paretoPoints],
   );
 
+  const displayedRecommendations = useMemo(() => {
+    if (watchdogItems !== null) {
+      return watchdogItems;
+    }
+    return buildReplayFallbackRecommendations({
+      scenario: selectedScenario,
+      threadId: activeThreadId,
+      unlockMoves: normalizedUnlockMoves,
+      branchSnapshot: paretoBranchSnapshot,
+    });
+  }, [
+    activeThreadId,
+    normalizedUnlockMoves,
+    paretoBranchSnapshot,
+    selectedScenario,
+    watchdogItems,
+  ]);
+
+  const mapImpactPreview = useMemo(
+    () => extractRecommendationMapPreview(hoveredRecommendation),
+    [hoveredRecommendation],
+  );
+
+  const effectiveStreamMode: AppRuntimeMode =
+    costMeter.llmDisabled ? "replay" : runtimeMode;
+
+  const handleToggleKillSwitch = useCallback(() => {
+    setCostMeter((prev) => ({
+      ...prev,
+      llmDisabled: !prev.llmDisabled,
+    }));
+  }, []);
+
+  useEffect(() => {
+    setCostMeter((prev) => ({
+      ...prev,
+      mode: runtimeMode,
+      runCostEur: runtimeMode === "replay" ? 0 : prev.runCostEur,
+    }));
+  }, [runtimeMode]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchApiHealth(controller.signal)
+      .then((health) => {
+        setCostMeter((prev) => ({
+          ...prev,
+          llmDisabled:
+            typeof health.llm_disabled === "boolean"
+              ? health.llm_disabled
+              : prev.llmDisabled,
+          maxCallsPerRun:
+            typeof health.llm_max_calls_per_run === "number"
+              ? health.llm_max_calls_per_run
+              : prev.maxCallsPerRun,
+          maxCostPerRunEur:
+            typeof health.llm_max_cost_per_run_eur === "number"
+              ? health.llm_max_cost_per_run_eur
+              : prev.maxCostPerRunEur,
+          dailyBudgetEur:
+            typeof health.llm_daily_budget_eur === "number"
+              ? health.llm_daily_budget_eur
+              : prev.dailyBudgetEur,
+          dailySpendEur:
+            typeof health.llm_daily_spend_eur === "number"
+              ? health.llm_daily_spend_eur
+              : prev.dailySpendEur,
+        }));
+      })
+      .catch(() => {
+        /* Keep default Budget Guard caps when health probe is offline */
+      });
+    return () => controller.abort();
+  }, []);
+
+  const loadWatchdogRecommendations = useCallback(async () => {
+    setWatchdogError(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 6000);
+    try {
+      const response = await fetchWatchdogRecommendations({
+        limit: 20,
+        adminApiKey:
+          effectiveStreamMode === "live" && adminApiKey.trim()
+            ? adminApiKey.trim()
+            : undefined,
+        signal: controller.signal,
+      });
+      if (response.items.length > 0) {
+        setWatchdogItems(response.items);
+        setWatchdogSource("live");
+      } else {
+        setWatchdogItems(null);
+        setWatchdogSource("replay_preview");
+      }
+    } catch {
+      /* Pre-merge backend or offline mode: keep deterministic replay preview cards */
+      setWatchdogItems(null);
+      setWatchdogSource("replay_preview");
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }, [adminApiKey, effectiveStreamMode]);
+
+  useEffect(() => {
+    void loadWatchdogRecommendations();
+  }, [loadWatchdogRecommendations]);
+
+  const handleWatchdogScan = useCallback(async () => {
+    setWatchdogScanning(true);
+    setWatchdogError(null);
+    setWatchdogOpen(true);
+    try {
+      await triggerWatchdogScan({
+        adminApiKey:
+          effectiveStreamMode === "live" && adminApiKey.trim()
+            ? adminApiKey.trim()
+            : undefined,
+      });
+      await loadWatchdogRecommendations();
+    } catch {
+      /* Deterministic replay fallback when /watchdog/scan is absent */
+      setWatchdogItems(
+        buildReplayFallbackRecommendations({
+          scenario: selectedScenario,
+          threadId: activeThreadId,
+          unlockMoves: normalizedUnlockMoves,
+          branchSnapshot: paretoBranchSnapshot,
+        }),
+      );
+      setWatchdogSource("replay_preview");
+    } finally {
+      setWatchdogScanning(false);
+    }
+  }, [
+    activeThreadId,
+    adminApiKey,
+    effectiveStreamMode,
+    loadWatchdogRecommendations,
+    normalizedUnlockMoves,
+    paretoBranchSnapshot,
+    selectedScenario,
+  ]);
+
+  const startRiskEnvelopeStream = useCallback(
+    (params: {
+      incidentId: string;
+      branchId: string;
+      threadId: string | null;
+      baselinePoint: (typeof paretoPoints)[number] | null;
+      seed?: number;
+    }) => {
+      riskStreamRef.current?.cancel();
+      const seed = params.seed ?? 202701;
+      const expectedCount = 24;
+      setRiskProgress({
+        status: "streaming",
+        source: "sse",
+        seed,
+        receivedCount: 0,
+        expectedCount,
+        computeMs: null,
+        scenarios: [],
+        envelope: null,
+        error: null,
+      });
+
+      const collected: RiskScenarioMetrics[] = [];
+      const handle = openRiskEnvelopeStream({
+        incidentId: params.incidentId,
+        seed,
+        scenario: selectedScenario.id,
+        nScenarios: expectedCount,
+        threadId: params.threadId,
+        branchId: params.branchId,
+        adminApiKey:
+          effectiveStreamMode === "live" && adminApiKey.trim()
+            ? adminApiKey.trim()
+            : undefined,
+        onScenario: (frame) => {
+          collected.push(frame.metrics);
+          const partial = aggregateStreamingRiskEnvelope({
+            incidentId: params.incidentId,
+            seed,
+            scenario: selectedScenario.id,
+            baselinePoint: params.baselinePoint,
+            scenarios: collected,
+          });
+          setRiskProgress((prev) => ({
+            ...prev,
+            status: "streaming",
+            source: "sse",
+            receivedCount: collected.length,
+            scenarios: [...collected],
+            envelope: partial,
+          }));
+        },
+        onCompleted: (frame) => {
+          setRiskProgress({
+            status: "ready",
+            source: "sse",
+            seed: frame.envelope.seed,
+            receivedCount: frame.envelope.n_scenarios,
+            expectedCount: frame.envelope.n_scenarios,
+            computeMs: frame.total_compute_ms,
+            scenarios: frame.envelope.scenarios,
+            envelope: frame.envelope,
+            error: null,
+          });
+        },
+        onError: () => {
+          if (params.baselinePoint) {
+            const fallback = buildDeterministicFallbackRiskEnvelope({
+              incidentId: params.incidentId,
+              scenarioCode: selectedScenario.id,
+              seed,
+              baselinePoint: params.baselinePoint,
+              nScenarios: expectedCount,
+            });
+            setRiskProgress({
+              status: "ready",
+              source: "replay_local",
+              seed: fallback.seed,
+              receivedCount: fallback.n_scenarios,
+              expectedCount: fallback.n_scenarios,
+              computeMs: 12,
+              scenarios: fallback.scenarios,
+              envelope: fallback,
+              error: null,
+            });
+          } else {
+            setRiskProgress((prev) => ({
+              ...prev,
+              status: "error",
+              error: "Risk envelope stream unavailable.",
+            }));
+          }
+        },
+      });
+      riskStreamRef.current = handle;
+    },
+    [adminApiKey, effectiveStreamMode, selectedScenario.id],
+  );
+
   const cascadeTelemetry = useMemo(
     () =>
       computeCascadeTelemetry({
@@ -463,6 +781,7 @@ export function ControlTowerShell() {
       if (event.key === "Escape") {
         setDisruptionsOpen(false);
         setPipelineExpanded(false);
+        setWhyOpen(false);
       } else if (event.key === "1") {
         updateUrlParams({ view: "theatre" });
       } else if (event.key === "2") {
@@ -592,6 +911,7 @@ export function ControlTowerShell() {
   useEffect(() => {
     return () => {
       streamHandleRef.current?.cancel();
+      riskStreamRef.current?.cancel();
     };
   }, []);
 
@@ -645,6 +965,26 @@ export function ControlTowerShell() {
           ...prev,
           [nodeId]: event.cached ? "cached" : "completed",
         }));
+        const promptTok =
+          typeof event.prompt_tokens === "number" ? event.prompt_tokens : 0;
+        const compTok =
+          typeof event.completion_tokens === "number" ? event.completion_tokens : 0;
+        if (event.cached) {
+          setCostMeter((prev) => ({ ...prev, cacheHits: prev.cacheHits + 1 }));
+        } else if (promptTok > 0 || compTok > 0) {
+          const estCost = (promptTok / 1000) * 0.00025 + (compTok / 1000) * 0.001;
+          setCostMeter((prev) => {
+            if (prev.mode === "replay" || prev.llmDisabled) {
+              return prev;
+            }
+            return {
+              ...prev,
+              callsThisRun: prev.callsThisRun + 1,
+              runCostEur: prev.runCostEur + estCost,
+              dailySpendEur: prev.dailySpendEur + estCost,
+            };
+          });
+        }
         break;
       }
       case "contradiction_detected":
@@ -734,6 +1074,18 @@ export function ControlTowerShell() {
         }
         if (isForkBranch) {
           pendingForkMetaRef.current = null;
+        }
+        const primaryForRisk =
+          event.points.find((pt) => pt.plan_id === recPlanId) ??
+          event.points[0] ??
+          null;
+        if (primaryForRisk) {
+          startRiskEnvelopeStream({
+            incidentId: event.incident_id || selectedScenario.incidentId,
+            branchId,
+            threadId: event.thread_id ?? activeThreadId,
+            baselinePoint: primaryForRisk,
+          });
         }
         break;
       }
@@ -887,7 +1239,12 @@ export function ControlTowerShell() {
       default:
         break;
     }
-  }, [hydrateBranchesFromBackend]);
+  }, [
+    activeThreadId,
+    hydrateBranchesFromBackend,
+    selectedScenario.incidentId,
+    startRiskEnvelopeStream,
+  ]);
 
   const launchScenarioStream = useCallback(() => {
     setDisruptionsOpen(false);
@@ -914,12 +1271,25 @@ export function ControlTowerShell() {
     setGraphStore(createInitialGraphStore(selectedScenario.incidentId));
     setEventCount(0);
     setIsPlayingCascade(false);
+    setPostMortemReceipt(null);
+    setPostMortemError(null);
+    setWhatIfResult(null);
+    riskStreamRef.current?.cancel();
+    setRiskProgress(createInitialRiskProgress());
+    setCostMeter((prev) => ({
+      ...prev,
+      runCostEur: 0,
+      callsThisRun: 0,
+      deterministicFallbacks: prev.llmDisabled
+        ? prev.deterministicFallbacks + 1
+        : prev.deterministicFallbacks,
+    }));
 
     const handle = openScenarioSseStream({
       scenarioId: selectedScenario.id,
       incidentId: selectedScenario.incidentId,
-      mode: runtimeMode,
-      adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
+      mode: effectiveStreamMode,
+      adminApiKey: effectiveStreamMode === "live" ? adminApiKey : undefined,
       onOpen: () => setStreamState("streaming"),
       onEvent: handleSseEvent,
       onError: (err) => {
@@ -932,7 +1302,7 @@ export function ControlTowerShell() {
     });
 
     streamHandleRef.current = handle;
-  }, [adminApiKey, handleSseEvent, runtimeMode, selectedScenario]);
+  }, [adminApiKey, effectiveStreamMode, handleSseEvent, selectedScenario]);
 
   const reconcileHitlOutcome = useCallback(
     async (params: {
@@ -1140,6 +1510,7 @@ export function ControlTowerShell() {
   const triggerForkStream = useCallback(
     (options: {
       nlConstraint?: string;
+      pendingNlConstraints?: string[];
       unlockMove?: UnlockMoveInput;
       label: string;
       parentBranchId?: string;
@@ -1184,14 +1555,15 @@ export function ControlTowerShell() {
         threadId: activeThreadId,
         parentBranchId: parentId,
         nlConstraint: options.nlConstraint,
+        pendingNlConstraints: options.pendingNlConstraints,
         structuredUnlockAction: normalizedMove
           ? buildStructuredUnlockAction(normalizedMove)
           : undefined,
         forkReason: normalizedMove
           ? `${normalizedMove.move_type}:${normalizedMove.clause_id}`
           : undefined,
-        mode: runtimeMode,
-        adminApiKey: runtimeMode === "live" ? adminApiKey : undefined,
+        mode: effectiveStreamMode,
+        adminApiKey: effectiveStreamMode === "live" ? adminApiKey : undefined,
         onOpen: () => setStreamState("streaming"),
         onEvent: handleSseEvent,
         onError: (err) => {
@@ -1213,10 +1585,10 @@ export function ControlTowerShell() {
       activeThreadId,
       adminApiKey,
       appliedReliefEur,
+      effectiveStreamMode,
       handleSseEvent,
       paretoBranchSnapshot?.branchId,
       paretoPoints,
-      runtimeMode,
       selectedScenario.incidentId,
     ],
   );
@@ -1224,17 +1596,423 @@ export function ControlTowerShell() {
   const executeTimeTravelCommand = useCallback(
     (rawCommand: string) => {
       const trimmed = rawCommand.trim();
-      if (!trimmed) {
-        setNlError("Enter a constraint instruction before forking.");
+      const structuredClauses = activeConstraints.map(constraintToNlClause);
+      if (!trimmed && structuredClauses.length === 0) {
+        setNlError("Enter a constraint instruction or add a rule before forking.");
         return;
       }
+      const primary = trimmed || structuredClauses[0]!;
       triggerForkStream({
-        nlConstraint: trimmed,
-        label: `NL fork · ${trimmed.slice(0, 28)}`,
+        nlConstraint: primary,
+        pendingNlConstraints: structuredClauses,
+        label: `NL fork · ${primary.slice(0, 28)}`,
         parentBranchId: "v1",
       });
     },
-    [triggerForkStream],
+    [activeConstraints, triggerForkStream],
+  );
+
+  const handleRunWhatIf = useCallback(
+    async (rawText: string, overrideConstraints?: WhatIfConstraintInput[]) => {
+      const constraintsToUse = overrideConstraints ?? activeConstraints;
+      const trimmed = rawText.trim();
+      if (!trimmed && constraintsToUse.length === 0) {
+        setNlError("Enter a What-If NL command or add a structured rule first.");
+        return;
+      }
+      setNlError(null);
+      setWhatIfBusy(true);
+      try {
+        const response = await postIncidentWhatIf({
+          incidentId: selectedScenario.incidentId,
+          body: {
+            nl_command: trimmed || undefined,
+            constraints: constraintsToUse,
+            thread_id: activeThreadId ?? undefined,
+            branch_id: paretoBranchSnapshot?.branchId ?? activeBranchId,
+          },
+          adminApiKey:
+            effectiveStreamMode === "live" && adminApiKey.trim()
+              ? adminApiKey.trim()
+              : undefined,
+        });
+        setWhatIfResult(response);
+        if (response.dsl.constraints.length > 0) {
+          setActiveConstraints(
+            response.dsl.constraints.map((c) => ({
+              kind: c.kind,
+              target_id: c.target_id,
+              nl_text: c.nl_text,
+            })),
+          );
+        }
+        if (response.sensitivity_report) {
+          setSensitivityReport(response.sensitivity_report);
+        }
+      } catch {
+        const parsed = trimmed ? parseLocalWhatIfConstraints(trimmed) : [];
+        const merged: WhatIfConstraintInput[] = [...constraintsToUse];
+        for (const item of parsed) {
+          if (
+            !merged.some(
+              (existing) =>
+                existing.kind === item.kind && existing.target_id === item.target_id,
+            )
+          ) {
+            merged.push(item);
+          }
+        }
+        setActiveConstraints(merged);
+        const opConstraints = merged.map((c) => ({
+          constraint_id: constraintToOperatorId(c),
+          kind: c.kind,
+          target_id: c.target_id,
+          nl_text: c.nl_text ?? "",
+        }));
+        const multiBanIis = merged.length >= 2;
+        setWhatIfResult({
+          incident_id: selectedScenario.incidentId,
+          thread_id: activeThreadId,
+          branch_id: paretoBranchSnapshot?.branchId ?? activeBranchId,
+          dsl: {
+            raw_text: trimmed || null,
+            constraints: merged.map((c) => ({
+              kind: c.kind,
+              target_id: c.target_id,
+              nl_text: c.nl_text ?? "",
+              constraint_id: constraintToOperatorId(c),
+            })),
+            warnings: [],
+            confidence: 1.0,
+            requires_review: false,
+            source:
+              trimmed && constraintsToUse.length > 0
+                ? "mixed"
+                : trimmed
+                  ? "nl"
+                  : "structured",
+          },
+          operator_constraints: opConstraints,
+          warnings: [],
+          requires_review: false,
+          status: multiBanIis ? "INFEASIBLE" : "OPTIMAL",
+          feasible: !multiBanIis,
+          selected_plan: activePlan
+            ? {
+                plan_id: activePlan.plan_id,
+                metrics: {
+                  total_cost_eur: Math.round(activePlan.total_cost_eur * 1.06),
+                },
+              }
+            : null,
+          pareto_frontier: {
+            status: multiBanIis ? "INFEASIBLE" : "OPTIMAL",
+            plans: [],
+          },
+          sensitivity_report: null,
+          iis: multiBanIis
+            ? {
+                constraint_ids: opConstraints.map((c) => c.constraint_id),
+                constraint_kinds: Object.fromEntries(
+                  opConstraints.map((c) => [c.constraint_id, c.kind]),
+                ),
+                total_shortfall_tonnes: 145,
+                shortfall_by_sku_t: { "PP-HOMO-25": 95, "ADD-LUB-40": 50 },
+                relaxation_candidates: [
+                  opConstraints[opConstraints.length - 1]!.constraint_id,
+                ],
+                explanation:
+                  "Combined restrictions isolate inland demand across the 72 h horizon; relax one constraint to restore feasibility.",
+              }
+            : null,
+          cost_eur: 0,
+          deterministic: true,
+        });
+      } finally {
+        setWhatIfBusy(false);
+      }
+    },
+    [
+      activeBranchId,
+      activeConstraints,
+      activePlan,
+      activeThreadId,
+      adminApiKey,
+      effectiveStreamMode,
+      paretoBranchSnapshot?.branchId,
+      selectedScenario.incidentId,
+    ],
+  );
+
+  const handleRelaxConstraintById = useCallback(
+    (constraintId: string) => {
+      const next = activeConstraints.filter(
+        (item) =>
+          constraintToOperatorId(item) !== constraintId &&
+          item.target_id !== constraintId,
+      );
+      setActiveConstraints(next);
+      if (next.length > 0) {
+        void handleRunWhatIf("", next);
+      } else {
+        setWhatIfResult(null);
+      }
+    },
+    [activeConstraints, handleRunWhatIf],
+  );
+
+  const handleOpenWhyThisPlan = useCallback(async () => {
+    setWhyOpen(true);
+    setWhyLoading(true);
+    setWhyError(null);
+    const branchId = paretoBranchSnapshot?.branchId ?? activeBranchId;
+    try {
+      const report = await fetchWhyThisPlan({
+        incidentId: selectedScenario.incidentId,
+        threadId: activeThreadId,
+        branchId,
+        adminApiKey:
+          effectiveStreamMode === "live" && adminApiKey.trim()
+            ? adminApiKey.trim()
+            : undefined,
+      });
+      setWhyReport(report);
+      setWhySource("live");
+    } catch {
+      setWhyReport(
+        buildFallbackWhyThisPlanReport({
+          incidentId: selectedScenario.incidentId,
+          branchId,
+          points: paretoPoints,
+          selectedPlanId: activePlan?.plan_id ?? null,
+          sensitivity: sensitivityReport,
+          activeConstraints,
+        }),
+      );
+      setWhySource("fallback");
+    } finally {
+      setWhyLoading(false);
+    }
+  }, [
+    activeBranchId,
+    activeConstraints,
+    activePlan?.plan_id,
+    activeThreadId,
+    adminApiKey,
+    effectiveStreamMode,
+    paretoBranchSnapshot?.branchId,
+    paretoPoints,
+    selectedScenario.incidentId,
+    sensitivityReport,
+  ]);
+
+  const handleDownloadPostMortem = useCallback(async () => {
+    const threadId = pendingHitl?.thread_id ?? activeThreadId;
+    const incidentId = pendingHitl?.incident_id ?? selectedScenario.incidentId;
+    const branchId = pendingHitl?.branch_id ?? activeBranchId;
+    if (!threadId) {
+      setPostMortemError(
+        "Inject a disruption first to export a signed Post-mortem PDF.",
+      );
+      return;
+    }
+    setPostMortemDownloading(true);
+    setPostMortemError(null);
+    try {
+      const { blob, receipt } = await downloadPostMortemPdf({
+        incidentId,
+        threadId,
+        branchId,
+        adminApiKey:
+          effectiveStreamMode === "live" && adminApiKey.trim()
+            ? adminApiKey.trim()
+            : undefined,
+      });
+      setPostMortemReceipt(receipt);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = receipt.filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setPostMortemError(
+        err instanceof Error
+          ? err.message
+          : "Post-mortem PDF endpoint unavailable on this backend.",
+      );
+    } finally {
+      setPostMortemDownloading(false);
+    }
+  }, [
+    activeBranchId,
+    activeThreadId,
+    adminApiKey,
+    effectiveStreamMode,
+    pendingHitl?.branch_id,
+    pendingHitl?.incident_id,
+    pendingHitl?.thread_id,
+    selectedScenario.incidentId,
+  ]);
+
+  const handleApproveWatchdogCard = useCallback(
+    (record: WatchdogRecommendationRecord) => {
+      setWatchdogError(null);
+      setApprovingRecId(record.recommendation_id);
+
+      if (watchdogSource === "live") {
+        streamHandleRef.current?.cancel();
+        setStreamState("connecting");
+        pendingForkMetaRef.current = {
+          startedAtMs: performance.now(),
+          label: `Watchdog · Cl. ${record.card.action.clause_id}`,
+          branchKind: "unlock_move",
+          nlHint: null,
+          expectedWaiverSavingsEur: record.card.net_roi_eur,
+          parentBranchId: record.card.source_branch_id || "v1",
+          recomputedEvidenceCalls: 0,
+        };
+        const handle = openWatchdogApproveStream({
+          recommendationId: record.recommendation_id,
+          actor: "ops-lead",
+          mode: effectiveStreamMode,
+          adminApiKey: effectiveStreamMode === "live" ? adminApiKey : undefined,
+          onOpen: () => setStreamState("streaming"),
+          onEvent: (event) => {
+            handleSseEvent(event);
+            if (event.event === "fork_created") {
+              setWatchdogItems((prev) =>
+                prev
+                  ? prev.map((item) =>
+                      item.recommendation_id === record.recommendation_id
+                        ? {
+                            ...item,
+                            status: "approved",
+                            actor: "ops-lead",
+                            branch_id: event.branch_id,
+                          }
+                        : item,
+                    )
+                  : prev,
+              );
+            }
+          },
+          onError: (err) => {
+            setApprovingRecId(null);
+            setWatchdogError(err.message);
+            setStreamState("error");
+            setStreamError(err.message);
+          },
+          onComplete: () => {
+            setApprovingRecId(null);
+            setStreamState((prev) => (prev === "streaming" ? "completed" : prev));
+          },
+        });
+        streamHandleRef.current = handle;
+        return;
+      }
+
+      const syntheticMove: UnlockMoveSummary = {
+        waiver_id: record.card.action.unlock_id,
+        move_type: record.card.action.move_type,
+        title: record.card.title,
+        mechanism:
+          record.card.action.move_type === "INVOKE_FORCE_MAJEURE"
+            ? "FORCE_MAJEURE"
+            : record.card.action.move_type === "SPOT_CHARTER"
+              ? "SPOT_CHARTER"
+              : "RAIL_WAIVER",
+        clause_id: record.card.action.clause_id,
+        entity_id: record.card.citation.entity_id,
+        fee_eur: record.card.expected_impact.fee_eur,
+        gross_savings_eur: record.card.expected_impact.expected_savings_eur,
+        net_roi_eur: record.card.net_roi_eur,
+        roi_multiple: record.card.roi_ratio,
+        baseline_cost_eur: record.card.expected_impact.baseline_cost_eur,
+        counterfactual_cost_eur: record.card.expected_impact.expected_cost_eur,
+        telemetry_sha256: record.card.evidence_hashes.telemetry_proof_sha256,
+        notice_deadline_hours: null,
+      };
+      if (activeThreadId) {
+        triggerForkStream({
+          unlockMove: syntheticMove,
+          label: `Watchdog · Cl. ${record.card.action.clause_id}`,
+          parentBranchId: "v1",
+        });
+      } else {
+        launchScenarioStream();
+      }
+      setWatchdogItems((prev) => {
+        const list = prev ?? displayedRecommendations;
+        return list.map((item) =>
+          item.recommendation_id === record.recommendation_id
+            ? {
+                ...item,
+                status: "approved",
+                actor: "ops-lead",
+                branch_id: activeThreadId ? "fork-2" : "v1",
+              }
+            : item,
+        );
+      });
+      setApprovingRecId(null);
+      setHoveredRecommendation(null);
+    },
+    [
+      activeThreadId,
+      adminApiKey,
+      displayedRecommendations,
+      effectiveStreamMode,
+      handleSseEvent,
+      launchScenarioStream,
+      triggerForkStream,
+      watchdogSource,
+    ],
+  );
+
+  const handleRejectWatchdogCard = useCallback(
+    async (record: WatchdogRecommendationRecord, reason: string) => {
+      setWatchdogError(null);
+      setRejectingRecId(record.recommendation_id);
+      try {
+        if (watchdogSource === "live") {
+          await rejectWatchdogRecommendation({
+            recommendationId: record.recommendation_id,
+            actor: "ops-lead",
+            reason,
+            adminApiKey:
+              effectiveStreamMode === "live" && adminApiKey.trim()
+                ? adminApiKey.trim()
+                : undefined,
+          });
+        }
+        setWatchdogItems((prev) => {
+          const list = prev ?? displayedRecommendations;
+          return list.map((item) =>
+            item.recommendation_id === record.recommendation_id
+              ? {
+                  ...item,
+                  status: "rejected",
+                  actor: "ops-lead",
+                  reason,
+                }
+              : item,
+          );
+        });
+        setHoveredRecommendation((curr) =>
+          curr?.recommendation_id === record.recommendation_id ? null : curr,
+        );
+      } catch (err) {
+        setWatchdogError(
+          err instanceof Error ? err.message : "Unable to reject recommendation.",
+        );
+      } finally {
+        setRejectingRecId(null);
+      }
+    },
+    [adminApiKey, displayedRecommendations, effectiveStreamMode, watchdogSource],
   );
 
   const handleSelectParetoPlan = useCallback(
@@ -1325,6 +2103,8 @@ export function ControlTowerShell() {
         adminApiKey={adminApiKey}
         onAdminApiKeyChange={setAdminApiKey}
         streamState={streamState}
+        costMeter={costMeter}
+        onToggleKillSwitch={handleToggleKillSwitch}
       />
 
       {activeView === "theatre" ? (
@@ -1341,6 +2121,7 @@ export function ControlTowerShell() {
               disruptedNodeId={selectedScenario.code}
               onMapReady={handleMapReady}
               forceFallback={forceMapFallback}
+              impactPreview={mapImpactPreview}
             />
             <IberianDeckOverlay
               map={mapInstance}
@@ -1360,6 +2141,27 @@ export function ControlTowerShell() {
               cascadeMode={cascadeMode}
               v1BaselinePlan={v1BaselinePlan}
               bannedNodeIds={displayedBranchSnapshot?.bannedNodeIds ?? []}
+              impactPreview={mapImpactPreview}
+            />
+
+            {/* Top-Right Perimeter Overlay: Proactive Watchdog Recommendation Cards Tray (v2.0 D23) */}
+            <RecommendationTray
+              recommendations={displayedRecommendations}
+              source={watchdogSource}
+              open={watchdogOpen}
+              onToggleOpen={() => setWatchdogOpen((prev) => !prev)}
+              scanning={watchdogScanning}
+              onScan={() => void handleWatchdogScan()}
+              hoveredId={hoveredRecommendation?.recommendation_id ?? null}
+              onHoverChange={setHoveredRecommendation}
+              approvingId={approvingRecId}
+              rejectingId={rejectingRecId}
+              onApproveAndFork={handleApproveWatchdogCard}
+              onReject={(rec, reason) => void handleRejectWatchdogCard(rec, reason)}
+              errorMessage={watchdogError}
+              hasSpatialDiffAbove={
+                cascadeMode === "fork-1" || cascadeMode === "fork-2"
+              }
             />
 
             {/* Top-Left Perimeter Overlay: Heroic Scale-Jump Financial Bleed HUD (Rim L-ticks) */}
@@ -1480,7 +2282,7 @@ export function ControlTowerShell() {
           {/* RIGHT 32%: Silent, Minimal Control Inspector */}
           <aside
             aria-label="Control Console Inspector"
-            className="flex flex-col bg-paper min-w-0 min-h-0"
+            className="relative flex flex-col bg-paper min-w-0 min-h-0"
           >
             {/* Single-row Execution Strip (expandable on click) */}
             <section
@@ -1670,6 +2472,17 @@ export function ControlTowerShell() {
                     onSubmitTimeTravel={executeTimeTravelCommand}
                     lastForkMeta={lastForkMeta}
                     showTimeTravelBar={false}
+                    riskProgress={riskProgress}
+                    onRefreshRisk={() =>
+                      startRiskEnvelopeStream({
+                        incidentId: selectedScenario.incidentId,
+                        branchId: paretoBranchSnapshot?.branchId ?? activeBranchId,
+                        threadId: activeThreadId,
+                        baselinePoint: activePlan,
+                        seed: riskProgress.seed + 1,
+                      })
+                    }
+                    onOpenWhyThisPlan={() => void handleOpenWhyThisPlan()}
                   />
                 </div>
               ) : null}
@@ -1718,13 +2531,18 @@ export function ControlTowerShell() {
                     onRetry={() => void handleRetryHitl()}
                     onSubmitDecision={handleHitlDecision}
                     onInspectCitation={() => updateUrlParams({ tab: "forensics" })}
+                    onDownloadPostMortem={() => void handleDownloadPostMortem()}
+                    postMortemDownloading={postMortemDownloading}
+                    postMortemReceipt={postMortemReceipt}
+                    postMortemError={postMortemError}
+                    onOpenWhyThisPlan={() => void handleOpenWhyThisPlan()}
                   />
                 </div>
               ) : null}
             </div>
 
-            {/* Pinned Time-Travel Counterfactual Fork Prompt + Verified ES/EN Quick Chips */}
-            <TimeTravelCommandBar
+            {/* Pinned What-If NL Multi-Constraint + Active Rules / IIS Editor + Time-Travel Fork Bar */}
+            <WhatIfConstraintBar
               scenarioId={selectedScenario.id}
               unlockMoves={normalizedUnlockMoves}
               nlInput={nlInput}
@@ -1735,7 +2553,35 @@ export function ControlTowerShell() {
                   setNlError(null);
                 }
               }}
-              onSubmitCommand={executeTimeTravelCommand}
+              activeConstraints={activeConstraints}
+              onAddConstraint={(constraint) => {
+                setActiveConstraints((prev) =>
+                  prev.some(
+                    (c) =>
+                      c.kind === constraint.kind &&
+                      c.target_id === constraint.target_id,
+                  )
+                    ? prev
+                    : [...prev, constraint],
+                );
+              }}
+              onRemoveConstraint={(kind: WhatIfConstraintKind, targetId: string) => {
+                setActiveConstraints((prev) =>
+                  prev.filter(
+                    (c) => !(c.kind === kind && c.target_id === targetId),
+                  ),
+                );
+              }}
+              onClearConstraints={() => {
+                setActiveConstraints([]);
+                setWhatIfResult(null);
+              }}
+              onRunWhatIf={(text) => void handleRunWhatIf(text)}
+              whatIfBusy={whatIfBusy}
+              whatIfResult={whatIfResult}
+              iisConflict={whatIfResult?.iis ?? sensitivityReport?.iis ?? null}
+              onRelaxIisConstraint={handleRelaxConstraintById}
+              onSubmitFork={executeTimeTravelCommand}
               canFork={Boolean(activeThreadId)}
               isBusy={
                 streamState === "connecting" || streamState === "streaming"
@@ -1744,6 +2590,21 @@ export function ControlTowerShell() {
                 paretoBranchSnapshot?.branchId ?? activeBranchId
               }
               lastForkMeta={lastForkMeta}
+            />
+
+            {/* Slide-Over "Why this plan?" Explainability Drawer (v2.0 D25) */}
+            <WhyThisPlanDrawer
+              open={whyOpen}
+              loading={whyLoading}
+              error={whyError}
+              report={whyReport}
+              source={whySource}
+              onClose={() => setWhyOpen(false)}
+              onRefresh={() => void handleOpenWhyThisPlan()}
+              onRelaxConstraint={(cid) => {
+                handleRelaxConstraintById(cid);
+                setWhyOpen(false);
+              }}
             />
           </aside>
         </main>
