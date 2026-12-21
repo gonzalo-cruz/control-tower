@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from control_tower.api.main import create_app
 from control_tower.api.runtime import ApiRuntime
@@ -27,6 +30,8 @@ from control_tower.evals.runner import contract_specs_from_ground_truth
 from control_tower.lakehouse.ingest import run_pipeline
 from control_tower.synthetic.generator import generate_dataset
 from control_tower.synthetic.pdf_factory import build_contract_corpus
+from control_tower.watchdog import service as watchdog_service_module
+from control_tower.watchdog.service import WatchdogService
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT_DIR = PROJECT_ROOT / "data" / "external" / "snapshots"
@@ -111,6 +116,11 @@ def watchdog_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str,
             "client": TestClient(app),
             "runtime": runtime,
             "database_url": database_url,
+            "settings": settings,
+            "dataset": dataset,
+            "warehouse_path": warehouse_path,
+            "corpus_dir": corpus_dir,
+            "tmp": tmp,
         }
     finally:
         _cleanup_watchdog(database_url)
@@ -128,9 +138,12 @@ def _cleanup_watchdog(database_url: str) -> None:
 
 def test_watchdog_detection_recommendation_approve_and_reject_e2e(
     watchdog_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client: TestClient = watchdog_env["client"]
     database_url: str = watchdog_env["database_url"]
+    runtime: ApiRuntime = watchdog_env["runtime"]
+    _cleanup_watchdog(database_url)
 
     # --- Detection -> typed Recommendation Cards under 2 s ----------------
     started = time.perf_counter()
@@ -254,6 +267,39 @@ def test_watchdog_detection_recommendation_approve_and_reject_e2e(
     )
     assert repeated_reject.status_code == 409
 
+    # --- Failure before fork materialization leaves the card pending ------
+    original_compute_fork = runtime.replay.compute_fork
+
+    def _fail_fork(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise RuntimeError("simulated fork failure")
+
+    monkeypatch.setattr(runtime.replay, "compute_fork", _fail_fork)
+    failed_approve = client.post(
+        f"/watchdog/recommendations/{card['recommendation_id']}/approve",
+        json={"actor": "ops-lead"},
+    )
+    assert failed_approve.status_code == 200
+    failed_events = _parse_sse(failed_approve.text)
+    assert _by_type(failed_events, "error")
+    failed_detail = client.get(
+        f"/watchdog/recommendations/{card['recommendation_id']}"
+    ).json()["recommendation"]
+    assert failed_detail["status"] == "pending"
+    assert failed_detail["branch_id"] is None
+    assert failed_detail["decided_at"] is None
+    assert runtime.replay.branch_ids(
+        card["thread_id"],
+        expected_incident_id=card["incident_id"],
+    ) == ("v1",)
+    failed_queue_entry = next(
+        item
+        for item in client.get("/watchdog/queue").json()["items"]
+        if item["queue_id"] == failed_detail["queue_id"]
+    )
+    assert failed_queue_entry["status"] == "recommended"
+    monkeypatch.setattr(runtime.replay, "compute_fork", original_compute_fork)
+
     # --- Approve & Fork: evidence_join fork with 0 SQL/RAG calls ----------
     approve_response = client.post(
         f"/watchdog/recommendations/{card['recommendation_id']}/approve",
@@ -334,6 +380,23 @@ def test_watchdog_detection_recommendation_approve_and_reject_e2e(
         ).status_code
         == 409
     )
+    duplicate_card = next(
+        item
+        for item in cards
+        if item["recommendation_id"]
+        not in {card["recommendation_id"], reject_card["recommendation_id"]}
+    )
+    duplicate_approve = client.post(
+        f"/watchdog/recommendations/{duplicate_card['recommendation_id']}/approve",
+        json={"actor": "ops-lead"},
+    )
+    assert duplicate_approve.status_code == 409
+    assert "already approved" in duplicate_approve.json()["detail"]
+    assert not runtime.replay.session_exists(duplicate_card["thread_id"])
+    duplicate_detail = client.get(
+        f"/watchdog/recommendations/{duplicate_card['recommendation_id']}"
+    ).json()["recommendation"]
+    assert duplicate_detail["status"] == "pending"
 
     # --- Cooldown expiry after all decisions re-opens the queue ----------
     decided_ids = {card["recommendation_id"], reject_card["recommendation_id"]}
@@ -355,3 +418,96 @@ def test_watchdog_detection_recommendation_approve_and_reject_e2e(
     assert third["recommendations_created"] == third["queue_inserted"]
     old_max = max(item["queue_id"] for item in scan["queue_items"])
     assert min(item["queue_id"] for item in third["queue_items"]) > old_max
+
+
+def test_live_mode_approve_reaches_replay_evidence_join_fork(
+    watchdog_env: dict[str, Any],
+) -> None:
+    database_url: str = watchdog_env["database_url"]
+    _cleanup_watchdog(database_url)
+    settings: Settings = watchdog_env["settings"]
+    tmp: Path = watchdog_env["tmp"]
+    runtime = ApiRuntime(
+        settings,
+        dataset=watchdog_env["dataset"],
+        warehouse_path=watchdog_env["warehouse_path"],
+        pdf_dir=watchdog_env["corpus_dir"],
+        snapshot_dir=SNAPSHOT_DIR,
+        cache_dir=tmp / "cache-live",
+        eval_output_dir=tmp / "evals-live",
+        chaos_report_path=tmp / "outputs" / "chaos_report-live.json",
+        database_url=database_url,
+    )
+    replay_client = TestClient(create_app(settings, runtime=runtime))
+    scan = replay_client.post("/watchdog/scan").json()
+    live_card = scan["recommendations"][0]
+    live_key = "admin-live-test-key"
+    live_settings = settings.model_copy(
+        update={
+            "app_mode": "live",
+            "admin_api_key": SecretStr(live_key),
+        }
+    )
+    live_client = TestClient(create_app(live_settings, runtime=runtime))
+    assert (
+        live_client.post(
+            f"/watchdog/recommendations/{live_card['recommendation_id']}/approve",
+            json={"actor": "live-ops"},
+        ).status_code
+        == 401
+    )
+    live_response = live_client.post(
+        f"/watchdog/recommendations/{live_card['recommendation_id']}/approve",
+        json={"actor": "live-ops"},
+        headers={"X-Admin-Key": live_key},
+    )
+    assert live_response.status_code == 200, live_response.text
+    live_events = _parse_sse(live_response.text)
+    assert not _by_type(live_events, "error")
+    live_created = _by_type(live_events, "fork_created")[0]
+    assert live_created["zero_recompute"] is True
+    assert live_created["parent_branch_id"] == "v1"
+    live_detail = live_client.get(
+        f"/watchdog/recommendations/{live_card['recommendation_id']}",
+        headers={"X-Admin-Key": live_key},
+    ).json()["recommendation"]
+    assert live_detail["status"] == "approved"
+    assert live_detail["branch_id"] == live_created["branch_id"]
+
+
+def test_concurrent_watchdog_scans_serialize_ewma_state(
+    watchdog_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime: ApiRuntime = watchdog_env["runtime"]
+    database_url: str = watchdog_env["database_url"]
+    _cleanup_watchdog(database_url)
+    original_collect = watchdog_service_module.collect_watchdog_observations
+    barrier = threading.Barrier(2)
+
+    def _synchronized_collect(*args: Any, **kwargs: Any) -> Any:
+        observations = original_collect(*args, **kwargs)
+        barrier.wait(timeout=20)
+        return observations
+
+    monkeypatch.setattr(
+        watchdog_service_module,
+        "collect_watchdog_observations",
+        _synchronized_collect,
+    )
+    fixed_now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+
+    def _run_scan() -> Any:
+        return WatchdogService(runtime).scan(now=fixed_now)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_run_scan) for _ in range(2)]
+        results = [future.result(timeout=30) for future in futures]
+    assert sum(item.queue_inserted for item in results) == 4
+    assert sum(item.queue_deduped for item in results) == 4
+    with connect(database_url) as conn:
+        rows = conn.execute(
+            "SELECT source, entity_id, metric, sample_count FROM watchdog.ewma_state"
+        ).fetchall()
+    assert len(rows) == 9
+    assert all(int(row[3]) == 2 for row in rows)

@@ -120,3 +120,61 @@ def test_threshold_breach_builds_typed_alert_and_sha() -> None:
     digest = canonical_json_sha256(alert.model_dump(mode="json"))
     assert len(digest) == 64
     assert digest == canonical_json_sha256(alert.model_dump(mode="json"))
+
+
+def test_ewma_shock_is_directional_so_recovery_never_triggers() -> None:
+    le_rule = WatchdogThreshold(
+        source="erp.inventory",
+        metric="min_available_tonnes",
+        comparison="le",
+        threshold=0.0,
+        ewma_alpha=0.5,
+        ewma_shock_ratio=0.5,
+        min_ewma_samples=2,
+    )
+    recovery = evaluate_observation(
+        _obs("erp.inventory", "min_available_tonnes", 20.0),
+        le_rule,
+        previous_ewma=10.0,
+        sample_count=2,
+    )
+    assert recovery.triggered is False
+    assert recovery.ewma_shock is False
+    assert recovery.relative_deviation == pytest.approx(1.0)
+    assert recovery.adverse_deviation == pytest.approx(-1.0)
+    deterioration = evaluate_observation(
+        _obs("erp.inventory", "min_available_tonnes", 2.0),
+        le_rule,
+        previous_ewma=10.0,
+        sample_count=2,
+    )
+    assert deterioration.triggered is True
+    assert deterioration.threshold_breached is False
+    assert deterioration.ewma_shock is True
+    assert deterioration.breach_kind == "ewma_shock"
+    assert deterioration.adverse_deviation == pytest.approx(0.8)
+
+    ge_rule = WatchdogThreshold(
+        source="miteco_fuel_prices",
+        metric="fuel_price_eur_per_l",
+        comparison="ge",
+        threshold=100.0,
+        ewma_alpha=0.5,
+        ewma_shock_ratio=0.5,
+        min_ewma_samples=2,
+    )
+    price_relief = evaluate_observation(
+        _obs("miteco_fuel_prices", "fuel_price_eur_per_l", 2.0),
+        ge_rule,
+        previous_ewma=4.0,
+        sample_count=2,
+    )
+    assert price_relief.triggered is False
+    spike = evaluate_observation(
+        _obs("miteco_fuel_prices", "fuel_price_eur_per_l", 8.0),
+        ge_rule,
+        previous_ewma=4.0,
+        sample_count=2,
+    )
+    assert spike.triggered is True
+    assert spike.breach_kind == "ewma_shock"

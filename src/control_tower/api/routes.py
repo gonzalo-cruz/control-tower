@@ -660,30 +660,40 @@ async def approve_watchdog_recommendation(
     recommendation_id: str,
     body: WatchdogApproveRequest,
 ) -> StreamingResponse:
-    """Approve a Recommendation Card and fork at ``evidence_join`` (0 SQL/RAG)."""
+    """Approve a Recommendation Card and fork at ``evidence_join`` (0 SQL/RAG).
+
+    The approval decision is committed only after the fork branch is
+    materialized, and a per-recommendation advisory lock serializes concurrent
+    approvals. Any failure before branch creation leaves the card pending.
+    """
     runtime = _runtime(request)
+    lock_conn = runtime.watchdog.acquire_approval_lock(recommendation_id)
+    reserved_branch: str | None = None
+    reserved_thread: str | None = None
     try:
-        record = runtime.watchdog.get_recommendation(recommendation_id)
-    except RecommendationNotFoundError as exc:
-        raise _not_found(str(exc)) from exc
-    if record.status != "pending":
-        raise _conflict(
-            f"Recommendation {recommendation_id!r} is already {record.status}"
+        try:
+            record = runtime.watchdog.get_recommendation(recommendation_id)
+        except RecommendationNotFoundError as exc:
+            raise _not_found(str(exc)) from exc
+        if record.status != "pending":
+            raise _conflict(
+                f"Recommendation {recommendation_id!r} is already {record.status}"
+            )
+        try:
+            runtime.watchdog.assert_unlock_available(record)
+        except RecommendationStateError as exc:
+            raise _conflict(str(exc)) from exc
+        card = record.card
+        incident_id = card.incident_id
+        thread_id = card.thread_id
+        parent_branch_id = card.source_branch_id
+        structured = StructuredUnlockAction(
+            move_type=card.action.move_type,
+            unlock_id=card.action.unlock_id,
+            clause_id=card.action.clause_id,
         )
-    card = record.card
-    incident_id = card.incident_id
-    thread_id = card.thread_id
-    parent_branch_id = card.source_branch_id
-    structured = StructuredUnlockAction(
-        move_type=card.action.move_type,
-        unlock_id=card.action.unlock_id,
-        clause_id=card.action.clause_id,
-    )
-    is_replay = runtime.settings.app_mode == "replay" or (
-        runtime.replay.session_exists(thread_id)
-    )
-    branch_id: str
-    if is_replay:
+        # Recommendation cards always carry deterministic trace evidence, so
+        # approval forks the replay evidence_join in both Replay and Live mode.
         trace = runtime.replay.get_trace(incident_id, card.scenario_code)
         if trace is None:
             raise HTTPException(
@@ -720,24 +730,11 @@ async def approve_watchdog_recommendation(
                 f"Parent branch {parent_branch_id!r} not found for thread {thread_id!r}"
             )
         try:
-            branch_id = runtime.reserve_fork_branch(thread_id, existing, None)
+            reserved_branch = runtime.reserve_fork_branch(thread_id, existing, None)
         except FileExistsError as exc:
             raise _conflict(str(exc)) from exc
-        try:
-            runtime.watchdog.mark_approved(
-                recommendation_id,
-                actor=body.actor,
-                branch_id=branch_id,
-            )
-        except (
-            RecommendationNotFoundError,
-            RecommendationStateError,
-            WatchdogValidationError,
-        ) as exc:
-            runtime.release_fork_branch(thread_id, branch_id)
-            if isinstance(exc, RecommendationNotFoundError):
-                raise _not_found(str(exc)) from exc
-            raise _conflict(str(exc)) from exc
+        reserved_thread = thread_id
+        branch_id = reserved_branch
         fork_request = TimeTravelRequest(
             thread_id=thread_id,
             branch_id=branch_id,
@@ -745,78 +742,34 @@ async def approve_watchdog_recommendation(
             structured_unlock_action=structured,
             fork_reason=card.action.fork_reason,
         )
+
+        def _mark_approved() -> None:
+            runtime.watchdog.mark_approved(
+                recommendation_id,
+                actor=body.actor,
+                branch_id=branch_id,
+            )
+
         replay_stream = stream_replay_time_travel(
             runtime,
             incident_id,
             thread_id,
             branch_id,
             fork_request,
+            on_branch_committed=_mark_approved,
         )
-        return StreamingResponse(
-            _release_after(
-                replay_stream,
-                lambda: runtime.release_fork_branch(thread_id, branch_id),
-            ),
-            media_type="text/event-stream",
-            headers={
-                **SSE_HEADERS,
-                "X-Recommendation-Id": recommendation_id,
-                "X-Fork-Branch-Id": branch_id,
-            },
-        )
-    from .streaming import inspect_thread_state, stream_incident_time_travel
+    except BaseException:
+        if reserved_branch is not None and reserved_thread is not None:
+            runtime.release_fork_branch(reserved_thread, reserved_branch)
+        runtime.watchdog.release_approval_lock(lock_conn, recommendation_id)
+        raise
 
-    try:
-        state = await inspect_thread_state(
-            runtime,
-            thread_id,
-            expected_incident_id=incident_id,
-        )
-    except LookupError as exc:
-        raise _not_found(str(exc)) from exc
-    existing = {item.branch_id for item in state.branches}
-    if parent_branch_id not in existing:
-        raise _conflict(
-            f"Parent branch {parent_branch_id!r} not found for thread {thread_id!r}"
-        )
-    try:
-        branch_id = runtime.reserve_fork_branch(thread_id, existing, None)
-    except FileExistsError as exc:
-        raise _conflict(str(exc)) from exc
-    try:
-        runtime.watchdog.mark_approved(
-            recommendation_id,
-            actor=body.actor,
-            branch_id=branch_id,
-        )
-    except (
-        RecommendationNotFoundError,
-        RecommendationStateError,
-        WatchdogValidationError,
-    ) as exc:
+    def _cleanup() -> None:
         runtime.release_fork_branch(thread_id, branch_id)
-        if isinstance(exc, RecommendationNotFoundError):
-            raise _not_found(str(exc)) from exc
-        raise _conflict(str(exc)) from exc
-    fork_request = TimeTravelRequest(
-        thread_id=thread_id,
-        branch_id=branch_id,
-        parent_branch_id=parent_branch_id,
-        structured_unlock_action=structured,
-        fork_reason=card.action.fork_reason,
-    )
-    live_stream = stream_incident_time_travel(
-        runtime,
-        incident_id,
-        thread_id,
-        branch_id,
-        fork_request,
-    )
+        runtime.watchdog.release_approval_lock(lock_conn, recommendation_id)
+
     return StreamingResponse(
-        _release_after(
-            live_stream,
-            lambda: runtime.release_fork_branch(thread_id, branch_id),
-        ),
+        _release_after(replay_stream, _cleanup),
         media_type="text/event-stream",
         headers={
             **SSE_HEADERS,

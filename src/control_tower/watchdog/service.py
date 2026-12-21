@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import psycopg
+
 from control_tower.db.postgres import connect
 from control_tower.domain.models import SolutionPlan
 from control_tower.domain.recommendation import (
@@ -219,6 +221,16 @@ class WatchdogService:
                     )
                     if threshold is None:
                         continue
+                    # Serialize first-sample EWMA initialization per signal so
+                    # concurrent scans cannot clobber each other's state.
+                    conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (
+                            "watchdog:ewma:"
+                            f"{observation.source}:{observation.entity_id}:"
+                            f"{observation.metric}",
+                        ),
+                    )
                     row = conn.execute(
                         "SELECT ewma_value, sample_count "
                         "FROM watchdog.ewma_state "
@@ -267,8 +279,8 @@ class WatchdogService:
                     alerts_detected += 1
                     alert_digest = alert_sha256(alert)
                     conn.execute(
-                        "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                        (f"watchdog:{alert.dedupe_key}",),
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (f"watchdog:queue:{alert.dedupe_key}",),
                     )
                     latest = conn.execute(
                         "SELECT queue_id, status, cooldown_until "
@@ -583,6 +595,57 @@ class WatchdogService:
         return _recommendation_record_from_row(row)
 
     # --- Operator decisions ----------------------------------------------
+    def acquire_approval_lock(
+        self,
+        recommendation_id: str,
+    ) -> psycopg.Connection[Any]:
+        """Hold a session advisory lock serializing approval of one card."""
+        conn = connect(self._runtime.database_url, autocommit=True)
+        try:
+            conn.execute(
+                "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                (f"watchdog:approve:{recommendation_id}",),
+            )
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def release_approval_lock(
+        self,
+        conn: psycopg.Connection[Any],
+        recommendation_id: str,
+    ) -> None:
+        """Release the approval advisory lock and close its connection."""
+        try:
+            conn.execute(
+                "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
+                (f"watchdog:approve:{recommendation_id}",),
+            )
+        except psycopg.Error as exc:  # pragma: no cover - defensive cleanup
+            logger.warning("Failed to release approval lock: %s", exc)
+        finally:
+            conn.close()
+
+    def assert_unlock_available(
+        self,
+        record: WatchdogRecommendationRecord,
+    ) -> None:
+        """Reject a second approval of the same incident unlock move."""
+        with connect(self._runtime.database_url) as conn:
+            conflict = _approved_same_unlock(
+                conn,
+                incident_id=record.incident_id,
+                unlock_id=record.card.action.unlock_id,
+                exclude_recommendation_id=record.recommendation_id,
+            )
+        if conflict is not None:
+            raise RecommendationStateError(
+                f"Unlock move {record.card.action.unlock_id!r} is already "
+                f"approved for incident {record.incident_id!r} by "
+                f"recommendation {conflict!r}"
+            )
+
     def mark_approved(
         self,
         recommendation_id: str,
@@ -597,6 +660,25 @@ class WatchdogService:
         decided_at = _normalize_utc(now) if now is not None else datetime.now(tz=UTC)
         with connect(self._runtime.database_url) as conn, conn.transaction():
             record = self._lock_pending(conn, recommendation_id)
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (
+                    "watchdog:unlock:"
+                    f"{record.incident_id}:{record.card.action.unlock_id}",
+                ),
+            )
+            conflict = _approved_same_unlock(
+                conn,
+                incident_id=record.incident_id,
+                unlock_id=record.card.action.unlock_id,
+                exclude_recommendation_id=record.recommendation_id,
+            )
+            if conflict is not None:
+                raise RecommendationStateError(
+                    f"Unlock move {record.card.action.unlock_id!r} is already "
+                    f"approved for incident {record.incident_id!r} by "
+                    f"recommendation {conflict!r}"
+                )
             audit_id = _record_decision(
                 conn,
                 record=record,
@@ -673,6 +755,23 @@ class WatchdogService:
                 f"Recommendation {recommendation_id!r} is already {record.status}"
             )
         return record
+
+
+def _approved_same_unlock(
+    conn: Any,
+    *,
+    incident_id: str,
+    unlock_id: str,
+    exclude_recommendation_id: str,
+) -> str | None:
+    row = conn.execute(
+        "SELECT recommendation_id FROM watchdog.recommendations "
+        "WHERE status = 'approved' AND incident_id = %s "
+        "AND recommendation_id <> %s "
+        "AND card_json -> 'action' ->> 'unlock_id' = %s LIMIT 1",
+        (incident_id, exclude_recommendation_id, unlock_id),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
 
 
 def _validate_limit(limit: int) -> None:
@@ -767,4 +866,5 @@ __all__ = [
     "WatchdogService",
     "WatchdogServiceError",
     "WatchdogValidationError",
+    "collect_watchdog_observations",
 ]

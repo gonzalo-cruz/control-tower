@@ -117,6 +117,7 @@ class EwmaEvaluation(BaseModel):
     ewma_value: float
     sample_count: int = Field(ge=1)
     relative_deviation: float | None = None
+    adverse_deviation: float | None = None
     threshold_breached: bool
     ewma_shock: bool
     triggered: bool
@@ -356,9 +357,16 @@ def evaluate_observation(
 
     ewma_value = update_ewma(previous_ewma, observation.value, threshold.ewma_alpha)
     relative_deviation: float | None = None
+    adverse_deviation: float | None = None
     if previous_ewma is not None:
         denominator = max(abs(previous_ewma), 1e-9)
-        relative_deviation = abs(observation.value - previous_ewma) / denominator
+        # Signed relative movement: adverse direction depends on the rule.
+        relative_deviation = (observation.value - previous_ewma) / denominator
+        adverse_deviation = (
+            relative_deviation
+            if threshold.comparison in {"ge", "gt"}
+            else -relative_deviation
+        )
     threshold_breached = _comparison_breached(
         observation.value,
         threshold.threshold,
@@ -368,8 +376,8 @@ def evaluate_observation(
         previous_ewma is not None
         and threshold.ewma_shock_ratio > 0.0
         and sample_count >= threshold.min_ewma_samples
-        and relative_deviation is not None
-        and relative_deviation >= threshold.ewma_shock_ratio
+        and adverse_deviation is not None
+        and adverse_deviation >= threshold.ewma_shock_ratio
     )
     if threshold_breached and ewma_shock:
         breach_kind: BreachKind | None = "threshold+ewma_shock"
@@ -384,6 +392,7 @@ def evaluate_observation(
         ewma_value=ewma_value,
         sample_count=sample_count + 1,
         relative_deviation=relative_deviation,
+        adverse_deviation=adverse_deviation,
         threshold_breached=threshold_breached,
         ewma_shock=ewma_shock,
         triggered=threshold_breached or ewma_shock,
