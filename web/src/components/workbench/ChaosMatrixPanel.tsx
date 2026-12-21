@@ -38,7 +38,7 @@ export function ChaosMatrixPanel({
     <section
       id="wb-chaos"
       aria-label="Six-scenario Chaos Harness resilience matrix"
-      className="bg-paper"
+      className="scroll-mt-[144px] bg-paper"
     >
       <div className="flex flex-wrap items-center justify-between gap-sm px-md py-sm border-b border-rule bg-paper-2">
         <div className="flex flex-wrap items-baseline gap-sm">

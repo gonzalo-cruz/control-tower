@@ -20,7 +20,12 @@ import {
   type DeckLayerVisibility,
   type PreparedDeckScene,
 } from "@/lib/deck-scene";
-import type { buildDeckLayers as BuildDeckLayersFn } from "@/lib/deck-layers";
+import type {
+  buildDeckLayers as BuildDeckLayersFn,
+  buildStaticDeckLayers as BuildStaticDeckLayersFn,
+  DeckStaticLayerBundle,
+  hasAnimatedDeckLayers as HasAnimatedDeckLayersFn,
+} from "@/lib/deck-layers";
 
 export interface IberianDeckOverlayProps {
   map: maplibregl.Map | null;
@@ -77,12 +82,29 @@ export function IberianDeckOverlay({
   const [visibility, setVisibility] = useState<DeckLayerVisibility>(DEFAULT_VISIBILITY);
   const [hoverInfo, setHoverInfo] = useState<DeckHoverInfo | null>(null);
   const [overlayReady, setOverlayReady] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
 
   const overlayRef = useRef<MapboxOverlay | null>(null);
   const buildLayersRef = useRef<typeof BuildDeckLayersFn | null>(null);
+  const buildStaticRef = useRef<typeof BuildStaticDeckLayersFn | null>(null);
+  const hasAnimatedRef = useRef<typeof HasAnimatedDeckLayersFn | null>(null);
+  const staticBundleRef = useRef<DeckStaticLayerBundle | null>(null);
   const sceneRef = useRef<PreparedDeckScene | null>(null);
   const visibilityRef = useRef<DeckLayerVisibility>(visibility);
+  const reducedMotionRef = useRef<boolean>(reducedMotion);
   const timeRef = useRef<number>(36);
+
+  // Live subscription to OS / browser prefers-reduced-motion toggle
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = () => setReducedMotion(query.matches);
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
 
   const preparedScene = useMemo(
     () =>
@@ -116,6 +138,7 @@ export function IberianDeckOverlay({
 
   sceneRef.current = preparedScene;
   visibilityRef.current = visibility;
+  reducedMotionRef.current = reducedMotion;
 
   const handleHover = useCallback((info: DeckHoverInfo | null) => {
     setHoverInfo(info);
@@ -133,15 +156,19 @@ export function IberianDeckOverlay({
     let mountedOverlay: MapboxOverlay | null = null;
 
     async function attachOverlay() {
-      const [{ MapboxOverlay: DeckMapboxOverlay }, { buildDeckLayers }] =
-        await Promise.all([
-          import("@deck.gl/mapbox"),
-          import("@/lib/deck-layers"),
-        ]);
+      const [
+        { MapboxOverlay: DeckMapboxOverlay },
+        { buildDeckLayers, buildStaticDeckLayers, hasAnimatedDeckLayers },
+      ] = await Promise.all([
+        import("@deck.gl/mapbox"),
+        import("@/lib/deck-layers"),
+      ]);
       if (disposed || !map) {
         return;
       }
       buildLayersRef.current = buildDeckLayers;
+      buildStaticRef.current = buildStaticDeckLayers;
+      hasAnimatedRef.current = hasAnimatedDeckLayers;
       const overlay = new DeckMapboxOverlay({
         interleaved: false,
         layers: [],
@@ -152,12 +179,22 @@ export function IberianDeckOverlay({
       setOverlayReady(true);
 
       if (sceneRef.current) {
+        staticBundleRef.current = buildStaticDeckLayers(
+          sceneRef.current,
+          visibilityRef.current,
+          (info) => handleHoverRef.current(info),
+          reducedMotionRef.current,
+        );
         overlay.setProps({
           layers: buildDeckLayers(
             sceneRef.current,
             visibilityRef.current,
             timeRef.current,
             (info) => handleHoverRef.current(info),
+            {
+              staticBundle: staticBundleRef.current,
+              reducedMotion: reducedMotionRef.current,
+            },
           ),
         });
       }
@@ -223,34 +260,40 @@ export function IberianDeckOverlay({
     };
   }, [map, overlayReady, visibility.trips, visibility.arcs, telemetry]);
 
-  // Push immediate layer refresh whenever prepared scene or layer visibility updates
+  // Rebuild cached static layers & push immediate refresh when scene, visibility, or reduced-motion updates
   useEffect(() => {
     const overlay = overlayRef.current;
     const buildLayers = buildLayersRef.current;
-    if (!overlay || !buildLayers || !overlayReady) {
+    const buildStatic = buildStaticRef.current;
+    if (!overlay || !buildLayers || !buildStatic || !overlayReady) {
       return;
     }
+    const nextBundle = buildStatic(
+      preparedScene,
+      visibility,
+      (info) => handleHoverRef.current(info),
+      reducedMotion,
+    );
+    staticBundleRef.current = nextBundle;
     overlay.setProps({
       layers: buildLayers(
         preparedScene,
         visibility,
         timeRef.current,
         (info) => handleHoverRef.current(info),
+        { staticBundle: nextBundle, reducedMotion },
       ),
     });
-  }, [preparedScene, visibility, overlayReady]);
+  }, [preparedScene, visibility, overlayReady, reducedMotion]);
 
-  // 60 fps WebGL clock loop (zero React setState calls per frame; honors prefers-reduced-motion)
+  // 60 fps WebGL clock loop (zero React setState calls per frame; reuses cached static layers;
+  // idles automatically when reduced-motion is enabled or no animated layers are visible)
   useEffect(() => {
-    if (!overlayReady) {
+    if (!overlayReady || reducedMotion) {
       return;
     }
-    const reducedMotionQuery =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-reduced-motion: reduce)")
-        : null;
-
-    if (reducedMotionQuery?.matches) {
+    const checkAnimated = hasAnimatedRef.current;
+    if (checkAnimated && !checkAnimated(preparedScene, visibility)) {
       return;
     }
 
@@ -274,6 +317,10 @@ export function IberianDeckOverlay({
             visibilityRef.current,
             timeRef.current,
             (info) => handleHoverRef.current(info),
+            {
+              staticBundle: staticBundleRef.current,
+              reducedMotion: false,
+            },
           ),
         });
       }
@@ -285,7 +332,7 @@ export function IberianDeckOverlay({
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [overlayReady]);
+  }, [overlayReady, reducedMotion, preparedScene, visibility]);
 
   const toggleLayer = (key: keyof DeckLayerVisibility) => {
     setVisibility((prev) => ({ ...prev, [key]: !(prev[key] ?? true) }));
@@ -300,6 +347,7 @@ export function IberianDeckOverlay({
       <div
         role="group"
         aria-label="Deck.gl WebGL layers"
+        data-reduced-motion={reducedMotion ? "true" : "false"}
         className="absolute top-sm right-[160px] z-[30] hidden md:flex items-stretch h-[34px] bg-paper border border-rule-2"
       >
         {(

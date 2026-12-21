@@ -348,7 +348,7 @@ function ForensicSplitViewer({
                   : ""}
               </span>
             </div>
-            <p className="ct-measure text-xs text-muted-2">
+            <p className="ct-measure text-xs text-muted">
               PyMuPDF PNG / bbox [{effectiveBbox.map((v) => v.toFixed(3)).join(", ")}]
             </p>
           </div>
@@ -450,7 +450,9 @@ function ForensicSplitViewer({
                   className="ct-ticks absolute pointer-events-none border-2 border-error bg-error/20 z-[15]"
                 >
                   <span
-                    className={`ct-measure absolute -top-[19px] left-0 whitespace-nowrap text-[10px] font-medium px-1 py-px border leading-tight ${severityTone}`}
+                    className={`ct-measure absolute left-0 whitespace-nowrap text-[10px] font-medium px-1 py-px border leading-tight ${
+                      effectiveBbox[1] < 0.06 ? "top-0" : "-top-[19px]"
+                    } ${severityTone}`}
                   >
                     CL {selectedOverlayClauseId} · {active.severityLabel}
                   </span>
@@ -692,10 +694,18 @@ export function ForensicEvidencePanel({
   onSelectContradiction,
   layout = "auto",
 }: ForensicEvidencePanelProps) {
-  const normalized = useMemo(
-    () => contradictions.map((item) => normalizeContradiction(item)),
-    [contradictions],
-  );
+  const normalized = useMemo(() => {
+    const seen = new Map<string, number>();
+    return contradictions.map((item) => {
+      const norm = normalizeContradiction(item);
+      const count = seen.get(norm.id) ?? 0;
+      seen.set(norm.id, count + 1);
+      if (count === 0) {
+        return norm;
+      }
+      return { ...norm, id: `${norm.id}-${count}` };
+    });
+  }, [contradictions]);
 
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(
     null,

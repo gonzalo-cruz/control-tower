@@ -133,7 +133,7 @@ export function TimeTravelCommandBar({
               }`}
             >
               <span aria-hidden="true" className="mr-3xs opacity-75">
-                {isUnlockChip ? "⚡" : "×"}
+                {isUnlockChip ? "↗" : "×"}
               </span>
               {chip.label}
             </button>
@@ -682,8 +682,8 @@ export function ParetoPanel({
                                 x={x}
                                 y={PLOT_2D_BOUNDS.bottom + 14}
                                 textAnchor="middle"
-                                fill="var(--color-muted)"
-                                fontSize="9"
+                                fill="var(--color-ink-2)"
+                                fontSize="9.5"
                                 fontFamily="var(--font-outlier)"
                               >
                                 {formatCompactEur(tick)}
@@ -714,8 +714,8 @@ export function ParetoPanel({
                                 x={PLOT_2D_BOUNDS.left - 7}
                                 y={y + 3}
                                 textAnchor="end"
-                                fill="var(--color-muted)"
-                                fontSize="9"
+                                fill="var(--color-ink-2)"
+                                fontSize="9.5"
                                 fontFamily="var(--font-outlier)"
                               >
                                 {tick.toFixed(1)}h
@@ -729,8 +729,8 @@ export function ParetoPanel({
                           x={(PLOT_2D_BOUNDS.left + PLOT_2D_BOUNDS.right) / 2}
                           y={PARETO_SVG_HEIGHT - 8}
                           textAnchor="middle"
-                          fill="var(--color-muted-2)"
-                          fontSize="8.5"
+                          fill="var(--color-muted)"
+                          fontSize="9"
                           fontFamily="var(--font-outlier)"
                         >
                           {plot.appliedReliefEur > 0
@@ -741,8 +741,8 @@ export function ParetoPanel({
                           x={12}
                           y={(PLOT_2D_BOUNDS.top + PLOT_2D_BOUNDS.bottom) / 2}
                           textAnchor="middle"
-                          fill="var(--color-muted-2)"
-                          fontSize="8.5"
+                          fill="var(--color-muted)"
+                          fontSize="9"
                           fontFamily="var(--font-outlier)"
                           transform={`rotate(-90 12 ${(PLOT_2D_BOUNDS.top + PLOT_2D_BOUNDS.bottom) / 2})`}
                         >
@@ -1129,10 +1129,10 @@ export function ParetoPanel({
                           {isInspected ? (
                             <text
                               x={labelX}
-                              y={Math.max(16, node.y - 4)}
+                              y={Math.max(16, node.y - 9)}
                               textAnchor={labelOnLeft ? "end" : "start"}
                               fill="var(--color-ink)"
-                              fontSize="8.8"
+                              fontSize="9"
                               fontWeight="500"
                               fontFamily="var(--font-outlier)"
                             >
