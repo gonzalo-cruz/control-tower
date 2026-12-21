@@ -32,11 +32,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import duckdb
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
 
 from control_tower.config import Settings
 from control_tower.db.postgres import apply_migrations, connect
@@ -53,6 +52,7 @@ from control_tower.domain.models import (
 from control_tower.domain.sensitivity import analyze_sensitivity
 from control_tower.domain.solver import solve_pareto_frontier, solve_single
 from control_tower.domain.verifier import verify_plan
+from control_tower.evals.chaos_models import ChaosReport, ChaosScenarioResult
 from control_tower.external.dgt_datex2 import load_raw_snapshot
 from control_tower.external.snapshots import load_manifest
 from control_tower.graph.decision_engine import DeterministicDecisionEngine
@@ -110,10 +110,11 @@ from control_tower.synthetic.pdf_factory import (
 
 logger = logging.getLogger(__name__)
 
+__all__ = ["ChaosReport", "ChaosScenarioResult", "main", "run_chaos_harness"]
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SNAPSHOT_PATH = PROJECT_ROOT / "data" / "external" / "snapshots"
 DEFAULT_OUTPUT_PATH = Path("data/outputs/chaos_report.json")
-SCHEMA_VERSION = "1.0"
 
 CHAOS_CH05_INCIDENT_ID = "CHAOS-CH05-IDEMPOTENCY"
 CHAOS_CH05_THREAD_ID = "chaos-ch05-thread"
@@ -124,44 +125,6 @@ CHAOS_CH05_ALLOCATION_ID = "ALLOC-CHAOS-CH05"
 CHAOS_CH05_PLAN_ID = "PLAN-CHAOS-CH05"
 
 _EFFECTIVE_AT = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
-
-StoredStatus = Literal["PASS", "FAIL"]
-
-_FROZEN = ConfigDict(frozen=True, extra="forbid")
-
-
-class ChaosScenarioResult(BaseModel):
-    """Result of one injected chaos scenario, ready for the Workbench UI."""
-
-    model_config = _FROZEN
-
-    scenario_id: str = Field(pattern=r"^CH-0[1-6]$")
-    title: str
-    fault_injected: str
-    acceptance: str
-    status: StoredStatus
-    passed: bool
-    duration_ms: float = Field(ge=0.0)
-    summary: str
-    evidence: dict[str, Any] = Field(default_factory=dict)
-    error: str | None = None
-
-
-class ChaosReport(BaseModel):
-    """Complete 6-scenario chaos report persisted for the FastAPI ``/chaos`` route."""
-
-    model_config = _FROZEN
-
-    schema_version: str = SCHEMA_VERSION
-    generated_at: datetime
-    seed: int
-    requested_mode: str = "isolated_snapshot_and_deterministic"
-    total: int = Field(ge=0)
-    passed: int = Field(ge=0)
-    failed: int = Field(ge=0)
-    all_passed: bool
-    duration_ms: float = Field(ge=0.0)
-    scenarios: tuple[ChaosScenarioResult, ...]
 
 
 @dataclass(frozen=True, slots=True)

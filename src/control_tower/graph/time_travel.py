@@ -11,13 +11,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import StateSnapshot
+if TYPE_CHECKING:
+    from langgraph.graph.state import CompiledStateGraph
+    from langgraph.types import StateSnapshot
 from pydantic import BaseModel, ConfigDict, Field
 
-from control_tower.graph.builder import make_thread_config
+from control_tower.graph.config import make_thread_config
 from control_tower.graph.state import (
     DEFAULT_BRANCH_ID,
     DOWNSTREAM_FORK_RESET_KEYS,

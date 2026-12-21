@@ -1,0 +1,39 @@
+# Fly.io private PostgreSQL 16 + pgvector app (see docs/11-deployment.md).
+app = "iberian-control-tower-pg"
+primary_region = "fra"
+kill_signal = "SIGINT"
+kill_timeout = 30
+
+[build]
+  dockerfile = "Dockerfile.postgres"
+
+[env]
+  POSTGRES_USER = "control_tower"
+  POSTGRES_DB = "control_tower"
+  PGDATA = "/var/lib/postgresql/data/pgdata"
+  PGPORT = "5432"
+
+[[mounts]]
+  source = "pg_data"
+  destination = "/var/lib/postgresql/data"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "512mb"
+
+# Keeps the database machine running (no public IP is allocated).
+[[services]]
+  internal_port = 5432
+  protocol = "tcp"
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 5432
+
+  [[services.tcp_checks]]
+    interval = 15000
+    timeout = 2000
+    grace_period = "5s"

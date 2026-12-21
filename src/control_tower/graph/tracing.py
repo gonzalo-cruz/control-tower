@@ -24,17 +24,16 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
-import mlflow
-from langchain_core.runnables import RunnableConfig
-from langgraph.graph.state import CompiledStateGraph
-from mlflow.entities import SpanType
-from mlflow.entities.span import LiveSpan
-from mlflow.tracing.constant import CostKey, SpanAttributeKey, TokenUsageKey
 
 from control_tower.config import Settings
+
+if TYPE_CHECKING:
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.graph.state import CompiledStateGraph
+    from mlflow.entities.span import LiveSpan
 
 logger = logging.getLogger(__name__)
 
@@ -141,16 +140,21 @@ def configure_mlflow_tracing(
             return _TRACING_ENABLED
         _CONFIGURED_URI = uri
         if not _tracking_server_reachable(uri):
+            if _TRACING_ENABLED:
+                try:
+                    import mlflow
+
+                    mlflow.langchain.autolog(disable=True)
+                except Exception as exc:  # pragma: no cover - defensive tracing guard
+                    logger.debug("Could not disable MLflow autolog: %s", exc)
             _TRACING_ENABLED = False
-            try:
-                mlflow.langchain.autolog(disable=True)
-            except Exception as exc:  # pragma: no cover - defensive tracing guard
-                logger.debug("Could not disable MLflow autolog: %s", exc)
             logger.info(
                 "MLflow tracking server unreachable at %s; tracing disabled", uri
             )
             return False
         try:
+            import mlflow
+
             mlflow.set_tracking_uri(uri)
             mlflow.set_experiment(experiment_name=EXPERIMENT_NAME)
             if autolog:
@@ -179,6 +183,8 @@ def _safe_set_attributes(span: LiveSpan | None, attributes: Mapping[str, Any]) -
 
 
 def _usage_attributes(prompt_tokens: int, completion_tokens: int) -> dict[str, Any]:
+    from mlflow.tracing.constant import SpanAttributeKey, TokenUsageKey
+
     return {
         SpanAttributeKey.CHAT_USAGE: {
             TokenUsageKey.INPUT_TOKENS: int(prompt_tokens),
@@ -196,6 +202,8 @@ def _cost_attributes(
     output_cost_eur: float,
     total_cost_eur: float,
 ) -> dict[str, Any]:
+    from mlflow.tracing.constant import CostKey, SpanAttributeKey
+
     return {
         SpanAttributeKey.LLM_COST: {
             CostKey.INPUT_COST: round(float(input_cost_eur), 8),
@@ -210,6 +218,8 @@ def _current_span() -> LiveSpan | None:
     if not _TRACING_ENABLED:
         return None
     try:
+        import mlflow
+
         return mlflow.get_current_active_span()
     except Exception as exc:  # pragma: no cover - defensive tracing guard
         logger.debug("MLflow active span lookup failed: %s", exc)
@@ -227,6 +237,9 @@ def trace_llm_call(
         yield None
         return
     try:
+        import mlflow
+        from mlflow.entities import SpanType
+
         span_cm = mlflow.start_span(name=name, span_type=SpanType.LLM)
         span = span_cm.__enter__()
     except Exception as exc:  # pragma: no cover - defensive tracing guard
@@ -289,12 +302,15 @@ def record_llm_usage(
     }
     if latency_ms is not None:
         attrs["latency_ms"] = round(float(latency_ms), 3)
-    if model:
-        attrs[SpanAttributeKey.MODEL] = model
-        attrs["model"] = model
-    if provider:
-        attrs[SpanAttributeKey.MODEL_PROVIDER] = provider
-        attrs["provider"] = provider
+    if model or provider:
+        from mlflow.tracing.constant import SpanAttributeKey
+
+        if model:
+            attrs[SpanAttributeKey.MODEL] = model
+            attrs["model"] = model
+        if provider:
+            attrs[SpanAttributeKey.MODEL_PROVIDER] = provider
+            attrs["provider"] = provider
     _safe_set_attributes(target, attrs)
 
 
@@ -391,6 +407,8 @@ def _update_trace_context(invocation: _InvocationTrace) -> None:
         key: (value[:250] if len(value) > 250 else value) for key, value in tags.items()
     }
     try:
+        import mlflow
+
         mlflow.update_current_trace(
             tags=tags,
             metadata=metadata,
@@ -441,6 +459,9 @@ def run_traced_node(
     span_cm: Any = None
     span: LiveSpan | None = None
     try:
+        import mlflow
+        from mlflow.entities import SpanType
+
         span_cm = mlflow.start_span(name=node_name, span_type=SpanType.CHAIN)
         span = span_cm.__enter__()
     except Exception as exc:  # pragma: no cover - defensive tracing guard
@@ -588,6 +609,9 @@ def _trace_graph_invocation(
     resolved_branch = branch_id or "run"
     span_name = f"incident:{incident_id or 'unknown'}:{resolved_branch}"
     try:
+        import mlflow
+        from mlflow.entities import SpanType
+
         span_cm = mlflow.start_span(
             name=span_name,
             span_type=SpanType.WORKFLOW,

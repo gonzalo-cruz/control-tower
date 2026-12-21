@@ -18,7 +18,7 @@ from fastapi import (
 from fastapi import Path as PathParam
 from fastapi.responses import Response, StreamingResponse
 
-from control_tower.evals.chaos import ChaosReport
+from control_tower.evals.chaos_models import ChaosReport
 from control_tower.lakehouse.health import (
     FeedFreshnessReport,
     LakehouseHealthReport,
@@ -55,14 +55,6 @@ from .schemas import (
     TimeTravelRequest,
 )
 from .security import require_admin_key
-from .streaming import (
-    get_pending_hitl,
-    inspect_thread_state,
-    stream_incident_resume,
-    stream_incident_run,
-    stream_incident_time_travel,
-    thread_exists,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +176,8 @@ async def run_incident(
         raise _conflict(
             f"Thread {thread_id!r} is already being started; use time-travel or resume"
         )
+    from .streaming import stream_incident_run, thread_exists
+
     try:
         exists = await thread_exists(runtime, thread_id)
     except HTTPException:
@@ -230,6 +224,8 @@ async def pending_hitl(
             raise _not_found(str(exc)) from exc
         except ValueError as exc:
             raise _conflict(str(exc)) from exc
+    from .streaming import get_pending_hitl
+
     try:
         return await get_pending_hitl(
             runtime,
@@ -269,6 +265,8 @@ async def resume_hitl(
             media_type="text/event-stream",
             headers=SSE_HEADERS,
         )
+    from .streaming import get_pending_hitl, stream_incident_resume
+
     try:
         await get_pending_hitl(
             runtime,
@@ -307,6 +305,8 @@ async def time_travel(
                 )
             )
         else:
+            from .streaming import inspect_thread_state
+
             state = await inspect_thread_state(
                 runtime,
                 body.thread_id,
@@ -328,23 +328,24 @@ async def time_travel(
         )
     except FileExistsError as exc:
         raise _conflict(str(exc)) from exc
-    stream = (
-        stream_replay_time_travel(
+    if is_replay_session:
+        stream = stream_replay_time_travel(
             runtime,
             incident_id,
             body.thread_id,
             branch_id,
             body,
         )
-        if is_replay_session
-        else stream_incident_time_travel(
+    else:
+        from .streaming import stream_incident_time_travel
+
+        stream = stream_incident_time_travel(
             runtime,
             incident_id,
             body.thread_id,
             branch_id,
             body,
         )
-    )
     return StreamingResponse(
         _release_after(
             stream,
@@ -375,6 +376,8 @@ async def branches(
         except LookupError as exc:
             raise _not_found(str(exc)) from exc
         return BranchListResponse(thread_id=thread_id, branches=state.branches)
+    from .streaming import inspect_thread_state
+
     try:
         state = await inspect_thread_state(
             runtime,
@@ -407,6 +410,8 @@ async def thread_state(
             )
         except LookupError as exc:
             raise _not_found(str(exc)) from exc
+    from .streaming import inspect_thread_state
+
     try:
         return await inspect_thread_state(
             runtime,

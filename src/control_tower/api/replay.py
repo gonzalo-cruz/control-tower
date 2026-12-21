@@ -48,11 +48,10 @@ from control_tower.domain.models import (
 from control_tower.domain.sensitivity import SensitivityReport, analyze_sensitivity
 from control_tower.domain.solver import solve_pareto_frontier
 from control_tower.domain.verifier import ClauseEvidence
-from control_tower.evals.runner import (
-    build_force_majeure_evaluations,
-    build_incident_problem,
+from control_tower.graph.constraint_parser import (
+    AUTO_APPLY_CONFIDENCE,
+    constraint_parser_node,
 )
-from control_tower.graph.constraint_parser import constraint_parser_node
 from control_tower.graph.decision_engine import DeterministicDecisionEngine
 from control_tower.graph.nodes.dry_run_diff import (
     dry_run_diff_node,
@@ -127,6 +126,13 @@ _UPSTREAM_COUNT_NODES: frozenset[str] = frozenset(
     {"intake", "impact_sql_agent", "contracts_rag_agent", "evidence_join"}
 )
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
+_SolverFuture = Future[
+    tuple[
+        ParetoFrontierResult,
+        SensitivityReport | None,
+        SolutionPlan | None,
+    ]
+]
 
 
 class ReplayTraceError(RuntimeError):
@@ -943,9 +949,13 @@ def _rehydrate_baseline_state(
     state["fork_reason"] = None
     state["pdf_dir"] = str(runtime.pdf_dir.resolve())
     if not isinstance(state.get("base_solver_problem"), Mapping):
+        from control_tower.evals.runner import build_incident_problem
+
         problem = build_incident_problem(runtime.dataset, incident)
         state["base_solver_problem"] = problem.model_dump(mode="json")
     if not isinstance(state.get("force_majeure_evaluations"), list):
+        from control_tower.evals.runner import build_force_majeure_evaluations
+
         evaluations = build_force_majeure_evaluations(runtime.dataset, incident)
         state["force_majeure_evaluations"] = [
             item.model_dump(mode="json") for item in evaluations
@@ -1069,7 +1079,10 @@ class ReplayEngine:
         self._solver_lock = threading.Lock()
         # Serialize OR-Tools solves: concurrent SCIP instances contend and
         # roughly double each fork's latency instead of overlapping usefully.
-        self._compute_lock = threading.Lock()
+        # Interactive forks jump ahead of queued background Unlock pre-warm solves.
+        self._compute_cond = threading.Condition()
+        self._solver_busy = False
+        self._waiting_interactive = 0
         self._solver_cache: dict[
             str,
             Future[
@@ -1093,6 +1106,27 @@ class ReplayEngine:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def _acquire_compute(self, *, interactive: bool) -> None:
+        with self._compute_cond:
+            if interactive:
+                self._waiting_interactive += 1
+            try:
+                while self._solver_busy or (
+                    not interactive and self._waiting_interactive > 0
+                ):
+                    self._compute_cond.wait()
+                self._solver_busy = True
+            finally:
+                if interactive:
+                    self._waiting_interactive -= 1
+                    if self._solver_busy:
+                        self._compute_cond.notify_all()
+
+    def _release_compute(self) -> None:
+        with self._compute_cond:
+            self._solver_busy = False
+            self._compute_cond.notify_all()
+
     def _solve_into_future(
         self,
         key: str,
@@ -1104,10 +1138,15 @@ class ReplayEngine:
             ]
         ],
         problem: SolverProblem,
+        *,
+        interactive: bool,
     ) -> None:
         try:
-            with self._compute_lock:
+            self._acquire_compute(interactive=interactive)
+            try:
                 result = _solve_frontier_and_sensitivity(problem)
+            finally:
+                self._release_compute()
         except Exception as exc:
             with self._solver_lock:
                 if self._solver_cache.get(key) is future:
@@ -1168,6 +1207,7 @@ class ReplayEngine:
                 thread = threading.Thread(
                     target=self._solve_into_future,
                     args=(key, future, problem),
+                    kwargs={"interactive": True},
                     name="replay-solver",
                     daemon=True,
                 )
@@ -1179,8 +1219,9 @@ class ReplayEngine:
         self,
         base_problem: SolverProblem,
         unlock_moves: Sequence[Mapping[str, Any]],
-    ) -> None:
-        """Pre-warm live counterfactual solves for recorded Unlock Moves."""
+    ) -> list[_SolverFuture]:
+        """Start background live solves for recorded Unlock Moves."""
+        futures: list[_SolverFuture] = []
         for raw in unlock_moves:
             if not isinstance(raw, Mapping):
                 continue
@@ -1196,26 +1237,25 @@ class ReplayEngine:
                 )
                 key = self._solver_key(effective)
                 with self._solver_lock:
-                    if self._touch_solver_entry_locked(key) is not None:
+                    existing = self._touch_solver_entry_locked(key)
+                    if existing is not None:
+                        futures.append(existing)
                         continue
-                    future: Future[
-                        tuple[
-                            ParetoFrontierResult,
-                            SensitivityReport | None,
-                            SolutionPlan | None,
-                        ]
-                    ] = Future()
+                    future: _SolverFuture = Future()
                     self._solver_cache[key] = future
                     self._prune_solver_cache_locked(protect=key)
                     thread = threading.Thread(
                         target=self._solve_into_future,
                         args=(key, future, effective),
+                        kwargs={"interactive": False},
                         name="replay-warm-solver",
                         daemon=True,
                     )
+                    futures.append(future)
                     thread.start()
             except Exception as exc:  # pragma: no cover - defensive warmup
                 logger.debug("Skipping replay unlock warmup: %s", exc)
+        return futures
 
     def get_trace(
         self,
@@ -1304,6 +1344,7 @@ class ReplayEngine:
             self._sessions[thread_id] = session
             self._prune_sessions_locked(protect=thread_id)
         raw_base = anchor.get("base_solver_problem")
+        warm_futures: list[_SolverFuture] = []
         if isinstance(raw_base, Mapping):
             try:
                 base_problem = SolverProblem.model_validate(raw_base)
@@ -1317,10 +1358,15 @@ class ReplayEngine:
                             item for item in pool if isinstance(item, Mapping)
                         )
                 if warm_moves:
-                    self.warm_unlock_variants(base_problem, warm_moves)
+                    warm_futures = self.warm_unlock_variants(base_problem, warm_moves)
             except Exception as exc:  # pragma: no cover - defensive warmup
                 logger.debug("Replay baseline warmup skipped: %s", exc)
         events = _baseline_events(trace, factory, branch, incident_id)
+        for future in warm_futures:
+            try:
+                future.result()
+            except Exception as exc:  # pragma: no cover - defensive warmup
+                logger.debug("Replay baseline warmup solve failed: %s", exc)
         return session, events
 
     def get_session(self, thread_id: str) -> ReplaySession:
@@ -1630,7 +1676,7 @@ class ReplayEngine:
         parser_updates = constraint_parser_node(
             state,
             engine=deterministic,
-            confidence_threshold=runtime.graph_dependencies().confidence_threshold,
+            confidence_threshold=AUTO_APPLY_CONFIDENCE,
         )
         state.update(parser_updates)
         state.update(
@@ -1659,6 +1705,8 @@ class ReplayEngine:
         events.append(NodeStartedEvent(**factory.base(), node="optimizer"))
         raw_base = state.get("base_solver_problem")
         if not isinstance(raw_base, Mapping):
+            from control_tower.evals.runner import build_incident_problem
+
             incident = runtime.get_incident(session.incident_id)
             raw_base = build_incident_problem(runtime.dataset, incident).model_dump(
                 mode="json"
