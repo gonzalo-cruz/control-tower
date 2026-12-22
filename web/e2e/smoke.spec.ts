@@ -4,14 +4,17 @@ import {
   ablationFixture,
   baselineRunSseBody,
   chaosFixture,
+  copilotAnswerFixture,
   deltaDiffFixture,
   feedsFixture,
   healthFixture,
   lakehouseHealthFixture,
   medallionFixture,
   networkTelemetryFixture,
+  nodeAuditFixture,
   quarantineRecordsFixture,
   riskEnvelopeSseBody,
+  simEventsSseBody,
   watchdogApproveSseBody,
   watchdogRecommendationsFixture,
   whatIfFixture,
@@ -55,6 +58,30 @@ async function mockApi(page: Page): Promise<void> {
         status: 200,
         contentType: "text/event-stream",
         body: riskEnvelopeSseBody,
+      });
+      return;
+    }
+    if (pathname === "/sim/events") {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: simEventsSseBody,
+      });
+      return;
+    }
+    if (pathname === "/copilot/ask") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(copilotAnswerFixture),
+      });
+      return;
+    }
+    if (pathname.startsWith("/incidents/INC-F1-01/audit/")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(nodeAuditFixture),
       });
       return;
     }
@@ -340,6 +367,130 @@ test("v2.0 surfaces: Cost Meter HUD, Watchdog cards + map preview, async P50/P90
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toContain("post-mortem-INC-F1-01");
   await expect(page.getByTestId("post-mortem-receipt-banner")).toContainText("€0.00");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("v2.1 Theatre: Crisis Mode 1-click + POST /sim/events scrubber + 0.5x/1x/2x + 2x2 Compare + Narrator/Audit + Read-Only Copilot + 60fps @ 1440px", async ({
+  page,
+}) => {
+  const pageErrors = collectPageErrors(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await mockApi(page);
+  await page.goto("/?fallback=1");
+
+  // 1. Modo Crisis 1-click calls POST /sim/events and paints 10 markers on T+0..T+72h
+  await page.getByTestId("crisis-mode-btn").click();
+  await expect(page.getByTestId("crisis-mode-btn")).toContainText("10 ev");
+  await expect(page.getByTestId("sim-event-marker-1")).toBeVisible();
+  await expect(page.getByTestId("sim-event-marker-10")).toBeVisible();
+
+  // 2. Speed selector 0.5x / 1x / 2x and Auto-pause toggle on 72h scrubber
+  await page.getByTestId("scrubber-speed-0.5").click();
+  await expect(page.getByTestId("scrubber-speed-0.5")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByTestId("scrubber-speed-2").click();
+  await expect(page.getByTestId("scrubber-speed-2")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("scrubber-autopause-toggle")).toContainText(
+    "Auto-pause ON",
+  );
+
+  // 3. Crossing/selecting an event marker triggers live alert + auto-opens Recommendation Card
+  await page.getByTestId("sim-event-marker-1").click();
+  await expect(page.getByTestId("sim-event-live-alert")).toContainText("EVENT #1");
+  await expect(page.locator("#watchdog-recommendations-tray")).toContainText(
+    "Approve & Fork",
+  );
+
+  // 4. Seed copy + Permalink + 2x2 Ghost-vs-Fork compare modal
+  await page.getByTestId("crisis-copy-seed-btn").click();
+  await expect(page.getByTestId("crisis-copy-seed-btn")).toHaveText("Copied");
+  await page.getByTestId("crisis-copy-permalink-btn").click();
+  await expect(page).toHaveURL(/crisis=1/);
+  await expect(page).toHaveURL(/seed=202701/);
+
+  await page.getByTestId("compare-2x2-toggle-btn").click();
+  const compareModal = page.getByTestId("compare-2x2-modal");
+  await expect(compareModal).toBeVisible();
+  await expect(page.getByTestId("compare-2x2-quadrant-no_action")).toBeVisible();
+  await expect(page.getByTestId("compare-2x2-quadrant-v1")).toBeVisible();
+  await expect(page.getByTestId("compare-2x2-quadrant-fork-1")).toBeVisible();
+  await expect(page.getByTestId("compare-2x2-quadrant-fork-2")).toBeVisible();
+  await compareModal.getByRole("button", { name: /Close/ }).click();
+  await expect(compareModal).toHaveCount(0);
+
+  // 5. Role/Subgraph Narrator & Per-Node Replay Audit Inspector in Graph tab
+  await page.getByRole("button", { name: "Inject", exact: true }).click();
+  await page.getByTestId("graph-subview-narrator").click();
+  await expect(page.getByTestId("role-subgraph-narrator")).toContainText(
+    "SG-1 · Evidence",
+  );
+  await expect(page.getByTestId("role-subgraph-narrator")).toContainText(
+    "Operations Optimizer",
+  );
+  await page.getByTestId("graph-subview-audit").click();
+  await expect(page.getByTestId("node-replay-audit-inspector")).toContainText(
+    "optimizer",
+  );
+  await page
+    .getByTestId("node-replay-audit-inspector")
+    .getByRole("button", { name: /optimizer/i })
+    .click();
+  await expect(page.getByTestId("node-replay-audit-detail")).toContainText(
+    "Prompt SHA-256",
+  );
+
+  // 6. Read-only Ops Copilot tab
+  await page.getByRole("tab", { name: /Copilot/ }).click();
+  await expect(page.getByTestId("copilot-readonly-badge")).toContainText(
+    "READ-ONLY",
+  );
+  await page
+    .getByTestId("copilot-question-input")
+    .fill("List active contract contradictions and verified PDF clauses");
+  await page.getByTestId("copilot-ask-btn").click();
+  await expect(page.getByTestId("copilot-answer-card")).toContainText(
+    "Clause 11.3",
+  );
+  await expect(page.getByTestId("copilot-answer-card")).toContainText(
+    "VERIFIED BBOX",
+  );
+
+  // 7. 60 fps frame-pacing verification at 1440x900 under active playback
+  const frameStats = await page.evaluate(
+    () =>
+      new Promise<{ frames: number; elapsedMs: number; fps: number }>((resolve) => {
+        const start = performance.now();
+        let frames = 0;
+        const step = (now: number) => {
+          frames += 1;
+          if (now - start >= 500) {
+            const elapsedMs = now - start;
+            resolve({
+              frames,
+              elapsedMs,
+              fps: Math.round((frames * 1000) / elapsedMs),
+            });
+            return;
+          }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      }),
+  );
+  expect(frameStats.fps).toBeGreaterThanOrEqual(55);
+
+  // 8. Demo Reset cleanly restores pristine baseline
+  await page.getByTestId("demo-reset-btn").click();
+  await expect(page.getByTestId("crisis-mode-btn")).toContainText(
+    "Crisis Mode · 1-Click",
+  );
+  await expect(page.getByTestId("scrubber-time-readout")).toHaveText("T+0h");
 
   expect(pageErrors).toEqual([]);
 });

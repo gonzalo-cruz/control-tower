@@ -5,18 +5,24 @@ import type {
   ChaosReportResponse,
   ContractPageMetadataApi,
   ControlTowerSseEvent,
+  CopilotAnswerResponse,
+  CopilotAskRequestBody,
   HitlPayloadApiResponse,
   HitlResumeRequestBody,
   FeedFreshnessReportResponse,
   LakehouseDeltaDiffResponse,
   LakehouseHealthResponse,
   NetworkTelemetryResponse,
+  NodeAuditResponse,
   MedallionFlowResponse,
   PostMortemDownloadReceipt,
   QuarantineRecordsResponse,
   RiskEnvelopeFrame,
   RiskScenarioFrame,
   ScenarioId,
+  SimEventBatchSummary,
+  SimEventsRequestBody,
+  StochasticEvent,
   StructuredUnlockActionPayload,
   ThreadStateApiResponse,
   WatchdogDecisionResult,
@@ -723,4 +729,150 @@ export async function downloadPostMortemPdf(params: {
       sizeBytes: blob.size,
     },
   };
+}
+
+/* --- v2.1 API Clients: POST /sim/events SSE, Ops Copilot read-only & Node Audit Replay --- */
+
+export function openSimEventsStream(params: {
+  request?: SimEventsRequestBody;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+  onEvent: (event: StochasticEvent) => void;
+  onCompleted: (summary: SimEventBatchSummary) => void;
+  onError?: (error: Error) => void;
+}): { cancel: () => void; done: Promise<void> } {
+  const controller = new AbortController();
+  const abortFromExternal = () => controller.abort();
+  if (params.signal) {
+    if (params.signal.aborted) {
+      controller.abort();
+    } else {
+      params.signal.addEventListener("abort", abortFromExternal, { once: true });
+    }
+  }
+
+  const body: SimEventsRequestBody = {
+    seed: params.request?.seed ?? 202701,
+    scenario: params.request?.scenario ?? "iberia-baseline",
+    event_rate: params.request?.event_rate ?? 1.0,
+    horizon_hours: Math.min(72, Math.max(1, params.request?.horizon_hours ?? 72)),
+    persist: params.request?.persist ?? false,
+  };
+
+  const run = async (): Promise<void> => {
+    try {
+      const headers: Record<string, string> = {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+      };
+      if (params.adminApiKey) {
+        headers["X-Admin-Key"] = params.adminApiKey;
+      }
+      const response = await fetch(`${getApiBaseUrl()}/sim/events`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => response.statusText);
+        throw new ApiClientError(response.status, detail || response.statusText);
+      }
+      if (!response.body) {
+        throw new Error("Simulation events SSE stream body unavailable.");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      const dispatchFrame = (rawBlock: string) => {
+        const frame = parseSseFrame(rawBlock);
+        if (!frame || !frame.data.trim()) {
+          return;
+        }
+        const parsed = JSON.parse(frame.data) as unknown;
+        if (frame.eventName === "sim_event") {
+          params.onEvent(parsed as StochasticEvent);
+        } else if (frame.eventName === "sim_completed") {
+          params.onCompleted(parsed as SimEventBatchSummary);
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          dispatchFrame(block);
+        }
+      }
+      if (buffer.trim()) {
+        dispatchFrame(buffer);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        return;
+      }
+      params.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  const done = run().finally(() => {
+    params.signal?.removeEventListener("abort", abortFromExternal);
+  });
+
+  return {
+    cancel: () => controller.abort(),
+    done,
+  };
+}
+
+export function postCopilotAsk(params: {
+  body: CopilotAskRequestBody;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+}): Promise<CopilotAnswerResponse> {
+  return fetchJson<CopilotAnswerResponse>("/copilot/ask", {
+    method: "POST",
+    body: params.body,
+    adminApiKey: params.adminApiKey,
+    signal: params.signal,
+  });
+}
+
+export function fetchIncidentNodeAudit(params: {
+  incidentId: string;
+  threadId: string;
+  branchId?: string | null;
+  node?: string | null;
+  limit?: number;
+  adminApiKey?: string;
+  signal?: AbortSignal;
+}): Promise<NodeAuditResponse> {
+  const query = new URLSearchParams();
+  if (params.branchId) {
+    query.set("branch_id", params.branchId);
+  }
+  if (params.node) {
+    query.set("node", params.node);
+  }
+  if (params.limit !== undefined) {
+    query.set("limit", String(params.limit));
+  }
+  const suffix = query.toString();
+  return fetchJson<NodeAuditResponse>(
+    `/incidents/${encodeURIComponent(params.incidentId)}/audit/${encodeURIComponent(
+      params.threadId,
+    )}${suffix ? `?${suffix}` : ""}`,
+    {
+      adminApiKey: params.adminApiKey,
+      signal: params.signal,
+    },
+  );
 }

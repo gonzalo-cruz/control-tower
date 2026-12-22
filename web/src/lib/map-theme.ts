@@ -6,6 +6,8 @@ export interface IberianNodeFeature {
   role: "terminal" | "hub";
   lon: number;
   lat: number;
+  country: "ES" | "PT";
+  coastal: boolean;
 }
 
 export interface IberianCorridorFeature {
@@ -16,15 +18,29 @@ export interface IberianCorridorFeature {
   coordinates: [number, number][];
 }
 
+/**
+ * Canonical 18-hub ES+PT Iberian industrial digital twin (9 terminals + 9 hubs,
+ * matching V21-01 src/control_tower/synthetic/network.py).
+ */
 export const IBERIAN_NODES: readonly IberianNodeFeature[] = [
-  { id: "TERM-CAR", city: "Cartagena", role: "terminal", lon: -0.986, lat: 37.605 },
-  { id: "TERM-TAR", city: "Tarragona", role: "terminal", lon: 1.245, lat: 41.118 },
-  { id: "TERM-HUE", city: "Huelva", role: "terminal", lon: -6.944, lat: 37.261 },
-  { id: "TERM-PUE", city: "Puertollano", role: "terminal", lon: -4.107, lat: 38.687 },
-  { id: "TERM-BIL", city: "Bilbao", role: "terminal", lon: -2.935, lat: 43.263 },
-  { id: "HUB-MAD", city: "Madrid", role: "hub", lon: -3.561, lat: 40.423 },
-  { id: "HUB-VAL", city: "Valencia", role: "hub", lon: -0.228, lat: 39.654 },
-  { id: "HUB-ZAR", city: "Zaragoza", role: "hub", lon: -0.889, lat: 41.648 },
+  { id: "TERM-CAR", city: "Cartagena", role: "terminal", lon: -0.986, lat: 37.605, country: "ES", coastal: true },
+  { id: "TERM-TAR", city: "Tarragona", role: "terminal", lon: 1.245, lat: 41.118, country: "ES", coastal: true },
+  { id: "TERM-HUE", city: "Huelva", role: "terminal", lon: -6.944, lat: 37.261, country: "ES", coastal: true },
+  { id: "TERM-PUE", city: "Puertollano", role: "terminal", lon: -4.107, lat: 38.687, country: "ES", coastal: false },
+  { id: "TERM-BIL", city: "Bilbao", role: "terminal", lon: -2.935, lat: 43.263, country: "ES", coastal: true },
+  { id: "TERM-SIN", city: "Sines", role: "terminal", lon: -8.868, lat: 37.956, country: "PT", coastal: true },
+  { id: "TERM-POR", city: "Matosinhos", role: "terminal", lon: -8.690, lat: 41.185, country: "PT", coastal: true },
+  { id: "TERM-ALG", city: "Algeciras", role: "terminal", lon: -5.453, lat: 36.140, country: "ES", coastal: true },
+  { id: "TERM-GIJ", city: "Gijón", role: "terminal", lon: -5.661, lat: 43.535, country: "ES", coastal: true },
+  { id: "HUB-MAD", city: "Madrid", role: "hub", lon: -3.561, lat: 40.423, country: "ES", coastal: false },
+  { id: "HUB-VAL", city: "Valencia", role: "hub", lon: -0.228, lat: 39.654, country: "ES", coastal: true },
+  { id: "HUB-ZAR", city: "Zaragoza", role: "hub", lon: -0.889, lat: 41.648, country: "ES", coastal: false },
+  { id: "HUB-BAR", city: "Barcelona", role: "hub", lon: 2.170, lat: 41.387, country: "ES", coastal: true },
+  { id: "HUB-SEV", city: "Sevilla", role: "hub", lon: -5.984, lat: 37.389, country: "ES", coastal: false },
+  { id: "HUB-LIS", city: "Lisboa", role: "hub", lon: -9.139, lat: 38.722, country: "PT", coastal: true },
+  { id: "HUB-POR", city: "Porto", role: "hub", lon: -8.629, lat: 41.157, country: "PT", coastal: true },
+  { id: "HUB-VLL", city: "Valladolid", role: "hub", lon: -4.724, lat: 41.652, country: "ES", coastal: false },
+  { id: "HUB-BAD", city: "Badajoz", role: "hub", lon: -6.970, lat: 38.879, country: "ES", coastal: false },
 ] as const;
 
 const NODE_MAP = new Map<string, IberianNodeFeature>(
@@ -70,9 +86,19 @@ export const IBERIAN_CORRIDORS: readonly IberianCorridorFeature[] = [
   landArc("TERM-TAR", "HUB-ZAR", [0.22, 41.48]),
   landArc("TERM-BIL", "HUB-ZAR", [-1.92, 42.42]),
   landArc("HUB-ZAR", "HUB-MAD", [-2.25, 41.05]),
-  // Atlantic lifeline
+  // Atlantic lifeline & Portugal ES+PT corridors (V21-01)
   landArc("TERM-HUE", "HUB-MAD", [-5.42, 38.82]),
   landArc("TERM-HUE", "TERM-PUE", [-5.48, 37.98]),
+  landArc("TERM-HUE", "HUB-SEV", [-6.45, 37.32]),
+  landArc("TERM-ALG", "HUB-SEV", [-5.72, 36.78]),
+  landArc("TERM-SIN", "HUB-LIS", [-8.95, 38.35]),
+  landArc("HUB-LIS", "HUB-BAD", [-8.02, 38.85]),
+  landArc("HUB-BAD", "HUB-MAD", [-5.25, 39.68]),
+  landArc("HUB-LIS", "HUB-POR", [-8.78, 39.95]),
+  landArc("HUB-POR", "HUB-VLL", [-6.68, 41.45]),
+  landArc("TERM-GIJ", "HUB-VLL", [-5.18, 42.58]),
+  landArc("HUB-VLL", "HUB-MAD", [-4.15, 41.02]),
+  landArc("TERM-TAR", "HUB-BAR", [1.72, 41.26]),
   // Mediterranean SEA cabotage (offshore curved waypoints)
   {
     id: "TERM-CAR_HUB-VAL_SEA",
@@ -124,8 +150,8 @@ export const MAP_STYLE_URL =
   "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json";
 
 export const IBERIA_INITIAL_CAMERA = {
-  center: [-3.1, 39.75] as [number, number],
-  zoom: 5.75,
+  center: [-3.95, 39.75] as [number, number],
+  zoom: 5.55,
   pitch: 46,
   bearing: -5,
 } as const;
@@ -189,6 +215,24 @@ export const DECK_COLOR_TOKENS: Record<string, RgbaTuple> = {
   dgtBlanco: [148, 163, 184, 110],
   dgtPulseRing: [239, 68, 68, 160],
   dgtStroke: [8, 9, 11, 235],
+  seaLaneTrackCalm: [56, 189, 248, 72],
+  seaLaneTrackWarn: [245, 158, 11, 130],
+  seaLaneTrackStorm: [239, 68, 68, 165],
+  seaTripCalm: [56, 212, 248, 245],
+  seaTripWarn: [245, 178, 52, 245],
+  seaTripStorm: [239, 68, 68, 220],
+  portQueueNominal: [96, 188, 240, 200],
+  portQueueCongested: [245, 158, 11, 238],
+  portQueueCritical: [239, 68, 68, 248],
+  stormSwellFill: [245, 158, 11, 44],
+  stormSwellStroke: [245, 158, 11, 150],
+  stormCellFill: [239, 68, 68, 58],
+  stormCellStroke: [239, 68, 68, 195],
+  simEventSpotlight: [245, 158, 11, 240],
+  labelInk: [232, 236, 242, 235],
+  labelWarn: [251, 191, 36, 248],
+  labelCritical: [252, 165, 165, 250],
+  labelBg: [14, 16, 20, 215],
 };
 
 export interface SeaCabotageArcSpec {

@@ -10,6 +10,7 @@ import type {
   NetworkTelemetryResponse,
   ParetoPointSummary,
   ScenarioId,
+  StochasticEvent,
   StreamConnectionState,
 } from "@/types/control-tower";
 import { CtButton } from "@/components/ui/Primitives";
@@ -47,11 +48,19 @@ export interface IberianDeckOverlayProps {
   bannedNodeIds?: readonly string[];
   /** Live map impact preview driven by hovering a Watchdog Recommendation Card. */
   impactPreview?: MapImpactPreview | null;
+  /** Active Crisis Mode stochastic events near current scrubber bucket. */
+  activeSimEvents?: readonly StochasticEvent[];
+  /** Node currently spotlighted by a crossed Crisis Mode event. */
+  spotlightNodeId?: string | null;
 }
 
 const DEFAULT_VISIBILITY: DeckLayerVisibility = {
   trips: true,
-  arcs: true,
+  seaLanes: true,
+  portQueues: true,
+  stormOverlay: true,
+  hubLabels: true,
+  arcs: false,
   columns: true,
   dgt: true,
   ghostDiff: true,
@@ -83,6 +92,8 @@ export function IberianDeckOverlay({
   v1BaselinePlan,
   bannedNodeIds,
   impactPreview = null,
+  activeSimEvents = [],
+  spotlightNodeId = null,
 }: IberianDeckOverlayProps) {
   const [visibility, setVisibility] = useState<DeckLayerVisibility>(DEFAULT_VISIBILITY);
   const [hoverInfo, setHoverInfo] = useState<DeckHoverInfo | null>(null);
@@ -98,6 +109,7 @@ export function IberianDeckOverlay({
   const visibilityRef = useRef<DeckLayerVisibility>(visibility);
   const reducedMotionRef = useRef<boolean>(reducedMotion);
   const timeRef = useRef<number>(36);
+  const fpsBadgeRef = useRef<HTMLSpanElement | null>(null);
 
   // Live subscription to OS / browser prefers-reduced-motion toggle
   useEffect(() => {
@@ -126,6 +138,8 @@ export function IberianDeckOverlay({
         v1BaselinePlan,
         bannedNodeIds,
         previewImpactNodeId: impactPreview?.entityId ?? null,
+        activeSimEvents,
+        spotlightNodeId,
       }),
     [
       telemetry,
@@ -140,6 +154,8 @@ export function IberianDeckOverlay({
       v1BaselinePlan,
       bannedNodeIds,
       impactPreview?.entityId,
+      activeSimEvents,
+      spotlightNodeId,
     ],
   );
 
@@ -234,7 +250,7 @@ export function IberianDeckOverlay({
       return;
     }
     const hideLand = Boolean(visibility.trips && (telemetry?.osrm_routes.length ?? 0) > 0);
-    const hideSea = Boolean(visibility.arcs);
+    const hideSea = Boolean(visibility.arcs || visibility.seaLanes);
     try {
       if (map.getLayer("ct-land-corridors")) {
         map.setLayoutProperty(
@@ -265,7 +281,7 @@ export function IberianDeckOverlay({
         // Ignore on unmount
       }
     };
-  }, [map, overlayReady, visibility.trips, visibility.arcs, telemetry]);
+  }, [map, overlayReady, visibility.trips, visibility.arcs, visibility.seaLanes, telemetry]);
 
   // Rebuild cached static layers & push immediate refresh when scene, visibility, or reduced-motion updates
   useEffect(() => {
@@ -306,6 +322,8 @@ export function IberianDeckOverlay({
 
     let rafId = 0;
     let lastTs = performance.now();
+    let fpsWindowStart = lastTs;
+    let fpsFrames = 0;
 
     const tick = (now: number) => {
       const overlay = overlayRef.current;
@@ -313,6 +331,16 @@ export function IberianDeckOverlay({
       const scene = sceneRef.current;
       const dtSec = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
+      fpsFrames += 1;
+      if (now - fpsWindowStart >= 1000) {
+        const measuredFps = Math.round((fpsFrames * 1000) / (now - fpsWindowStart));
+        if (fpsBadgeRef.current) {
+          fpsBadgeRef.current.textContent = `${measuredFps} fps`;
+          fpsBadgeRef.current.dataset.fps = String(measuredFps);
+        }
+        fpsFrames = 0;
+        fpsWindowStart = now;
+      }
 
       if (overlay && buildLayers && scene && !document.hidden) {
         timeRef.current =
@@ -359,9 +387,12 @@ export function IberianDeckOverlay({
       >
         {(
           [
-            { key: "trips", label: "Trips", count: telemetry?.osrm_routes.length ?? 0 },
-            { key: "arcs", label: "Arcs", count: preparedScene.stormFracturedCount },
+            { key: "trips", label: "Road", count: telemetry?.osrm_routes.length ?? 0 },
+            { key: "seaLanes", label: "Sea", count: preparedScene.seaLaneTracks.length },
+            { key: "portQueues", label: "Ports", count: preparedScene.portQueues.length },
+            { key: "stormOverlay", label: "Storm", count: preparedScene.stormCells.length },
             { key: "columns", label: "Stock", count: preparedScene.columns.length },
+            { key: "hubLabels", label: "TTB", count: preparedScene.hubLabels.length },
             { key: "dgt", label: "DGT", count: preparedScene.dgtPins.length },
             {
               key: "ghostDiff",
@@ -370,14 +401,14 @@ export function IberianDeckOverlay({
             },
           ] as const
         ).map((item, idx) => {
-          const active = visibility[item.key] !== false;
+          const active = Boolean(visibility[item.key]);
           return (
             <button
               key={item.key}
               type="button"
               aria-pressed={active}
               onClick={() => toggleLayer(item.key)}
-              className={`px-xs text-xs flex items-center gap-2xs transition-colors duration-micro ease-ct-out cursor-pointer ${
+              className={`px-[6px] text-[11px] flex items-center gap-[4px] transition-colors duration-micro ease-ct-out cursor-pointer ${
                 idx > 0 ? "border-l border-rule" : ""
               } ${
                 active
@@ -387,14 +418,16 @@ export function IberianDeckOverlay({
             >
               <span>{item.label}</span>
               <span
-                className={`ct-measure text-[11px] ${
-                  item.key === "arcs" && item.count > 0 && active
+                className={`ct-measure text-[10px] ${
+                  item.key === "stormOverlay" && item.count > 0 && active
                     ? "text-error"
-                    : item.key === "ghostDiff" && item.count > 0 && active
-                      ? "text-success"
-                      : active
-                        ? "text-accent-2"
-                        : "text-muted-2"
+                    : item.key === "portQueues" && item.count > 0 && active
+                      ? "text-warn"
+                      : item.key === "ghostDiff" && item.count > 0 && active
+                        ? "text-success"
+                        : active
+                          ? "text-accent-2"
+                          : "text-muted-2"
                 }`}
               >
                 {item.count}
@@ -402,6 +435,15 @@ export function IberianDeckOverlay({
             </button>
           );
         })}
+        <span
+          ref={fpsBadgeRef}
+          data-testid="theatre-fps-meter"
+          data-fps="60"
+          className="hidden xl:inline-flex items-center px-[6px] border-l border-rule bg-paper-3 ct-measure text-[10px] text-success whitespace-nowrap"
+          title="Live WebGL Deck.gl animation clock frame rate"
+        >
+          60 fps
+        </span>
       </div>
 
       {/* Counterfactual Spatial Diff legend strip (visible only when comparing Ghost v1 vs live fork-N) */}

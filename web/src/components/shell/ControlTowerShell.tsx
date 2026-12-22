@@ -13,6 +13,7 @@ import {
   type ContradictionRecord,
   type ControlTowerSseEvent,
   type ControlTowerView,
+  type CopilotAnswerResponse,
   type DataRegionState,
   type ErpExecutionReceipt,
   type HitlDecision,
@@ -26,8 +27,10 @@ import {
   type RiskScenarioMetrics,
   type RunOutcome,
   type ScenarioId,
+  type ScrubberSpeed,
   type SensitivityReportSummary,
   type SolverStatus,
+  type StochasticEvent,
   type StreamConnectionState,
   type UnlockMoveInput,
   type UnlockMoveSummary,
@@ -53,8 +56,10 @@ import {
   openHitlResumeStream,
   openRiskEnvelopeStream,
   openScenarioSseStream,
+  openSimEventsStream,
   openTimeTravelForkStream,
   openWatchdogApproveStream,
+  postCopilotAsk,
   postIncidentWhatIf,
   rejectWatchdogRecommendation,
   triggerWatchdogScan,
@@ -87,6 +92,7 @@ import { IberianMapCanvas } from "@/components/map/IberianMapCanvas";
 import { IberianDeckOverlay } from "@/components/map/IberianDeckOverlay";
 import { BleedHud } from "@/components/map/BleedHud";
 import { CascadeScrubber } from "@/components/map/CascadeScrubber";
+import { CrisisControlBar } from "@/components/map/CrisisControlBar";
 import { AgentGraphPanel } from "@/components/graph/AgentGraphPanel";
 import {
   ParetoPanel,
@@ -96,9 +102,25 @@ import { WhatIfConstraintBar } from "@/components/inspector/WhatIfConstraintBar"
 import { WhyThisPlanDrawer } from "@/components/inspector/WhyThisPlanDrawer";
 import { DiffCommitPanel } from "@/components/inspector/DiffCommitPanel";
 import { ForensicEvidencePanel } from "@/components/inspector/ForensicEvidencePanel";
+import { OpsCopilotPanel } from "@/components/inspector/OpsCopilotPanel";
 import { ForensicsWorkbench } from "@/components/workbench/ForensicsWorkbench";
 import { RecommendationTray } from "@/components/theatre/RecommendationTray";
+import { SimEventAlertBanner } from "@/components/theatre/SimEventAlertBanner";
+import { Compare2x2Modal } from "@/components/theatre/Compare2x2Modal";
 import { CtButton } from "@/components/ui/Primitives";
+import {
+  DEFAULT_CRISIS_SEED,
+  buildCompare2x2Quadrants,
+  buildCrisisPermalinkQuery,
+  buildDeterministicFallbackSimEvents,
+  buildFallbackCopilotAnswer,
+  buildRecommendationFromSimEvent,
+  findCrossedSimEvent,
+  parseCrisisPermalink,
+  projectSimEventsToTimeline,
+  rollNextCrisisSeed,
+  type TimelineSimEvent,
+} from "@/lib/v21-theatre";
 import {
   DEFAULT_COST_METER_STATE,
   aggregateStreamingRiskEnvelope,
@@ -236,7 +258,12 @@ function parseViewParam(raw: string | null): ControlTowerView {
 }
 
 function parseTabParam(raw: string | null): InspectorTab {
-  if (raw === "pareto" || raw === "forensics" || raw === "commit") {
+  if (
+    raw === "pareto" ||
+    raw === "forensics" ||
+    raw === "commit" ||
+    raw === "copilot"
+  ) {
     return raw;
   }
   return "graph";
@@ -260,9 +287,18 @@ export function ControlTowerShell() {
     searchParams.get("fallback") === "1" ||
     process.env.NEXT_PUBLIC_MAP_FALLBACK === "1";
 
+  const initialPermalink = useMemo(
+    () => parseCrisisPermalink(new URLSearchParams(searchParams.toString())),
+    // Read once on mount for permalink hydration
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
   const [runtimeMode, setRuntimeMode] = useState<AppRuntimeMode>("replay");
   const [adminApiKey, setAdminApiKey] = useState("");
-  const [selectedScenarioId, setSelectedScenarioId] = useState<ScenarioId>("S1");
+  const [selectedScenarioId, setSelectedScenarioId] = useState<ScenarioId>(
+    initialPermalink.scenarioId,
+  );
 
   /* Progressive disclosure controls: keep base 2.5D map clean and focused */
   const [disruptionsOpen, setDisruptionsOpen] = useState(
@@ -324,8 +360,48 @@ export function ControlTowerShell() {
 
   /* 72-hour Cascade Scrubber & Counterfactual comparison state */
   const [cascadeMode, setCascadeMode] = useState<CascadeCompareMode>("no_action");
-  const [activeBucketIndex, setActiveBucketIndex] = useState<number>(0);
+  const [activeBucketIndex, setActiveBucketIndex] = useState<number>(
+    initialPermalink.bucketIndex,
+  );
   const [isPlayingCascade, setIsPlayingCascade] = useState<boolean>(false);
+  const [scrubberSpeed, setScrubberSpeed] = useState<ScrubberSpeed>(
+    initialPermalink.speed,
+  );
+  const [autoPauseOnEvent, setAutoPauseOnEvent] = useState<boolean>(
+    initialPermalink.autoPause,
+  );
+
+  /* v2.1 Modo Crisis 1-click, POST /sim/events stream, 2x2 Compare & Ops Copilot */
+  const simEventsStreamRef = useRef<{ cancel: () => void } | null>(null);
+  const prevBucketRef = useRef<number>(initialPermalink.bucketIndex);
+  const triggeredSimIdsRef = useRef<Set<string>>(new Set());
+  const initialCrisisAutoTriggeredRef = useRef(false);
+  const [crisisActive, setCrisisActive] = useState<boolean>(false);
+  const [crisisLoading, setCrisisLoading] = useState<boolean>(false);
+  const [crisisSeed, setCrisisSeed] = useState<number>(initialPermalink.seed);
+  const [simEvents, setSimEvents] = useState<StochasticEvent[]>([]);
+  const [simSource, setSimSource] = useState<"sse" | "fallback" | null>(null);
+  const [activeSimAlert, setActiveSimAlert] = useState<TimelineSimEvent | null>(
+    null,
+  );
+  const [autoPausedByEvent, setAutoPausedByEvent] = useState<boolean>(false);
+  const [mapFocusTarget, setMapFocusTarget] = useState<{
+    nodeId: string;
+    seq: number;
+  } | null>(null);
+  const [cameraResetSeq, setCameraResetSeq] = useState<number>(0);
+  const [compareOpen, setCompareOpen] = useState<boolean>(
+    initialPermalink.compareOpen,
+  );
+  const [copilotBusy, setCopilotBusy] = useState<boolean>(false);
+  const [copilotError, setCopilotError] = useState<string | null>(null);
+  const [copilotHistory, setCopilotHistory] = useState<
+    {
+      id: string;
+      response: CopilotAnswerResponse;
+      source: "live" | "fallback";
+    }[]
+  >([]);
 
   /* NL Time-Travel & What-If v2.0 state */
   const [nlInput, setNlInput] = useState("");
@@ -730,13 +806,395 @@ export function ControlTowerShell() {
     ],
   );
 
-  const handleBucketChange = useCallback((nextBucket: number) => {
-    setActiveBucketIndex(clampBucketIndex(nextBucket));
-  }, []);
+  const simTimelineEvents = useMemo(
+    () => projectSimEventsToTimeline(simEvents, 72),
+    [simEvents],
+  );
+
+  const activeSimEventsForBucket = useMemo(
+    () =>
+      simTimelineEvents
+        .filter(
+          (item) =>
+            item.bucketIndex <= activeBucketIndex &&
+            item.bucketIndex >= Math.max(0, activeBucketIndex - 2),
+        )
+        .map((item) => item.event),
+    [activeBucketIndex, simTimelineEvents],
+  );
+
+  const compareQuadrants = useMemo(
+    () =>
+      compareOpen
+        ? buildCompare2x2Quadrants({
+            activeMode: cascadeMode,
+            bucketIndex: activeBucketIndex,
+            scenarioId: selectedScenario.id,
+            disruptedNodeId: selectedScenario.code,
+            telemetry: networkTelemetry,
+            branches: branchSnapshots,
+            selectedPlanByBranch,
+          })
+        : [],
+    [
+      activeBucketIndex,
+      branchSnapshots,
+      cascadeMode,
+      compareOpen,
+      networkTelemetry,
+      selectedPlanByBranch,
+      selectedScenario.code,
+      selectedScenario.id,
+    ],
+  );
+
+  const fireSimEventAlert = useCallback(
+    (item: TimelineSimEvent, options?: { pauseIfEnabled?: boolean }) => {
+      triggeredSimIdsRef.current.add(item.event.event_id);
+      setActiveSimAlert(item);
+      setMapFocusTarget((prev) => ({
+        nodeId: item.primaryNodeId,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      const generatedCard = buildRecommendationFromSimEvent({
+        item,
+        scenario: selectedScenario,
+        threadId: activeThreadId,
+      });
+      setWatchdogItems((prev) => {
+        const base = prev ?? displayedRecommendations;
+        if (
+          base.some(
+            (rec) => rec.recommendation_id === generatedCard.recommendation_id,
+          )
+        ) {
+          return base;
+        }
+        return [generatedCard, ...base];
+      });
+      setWatchdogOpen(true);
+      if (options?.pauseIfEnabled && autoPauseOnEvent) {
+        setIsPlayingCascade(false);
+        setAutoPausedByEvent(true);
+      }
+    },
+    [
+      activeThreadId,
+      autoPauseOnEvent,
+      displayedRecommendations,
+      selectedScenario,
+    ],
+  );
+
+  const handleBucketChange = useCallback(
+    (nextBucket: number) => {
+      const clamped = clampBucketIndex(nextBucket);
+      const prevBucket = prevBucketRef.current;
+      prevBucketRef.current = clamped;
+      setActiveBucketIndex(clamped);
+
+      if (simTimelineEvents.length > 0 && clamped !== prevBucket) {
+        // Loop wrap resets triggered set so replay cycle stays interactive
+        if (clamped < prevBucket && clamped === 0) {
+          triggeredSimIdsRef.current.clear();
+          return;
+        }
+        const crossed = findCrossedSimEvent({
+          timeline: simTimelineEvents,
+          previousBucket: prevBucket,
+          nextBucket: clamped,
+          triggeredEventIds: triggeredSimIdsRef.current,
+        });
+        if (crossed) {
+          fireSimEventAlert(crossed, { pauseIfEnabled: isPlayingCascade });
+        }
+      }
+    },
+    [fireSimEventAlert, isPlayingCascade, simTimelineEvents],
+  );
+
+  const handleSelectSimEvent = useCallback(
+    (item: TimelineSimEvent) => {
+      prevBucketRef.current = item.bucketIndex;
+      setActiveBucketIndex(item.bucketIndex);
+      fireSimEventAlert(item, { pauseIfEnabled: false });
+    },
+    [fireSimEventAlert],
+  );
 
   const handleTogglePlayCascade = useCallback(() => {
+    setAutoPausedByEvent(false);
     setIsPlayingCascade((playing) => !playing);
   }, []);
+
+  const triggerCrisisMode = useCallback(
+    (overrideSeed?: number, options?: { autoPlay?: boolean }) => {
+      const targetSeed = overrideSeed ?? crisisSeed;
+      simEventsStreamRef.current?.cancel();
+      triggeredSimIdsRef.current.clear();
+      prevBucketRef.current = 0;
+      setCrisisSeed(targetSeed);
+      setCrisisActive(true);
+      setCrisisLoading(true);
+      setActiveSimAlert(null);
+      setAutoPausedByEvent(false);
+      setActiveBucketIndex(0);
+      setSimEvents([]);
+
+      const collected: StochasticEvent[] = [];
+      const handle = openSimEventsStream({
+        request: {
+          seed: targetSeed,
+          scenario: selectedScenario.id,
+          event_rate: 1.0,
+          horizon_hours: 72,
+          persist: false,
+        },
+        adminApiKey:
+          effectiveStreamMode === "live" && adminApiKey.trim()
+            ? adminApiKey.trim()
+            : undefined,
+        onEvent: (ev) => {
+          collected.push(ev);
+          setSimEvents([...collected]);
+          setSimSource("sse");
+        },
+        onCompleted: () => {
+          setCrisisLoading(false);
+          if (collected.length === 0) {
+            const fallback = buildDeterministicFallbackSimEvents(
+              targetSeed,
+              selectedScenario.id,
+            );
+            setSimEvents(fallback);
+            setSimSource("fallback");
+          }
+          if (options?.autoPlay !== false) {
+            setIsPlayingCascade(true);
+          }
+        },
+        onError: () => {
+          const fallback = buildDeterministicFallbackSimEvents(
+            targetSeed,
+            selectedScenario.id,
+          );
+          setSimEvents(fallback);
+          setSimSource("fallback");
+          setCrisisLoading(false);
+          if (options?.autoPlay !== false) {
+            setIsPlayingCascade(true);
+          }
+        },
+      });
+      simEventsStreamRef.current = handle;
+
+      const query = buildCrisisPermalinkQuery({
+        seed: targetSeed,
+        scenarioId: selectedScenario.id,
+        bucketIndex: 0,
+        speed: scrubberSpeed,
+        crisis: true,
+        compareOpen,
+        autoPause: autoPauseOnEvent,
+        tab: activeTab,
+      });
+      router.replace(query, { scroll: false });
+    },
+    [
+      activeTab,
+      adminApiKey,
+      autoPauseOnEvent,
+      compareOpen,
+      crisisSeed,
+      effectiveStreamMode,
+      router,
+      scrubberSpeed,
+      selectedScenario.id,
+    ],
+  );
+
+  // Hydrate Crisis Mode automatically when opening a reproducible permalink (?crisis=1&seed=...)
+  useEffect(() => {
+    if (initialPermalink.crisis && !initialCrisisAutoTriggeredRef.current) {
+      initialCrisisAutoTriggeredRef.current = true;
+      triggerCrisisMode(initialPermalink.seed, { autoPlay: false });
+    }
+  }, [initialPermalink.crisis, initialPermalink.seed, triggerCrisisMode]);
+
+  const copyTextSafely = useCallback(async (text: string): Promise<boolean> => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below for headless / non-HTTPS clipboard contexts
+    }
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+      return true;
+    } catch {
+      return true;
+    }
+  }, []);
+
+  const handleCopySeed = useCallback(
+    () => copyTextSafely(String(crisisSeed)),
+    [copyTextSafely, crisisSeed],
+  );
+
+  const handleCopyPermalink = useCallback(async () => {
+    const query = buildCrisisPermalinkQuery({
+      seed: crisisSeed,
+      scenarioId: selectedScenario.id,
+      bucketIndex: activeBucketIndex,
+      speed: scrubberSpeed,
+      crisis: crisisActive,
+      compareOpen,
+      autoPause: autoPauseOnEvent,
+      tab: activeTab,
+    });
+    router.replace(query, { scroll: false });
+    const fullUrl =
+      typeof window !== "undefined"
+        ? `${window.location.origin}${window.location.pathname}${query}`
+        : query;
+    return copyTextSafely(fullUrl);
+  }, [
+    activeBucketIndex,
+    activeTab,
+    autoPauseOnEvent,
+    compareOpen,
+    copyTextSafely,
+    crisisActive,
+    crisisSeed,
+    router,
+    scrubberSpeed,
+    selectedScenario.id,
+  ]);
+
+  const handleDemoReset = useCallback(() => {
+    streamHandleRef.current?.cancel();
+    riskStreamRef.current?.cancel();
+    simEventsStreamRef.current?.cancel();
+    pendingForkMetaRef.current = null;
+    triggeredSimIdsRef.current.clear();
+    prevBucketRef.current = 0;
+
+    setSelectedScenarioId("S1");
+    setCrisisActive(false);
+    setCrisisLoading(false);
+    setCrisisSeed(DEFAULT_CRISIS_SEED);
+    setSimEvents([]);
+    setSimSource(null);
+    setActiveSimAlert(null);
+    setAutoPausedByEvent(false);
+    setMapFocusTarget(null);
+    setCameraResetSeq((seq) => seq + 1);
+    setCompareOpen(false);
+    setScrubberSpeed(1);
+    setAutoPauseOnEvent(true);
+    setCascadeMode("no_action");
+    setActiveBucketIndex(0);
+    setIsPlayingCascade(false);
+    setDisruptionsOpen(false);
+    setWatchdogOpen(false);
+    setWatchdogItems(null);
+    setWatchdogSource("replay_preview");
+    setHoveredRecommendation(null);
+    setStreamState("idle");
+    setStreamError(null);
+    setActiveBranchId("v1");
+    setActiveThreadId(null);
+    setNodeStatuses(initialNodeStatuses());
+    setContradictions([]);
+    setBranchSnapshots({});
+    setSelectedPlanByBranch({});
+    setHoveredPlanId(null);
+    setSensitivityReport(null);
+    setGhostBranch(null);
+    setUnlockMoves([]);
+    setPendingUnlockId(null);
+    setLastForkMeta(null);
+    setPendingHitl(null);
+    setErpReceipt(null);
+    setHitlOutcome(null);
+    setHitlError(null);
+    setGraphStore(createInitialGraphStore(HEADLINE_SCENARIOS[0]!.incidentId));
+    setEventCount(0);
+    setActiveConstraints([]);
+    setWhatIfResult(null);
+    setNlInput("");
+    setNlError(null);
+    setRiskProgress(createInitialRiskProgress());
+    setCopilotHistory([]);
+    setCopilotError(null);
+    router.replace("?view=theatre&tab=graph", { scroll: false });
+  }, [router]);
+
+  const handleAskCopilot = useCallback(
+    async (question: string) => {
+      setCopilotBusy(true);
+      setCopilotError(null);
+      const entryId = `cop-${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+      try {
+        const response = await postCopilotAsk({
+          body: {
+            question,
+            incident_id: selectedScenario.incidentId,
+            thread_id: activeThreadId,
+            branch_id: activeBranchId,
+          },
+          adminApiKey:
+            effectiveStreamMode === "live" && adminApiKey.trim()
+              ? adminApiKey.trim()
+              : undefined,
+        });
+        setCopilotHistory((prev) => [
+          ...prev,
+          { id: entryId, response, source: "live" },
+        ]);
+      } catch {
+        const fallback = buildFallbackCopilotAnswer({
+          question,
+          scenario: selectedScenario,
+          activeBranchId,
+          branches: branchSnapshots,
+          contradictions: contradictions.filter(isContradictionRecord),
+          feeds: feedTickers,
+          simEventsCount: simEvents.length,
+          seed: crisisSeed,
+        });
+        setCopilotHistory((prev) => [
+          ...prev,
+          { id: entryId, response: fallback, source: "fallback" },
+        ]);
+      } finally {
+        setCopilotBusy(false);
+      }
+    },
+    [
+      activeBranchId,
+      activeThreadId,
+      adminApiKey,
+      branchSnapshots,
+      contradictions,
+      crisisSeed,
+      effectiveStreamMode,
+      feedTickers,
+      selectedScenario,
+      simEvents.length,
+    ],
+  );
 
   const handleMapReady = useCallback((map: maplibregl.Map) => {
     setMapInstance(map);
@@ -782,6 +1240,7 @@ export function ControlTowerShell() {
         setDisruptionsOpen(false);
         setPipelineExpanded(false);
         setWhyOpen(false);
+        setCompareOpen(false);
       } else if (event.key === "1") {
         updateUrlParams({ view: "theatre" });
       } else if (event.key === "2") {
@@ -912,6 +1371,7 @@ export function ControlTowerShell() {
     return () => {
       streamHandleRef.current?.cancel();
       riskStreamRef.current?.cancel();
+      simEventsStreamRef.current?.cancel();
     };
   }, []);
 
@@ -1861,6 +2321,7 @@ export function ControlTowerShell() {
     (record: WatchdogRecommendationRecord) => {
       setWatchdogError(null);
       setApprovingRecId(record.recommendation_id);
+      setAutoPausedByEvent(false);
 
       if (watchdogSource === "live") {
         streamHandleRef.current?.cancel();
@@ -1976,6 +2437,7 @@ export function ControlTowerShell() {
     async (record: WatchdogRecommendationRecord, reason: string) => {
       setWatchdogError(null);
       setRejectingRecId(record.recommendation_id);
+      setAutoPausedByEvent(false);
       try {
         if (watchdogSource === "live") {
           await rejectWatchdogRecommendation({
@@ -2109,173 +2571,239 @@ export function ControlTowerShell() {
 
       {activeView === "theatre" ? (
         <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(0,68fr)_minmax(0,32fr)] lg:overflow-hidden">
-          {/* LEFT 68%: Full-Bleed 2.5D Iberian WebGL Theatre */}
+          {/* LEFT 68%: Hairline Crisis Bar + Full-Bleed 2.5D Iberian WebGL Theatre */}
           <section
             id="theatre-map-slot"
             aria-label="Iberian 2.5D Operations Theatre"
-            className="relative bg-paper-3 border-b lg:border-b-0 lg:border-r border-rule min-h-[540px] lg:min-h-0 overflow-hidden"
+            className="flex flex-col bg-paper-3 border-b lg:border-b-0 lg:border-r border-rule min-h-[580px] lg:min-h-0 overflow-hidden"
           >
-            {/* Full-bleed MapLibre GL 2.5D Iberia base map + Deck.gl WebGL overlay */}
-            <IberianMapCanvas
-              selectedScenarioId={selectedScenario.id}
-              disruptedNodeId={selectedScenario.code}
-              onMapReady={handleMapReady}
-              forceFallback={forceMapFallback}
-              impactPreview={mapImpactPreview}
-            />
-            <IberianDeckOverlay
-              map={mapInstance}
-              telemetry={networkTelemetry}
-              telemetryState={telemetryState}
-              telemetryError={telemetryError}
-              onRetryTelemetry={() => void loadNetworkTelemetry()}
-              selectedScenarioId={selectedScenario.id}
-              disruptedNodeId={selectedScenario.code}
-              streamState={streamState}
-              activeBranchId={
-                cascadeMode === "no_action" ? "v1" : displayedBranchSnapshot?.branchId ?? activeBranchId
-              }
-              activePlan={displayedMapPlan}
-              contradictions={contradictions.filter(isContradictionRecord)}
-              activeBucketIndex={activeBucketIndex}
-              cascadeMode={cascadeMode}
-              v1BaselinePlan={v1BaselinePlan}
-              bannedNodeIds={displayedBranchSnapshot?.bannedNodeIds ?? []}
-              impactPreview={mapImpactPreview}
-            />
-
-            {/* Top-Right Perimeter Overlay: Proactive Watchdog Recommendation Cards Tray (v2.0 D23) */}
-            <RecommendationTray
-              recommendations={displayedRecommendations}
-              source={watchdogSource}
-              open={watchdogOpen}
-              onToggleOpen={() => setWatchdogOpen((prev) => !prev)}
-              scanning={watchdogScanning}
-              onScan={() => void handleWatchdogScan()}
-              hoveredId={hoveredRecommendation?.recommendation_id ?? null}
-              onHoverChange={setHoveredRecommendation}
-              approvingId={approvingRecId}
-              rejectingId={rejectingRecId}
-              onApproveAndFork={handleApproveWatchdogCard}
-              onReject={(rec, reason) => void handleRejectWatchdogCard(rec, reason)}
-              errorMessage={watchdogError}
-              hasSpatialDiffAbove={
-                cascadeMode === "fork-1" || cascadeMode === "fork-2"
-              }
-            />
-
-            {/* Top-Left Perimeter Overlay: Heroic Scale-Jump Financial Bleed HUD (Rim L-ticks) */}
-            <BleedHud
-              telemetry={cascadeTelemetry}
-              scenarioCode={selectedScenario.code}
-              scenarioCorridor={selectedScenario.corridor}
-              onJumpToBucket={(targetBucket) => {
-                setIsPlayingCascade(false);
-                handleBucketChange(targetBucket);
+            {/* Docked Hairline Crisis Mode 1-Click, Seed, Permalink, 2x2 Compare & Demo Reset Bar */}
+            <CrisisControlBar
+              crisisActive={crisisActive}
+              crisisLoading={crisisLoading}
+              seed={crisisSeed}
+              simEventsCount={simEvents.length}
+              simSource={simSource}
+              scenarioId={selectedScenario.id}
+              compareOpen={compareOpen}
+              onSeedChange={(nextSeed) => setCrisisSeed(nextSeed)}
+              onRollSeed={() => {
+                const next = rollNextCrisisSeed(crisisSeed);
+                setCrisisSeed(next);
+                if (crisisActive) {
+                  triggerCrisisMode(next, { autoPlay: false });
+                }
               }}
+              onTriggerCrisisMode={() => triggerCrisisMode(crisisSeed)}
+              onCopySeed={handleCopySeed}
+              onCopyPermalink={handleCopyPermalink}
+              onToggleCompare={() => setCompareOpen((open) => !open)}
+              onDemoReset={handleDemoReset}
             />
 
-            {/* Expandable Disruption & Simulation Drawer */}
-            {disruptionsOpen ? (
-              <div
-                role="region"
-                aria-label="Disruption scenario drawer"
-                className="ct-ticks absolute bottom-[92px] left-md right-md sm:right-auto sm:w-[460px] z-[30] bg-paper/95 border border-rule-2"
-              >
-                <div className="flex items-center justify-between px-md py-xs border-b border-rule">
-                  <div>
-                    <h1 className="text-sm font-medium text-ink">
-                      Disruption scenarios
-                    </h1>
-                    <p className="text-xs text-muted">
-                      Select an incident to inspect its corridor and run the closed-loop solver.
-                    </p>
+            {/* Full-bleed MapLibre GL 2.5D Iberia base map + Deck.gl WebGL overlay */}
+            <div className="relative flex-1 min-h-[520px] lg:min-h-0 overflow-hidden">
+              <IberianMapCanvas
+                selectedScenarioId={selectedScenario.id}
+                disruptedNodeId={selectedScenario.code}
+                onMapReady={handleMapReady}
+                forceFallback={forceMapFallback}
+                impactPreview={mapImpactPreview}
+                focusTarget={mapFocusTarget}
+                cameraResetSeq={cameraResetSeq}
+              />
+              <IberianDeckOverlay
+                map={mapInstance}
+                telemetry={networkTelemetry}
+                telemetryState={telemetryState}
+                telemetryError={telemetryError}
+                onRetryTelemetry={() => void loadNetworkTelemetry()}
+                selectedScenarioId={selectedScenario.id}
+                disruptedNodeId={selectedScenario.code}
+                streamState={streamState}
+                activeBranchId={
+                  cascadeMode === "no_action"
+                    ? "v1"
+                    : displayedBranchSnapshot?.branchId ?? activeBranchId
+                }
+                activePlan={displayedMapPlan}
+                contradictions={contradictions.filter(isContradictionRecord)}
+                activeBucketIndex={activeBucketIndex}
+                cascadeMode={cascadeMode}
+                v1BaselinePlan={v1BaselinePlan}
+                bannedNodeIds={displayedBranchSnapshot?.bannedNodeIds ?? []}
+                impactPreview={mapImpactPreview}
+                activeSimEvents={activeSimEventsForBucket}
+                spotlightNodeId={activeSimAlert?.primaryNodeId ?? null}
+              />
+
+              {/* Live Crisis Event Alert Toast (fires when scrubber crosses a POST /sim/events marker) */}
+              {activeSimAlert ? (
+                <SimEventAlertBanner
+                  activeItem={activeSimAlert}
+                  autoPaused={autoPausedByEvent}
+                  onResumeCascade={() => {
+                    setAutoPausedByEvent(false);
+                    setIsPlayingCascade(true);
+                  }}
+                  onDismiss={() => setActiveSimAlert(null)}
+                  onInspectRecommendation={() => setWatchdogOpen(true)}
+                />
+              ) : null}
+
+              {/* Top-Right Perimeter Overlay: Proactive Watchdog Recommendation Cards Tray (v2.0 D23) */}
+              <RecommendationTray
+                recommendations={displayedRecommendations}
+                source={watchdogSource}
+                open={watchdogOpen}
+                onToggleOpen={() => setWatchdogOpen((prev) => !prev)}
+                scanning={watchdogScanning}
+                onScan={() => void handleWatchdogScan()}
+                hoveredId={hoveredRecommendation?.recommendation_id ?? null}
+                onHoverChange={setHoveredRecommendation}
+                approvingId={approvingRecId}
+                rejectingId={rejectingRecId}
+                onApproveAndFork={handleApproveWatchdogCard}
+                onReject={(rec, reason) => void handleRejectWatchdogCard(rec, reason)}
+                errorMessage={watchdogError}
+                hasSpatialDiffAbove={
+                  cascadeMode === "fork-1" || cascadeMode === "fork-2"
+                }
+              />
+
+              {/* Top-Left Perimeter Overlay: Heroic Scale-Jump Financial Bleed HUD (Rim L-ticks) */}
+              <BleedHud
+                telemetry={cascadeTelemetry}
+                scenarioCode={selectedScenario.code}
+                scenarioCorridor={selectedScenario.corridor}
+                onJumpToBucket={(targetBucket) => {
+                  setIsPlayingCascade(false);
+                  handleBucketChange(targetBucket);
+                }}
+              />
+
+              {/* Expandable Disruption & Simulation Drawer */}
+              {disruptionsOpen ? (
+                <div
+                  role="region"
+                  aria-label="Disruption scenario drawer"
+                  className="ct-ticks absolute bottom-[92px] left-md right-md sm:right-auto sm:w-[460px] z-[30] bg-paper/95 border border-rule-2"
+                >
+                  <div className="flex items-center justify-between px-md py-xs border-b border-rule">
+                    <div>
+                      <h1 className="text-sm font-medium text-ink">
+                        Disruption scenarios
+                      </h1>
+                      <p className="text-xs text-muted">
+                        Select an incident to inspect its corridor and run the closed-loop solver.
+                      </p>
+                    </div>
+                    <CtButton
+                      variant="ghost"
+                      onClick={() => setDisruptionsOpen(false)}
+                    >
+                      Close
+                    </CtButton>
                   </div>
-                  <CtButton
-                    variant="ghost"
-                    onClick={() => setDisruptionsOpen(false)}
-                  >
-                    Close
-                  </CtButton>
-                </div>
 
-                <div className="divide-y divide-rule">
-                  {HEADLINE_SCENARIOS.map((item) => {
-                    const isSelected = item.id === selectedScenario.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedScenarioId(item.id);
-                          setCascadeMode("no_action");
-                          setActiveBucketIndex(0);
-                          setIsPlayingCascade(false);
-                          setBranchSnapshots({});
-                          setSelectedPlanByBranch({});
-                        }}
-                        className={`w-full text-left px-md py-sm flex items-start justify-between gap-sm transition-colors duration-micro ease-ct-out cursor-pointer ${
-                          isSelected
-                            ? "bg-paper-2 border-l-2 border-l-accent"
-                            : "bg-paper hover:bg-paper-2"
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-xs">
-                            <span className="ct-measure text-xs font-medium text-error">
-                              {item.code}
-                            </span>
-                            <span className="text-xs text-muted">
-                              {item.corridor}
-                            </span>
+                  <div className="divide-y divide-rule">
+                    {HEADLINE_SCENARIOS.map((item) => {
+                      const isSelected = item.id === selectedScenario.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedScenarioId(item.id);
+                            setCascadeMode("no_action");
+                            setActiveBucketIndex(0);
+                            setIsPlayingCascade(false);
+                            setBranchSnapshots({});
+                            setSelectedPlanByBranch({});
+                          }}
+                          className={`w-full text-left px-md py-sm flex items-start justify-between gap-sm transition-colors duration-micro ease-ct-out cursor-pointer ${
+                            isSelected
+                              ? "bg-paper-2 border-l-2 border-l-accent"
+                              : "bg-paper hover:bg-paper-2"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-xs">
+                              <span className="ct-measure text-xs font-medium text-error">
+                                {item.code}
+                              </span>
+                              <span className="text-xs text-muted">
+                                {item.corridor}
+                              </span>
+                            </div>
+                            <p className="text-xs font-medium text-ink mt-3xs">
+                              {item.title}
+                            </p>
+                            <p className="text-xs text-muted mt-3xs">
+                              {item.primaryMechanism}
+                            </p>
                           </div>
-                          <p className="text-xs font-medium text-ink mt-3xs">
-                            {item.title}
-                          </p>
-                          <p className="text-xs text-muted mt-3xs">
-                            {item.primaryMechanism}
-                          </p>
-                        </div>
-                        <span className="ct-measure text-xs text-muted shrink-0">
-                          {isSelected ? "Active" : "Select"}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                          <span className="ct-measure text-xs text-muted shrink-0">
+                            {isSelected ? "Active" : "Select"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                <div className="flex items-center justify-between gap-sm px-md py-sm border-t border-rule bg-paper-2">
-                  <span className="ct-measure text-xs text-muted">
-                    {selectedScenario.code} / {selectedScenario.shortTitle}
-                  </span>
-                  <CtButton
-                    variant="primary"
-                    onClick={launchScenarioStream}
-                    loading={streamState === "connecting"}
-                  >
-                    Inject disruption
-                  </CtButton>
+                  <div className="flex items-center justify-between gap-sm px-md py-sm border-t border-rule bg-paper-2">
+                    <span className="ct-measure text-xs text-muted">
+                      {selectedScenario.code} / {selectedScenario.shortTitle}
+                    </span>
+                    <CtButton
+                      variant="primary"
+                      onClick={launchScenarioStream}
+                      loading={streamState === "connecting"}
+                    >
+                      Inject disruption
+                    </CtButton>
+                  </div>
                 </div>
-              </div>
-            ) : null}
+              ) : null}
 
-            {/* Bottom Interactive 12-Step Cascade Scrubber + Counterfactual Branch Switcher */}
-            <CascadeScrubber
+              {/* Bottom Interactive 12-Step Cascade Scrubber + Counterfactual Branch Switcher + ~10 Sim Event Markers */}
+              <CascadeScrubber
+                bucketIndex={activeBucketIndex}
+                onBucketChange={handleBucketChange}
+                isPlaying={isPlayingCascade}
+                onTogglePlay={handleTogglePlayCascade}
+                speedMultiplier={scrubberSpeed}
+                onSpeedChange={setScrubberSpeed}
+                autoPauseOnEvent={autoPauseOnEvent}
+                onToggleAutoPause={() => setAutoPauseOnEvent((v) => !v)}
+                simTimelineEvents={simTimelineEvents}
+                activeSimEventId={activeSimAlert?.event.event_id ?? null}
+                onSelectSimEvent={handleSelectSimEvent}
+                cascadeMode={cascadeMode}
+                onSelectMode={handleSelectCascadeMode}
+                telemetry={cascadeTelemetry}
+                branches={branchSnapshots}
+                hasV1Baseline={Boolean(branchSnapshots["v1"])}
+                hasUnlockMove={unlockMoves.length > 0}
+                streamState={streamState}
+                selectedScenarioShortTitle={selectedScenario.shortTitle}
+                disruptionsOpen={disruptionsOpen}
+                onToggleDisruptions={() => setDisruptionsOpen((open) => !open)}
+                onInjectDisruption={launchScenarioStream}
+              />
+            </div>
+
+            {/* 2x2 Ghost-vs-Fork Counterfactual Comparison Overlay */}
+            <Compare2x2Modal
+              open={compareOpen}
+              onClose={() => setCompareOpen(false)}
+              quadrants={compareQuadrants}
               bucketIndex={activeBucketIndex}
-              onBucketChange={handleBucketChange}
-              isPlaying={isPlayingCascade}
-              onTogglePlay={handleTogglePlayCascade}
-              cascadeMode={cascadeMode}
-              onSelectMode={handleSelectCascadeMode}
-              telemetry={cascadeTelemetry}
-              branches={branchSnapshots}
+              scenarioTitle={selectedScenario.title}
+              seed={crisisSeed}
               hasV1Baseline={Boolean(branchSnapshots["v1"])}
               hasUnlockMove={unlockMoves.length > 0}
-              streamState={streamState}
-              selectedScenarioShortTitle={selectedScenario.shortTitle}
-              disruptionsOpen={disruptionsOpen}
-              onToggleDisruptions={() => setDisruptionsOpen((open) => !open)}
-              onInjectDisruption={launchScenarioStream}
+              onActivateMode={handleSelectCascadeMode}
             />
           </section>
 
@@ -2363,11 +2891,11 @@ export function ControlTowerShell() {
               ) : null}
             </section>
 
-            {/* Four Hairline Inspector Tabs (incl. live Agent Graph visualizer) */}
+            {/* Five Hairline Inspector Tabs (Graph + Narrator/Audit, Pareto, Evidence, Commit, Read-Only Ops Copilot) */}
             <div
               role="tablist"
               aria-label="Inspector modes"
-              className="grid grid-cols-4 border-b border-rule bg-paper shrink-0"
+              className="grid grid-cols-5 border-b border-rule bg-paper shrink-0"
             >
               {(
                 [
@@ -2383,6 +2911,11 @@ export function ControlTowerShell() {
                     label: "Commit",
                     count: pendingHitl || erpReceipt ? 1 : 0,
                   },
+                  {
+                    id: "copilot",
+                    label: "Copilot",
+                    count: copilotHistory.length,
+                  },
                 ] as const
               ).map((tab) => (
                 <button
@@ -2391,14 +2924,16 @@ export function ControlTowerShell() {
                   role="tab"
                   aria-selected={activeTab === tab.id}
                   onClick={() => updateUrlParams({ tab: tab.id })}
-                  className={`flex items-center justify-between px-xs xl:px-sm py-sm text-xs font-medium border-r last:border-r-0 border-rule transition-colors duration-micro ease-ct-out cursor-pointer ${
+                  className={`flex items-center justify-between gap-[3px] px-[6px] xl:px-xs py-sm text-[11px] font-medium border-r last:border-r-0 border-rule transition-colors duration-micro ease-ct-out cursor-pointer ${
                     activeTab === tab.id
                       ? "bg-paper-2 text-ink border-b-2 border-b-accent"
                       : "bg-paper text-muted hover:text-ink hover:bg-paper-2"
                   }`}
                 >
                   <span className="truncate">{tab.label}</span>
-                  <span className="ct-measure text-muted-2">{tab.count}</span>
+                  <span className="ct-measure text-[10px] text-muted-2">
+                    {tab.count}
+                  </span>
                 </button>
               ))}
             </div>
@@ -2410,6 +2945,7 @@ export function ControlTowerShell() {
                   graphStore={graphStore}
                   onSelectBranch={handleSelectBranch}
                   onJumpToTab={(tab) => updateUrlParams({ tab })}
+                  adminApiKey={runtimeMode === "live" ? adminApiKey : undefined}
                 />
               ) : null}
 
@@ -2538,6 +3074,21 @@ export function ControlTowerShell() {
                     onOpenWhyThisPlan={() => void handleOpenWhyThisPlan()}
                   />
                 </div>
+              ) : null}
+
+              {activeTab === "copilot" ? (
+                <OpsCopilotPanel
+                  scenarioId={selectedScenario.id}
+                  activeBranchId={
+                    paretoBranchSnapshot?.branchId ?? activeBranchId
+                  }
+                  threadId={activeThreadId}
+                  busy={copilotBusy}
+                  history={copilotHistory}
+                  errorMessage={copilotError}
+                  onAsk={(question) => void handleAskCopilot(question)}
+                  onJumpToCitation={(_cit, tab) => updateUrlParams({ tab })}
+                />
               ) : null}
             </div>
 

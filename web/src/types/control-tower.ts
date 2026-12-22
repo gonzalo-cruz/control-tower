@@ -9,7 +9,7 @@
  */
 
 export type ControlTowerView = "theatre" | "workbench";
-export type InspectorTab = "graph" | "pareto" | "forensics" | "commit";
+export type InspectorTab = "graph" | "pareto" | "forensics" | "commit" | "copilot";
 export type AppRuntimeMode = "replay" | "live";
 export type CascadeCompareMode = "no_action" | "v1" | "fork-1" | "fork-2";
 export type DataRegionState = "loading" | "empty" | "error" | "ready";
@@ -324,7 +324,7 @@ export interface SeaLaneView {
   source_node_id: string;
   target_node_id: string;
   corridor: string;
-  basin: string;
+  basin: "MEDITERRANEAN" | "ATLANTIC" | "CANTABRIC" | string;
   version: string;
   coordinates: [number, number][];
 }
@@ -369,7 +369,7 @@ export interface GeospatialTelemetryProvenance {
   osrm_sha256: string;
   open_meteo_sha256: string;
   dgt_sha256: string;
-  sea_lanes_sha256: string;
+  sea_lanes_sha256?: string;
 }
 
 export interface GeospatialThresholds {
@@ -380,7 +380,7 @@ export interface GeospatialThresholds {
 
 export interface NetworkTelemetryResponse {
   osrm_routes: OsrmRouteView[];
-  sea_lanes: SeaLaneView[];
+  sea_lanes?: SeaLaneView[];
   marine_weather: NodeWeatherView[];
   dgt_incidents: DgtIncidentPinView[];
   dgt_total_count: number;
@@ -1383,4 +1383,177 @@ export interface PostMortemDownloadReceipt {
   ledgerSignature: string | null;
   costEur: string;
   sizeBytes: number;
+}
+
+/* --- v2.1 Contracts: Stochastic Event Engine (POST /sim/events), Ops Copilot (V21-03), Node Replay Audit --- */
+
+export type StochasticEventType =
+  | "PORT_STRIKE"
+  | "CORRIDOR_CLOSURE_DGT"
+  | "MARINE_STORM"
+  | "REFINERY_OUTAGE"
+  | "CARRIER_CAPACITY_DROP"
+  | "DEMAND_SPIKE"
+  | "FUEL_PRICE_SHOCK"
+  | "CONTRACT_ADDENDUM"
+  | "WAREHOUSE_FAULT"
+  | "CUSTOMS_INSPECTION";
+
+export type ScrubberSpeed = 0.5 | 1 | 2;
+
+export interface SeverityCurvePoint {
+  offset_hours: number;
+  severity_pct: number;
+}
+
+export interface StochasticLegalTrigger {
+  kind: string;
+  clause_id: string;
+  title: string;
+  requires_written_notice: boolean;
+  notice_window_hours: number | null;
+  evidence_feed: string;
+}
+
+export interface StochasticEventCascade {
+  cascade_id: string;
+  source_event_type: StochasticEventType;
+  target_event_type: StochasticEventType;
+  delay_hours: number;
+  severity_pct: number;
+  impact_pct: number;
+  affected_node_ids: string[];
+  affected_edge_ids: string[];
+  affected_modes: TransportMode[];
+  affected_sku_ids: string[];
+  rationale: string;
+}
+
+export interface StochasticEvent {
+  event_id: string;
+  stream_id: string;
+  sequence: number;
+  event_type: StochasticEventType;
+  scenario: string;
+  seed: number;
+  occurred_at: string;
+  duration_hours: number;
+  severity: AlertSeverity;
+  severity_score: number;
+  curve_shape: string;
+  severity_curve: SeverityCurvePoint[];
+  affected_node_ids: string[];
+  affected_edge_ids: string[];
+  affected_modes: TransportMode[];
+  affected_sku_ids: string[];
+  legal_trigger: StochasticLegalTrigger;
+  telemetry_measurements: Record<string, number>;
+  telemetry_proof_sha256: string;
+  cascades: StochasticEventCascade[];
+}
+
+export interface SimEventBatchSummary {
+  stream_id: string;
+  seed: number;
+  scenario: string;
+  event_rate: number;
+  horizon_hours: number;
+  event_count: number;
+  event_types: StochasticEventType[];
+  events_sha256: string;
+  persisted: boolean;
+  bronze_table: string | null;
+  bronze_version: number | null;
+  rows_written: number;
+}
+
+export interface SimEventsRequestBody {
+  seed?: number;
+  scenario?: string;
+  event_rate?: number;
+  horizon_hours?: number;
+  persist?: boolean;
+}
+
+export type CopilotToolName =
+  | "sql_query"
+  | "contract_rag"
+  | "audit_replay"
+  | "lakehouse_status"
+  | "memory_search"
+  | "carrier_reliability";
+
+export interface CopilotVerifiedCitation {
+  pdf_id: string;
+  doc_type: string;
+  entity_id: string;
+  clause_id: string;
+  page_number: number;
+  bbox_json: [number, number, number, number];
+  verbatim_quote: string;
+  verified: boolean;
+  injection_detected?: boolean;
+  injection_risk?: string;
+  injection_flags?: string[];
+  source?: string;
+}
+
+export interface CopilotToolCall {
+  tool: CopilotToolName | string;
+  arguments: Record<string, unknown>;
+  ok: boolean;
+  summary: string;
+  latency_ms: number;
+  read_only: boolean;
+  result: Record<string, unknown>;
+  citations: CopilotVerifiedCitation[];
+  error: string | null;
+}
+
+export interface CopilotAskRequestBody {
+  question: string;
+  incident_id?: string | null;
+  thread_id?: string | null;
+  branch_id?: string | null;
+  tool?: CopilotToolName | null;
+  arguments?: Record<string, unknown>;
+  top_k?: number;
+}
+
+export interface CopilotAnswerResponse {
+  question: string;
+  answer: string;
+  mode: "deterministic" | string;
+  read_only: boolean;
+  tool_calls: CopilotToolCall[];
+  citations: CopilotVerifiedCitation[];
+  rate_limit_remaining: number | null;
+}
+
+export interface NodeAuditRecord {
+  run_id: string;
+  incident_id: string;
+  thread_id: string;
+  branch_id: string;
+  node_name: string;
+  status: "completed" | "skipped" | "interrupted" | "failed" | "cached" | string;
+  input: Record<string, unknown>;
+  output: Record<string, unknown>;
+  prompt_hash: string;
+  cost_eur: number;
+  latency_ms: number;
+  llm_calls: number;
+  cache_hits: number;
+  fallback_used: boolean;
+  role: string;
+  subgraph: string;
+  source: string;
+  created_at: string;
+}
+
+export interface NodeAuditResponse {
+  count: number;
+  total_cost_eur: number;
+  total_latency_ms: number;
+  runs: NodeAuditRecord[];
 }

@@ -26,6 +26,13 @@ export interface IberianMapCanvasProps {
     clauseId: string;
     netRoiEur: number;
   } | null;
+  /** Optional live Crisis Mode event spotlight target that eases the 2.5D camera to that hub. */
+  focusTarget?: {
+    nodeId: string;
+    seq: number;
+  } | null;
+  /** Monotonic counter incremented by Demo Reset to restore default 2.5D Iberia framing. */
+  cameraResetSeq?: number;
 }
 
 function buildNodesGeoJson(disruptedNodeId: string) {
@@ -93,6 +100,8 @@ export function IberianMapCanvas({
   onMapReady,
   forceFallback = false,
   impactPreview = null,
+  focusTarget = null,
+  cameraResetSeq = 0,
 }: IberianMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -301,11 +310,53 @@ export function IberianMapCanvas({
       buildCorridorsGeoJson(
         selectedScenarioId,
         disruptedNodeId,
-        hoveredNode?.id ?? null,
+        hoveredNode?.id ?? focusTarget?.nodeId ?? null,
       ),
     );
     nodeSource?.setData(buildNodesGeoJson(disruptedNodeId));
-  }, [selectedScenarioId, disruptedNodeId, hoveredNode, mapLoaded]);
+  }, [selectedScenarioId, disruptedNodeId, hoveredNode, focusTarget?.nodeId, mapLoaded]);
+
+  // Fly/spotlight to affected Iberian hub when Crisis Mode scrubber crosses an event
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded || !focusTarget) {
+      return;
+    }
+    const node = IBERIAN_NODES.find((item) => item.id === focusTarget.nodeId);
+    if (!node) {
+      return;
+    }
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    map.easeTo({
+      center: [node.lon, node.lat],
+      zoom: 6.35,
+      pitch: 48,
+      bearing: IBERIA_INITIAL_CAMERA.bearing,
+      duration: reducedMotion ? 0 : 420,
+    });
+  }, [focusTarget, mapLoaded]);
+
+  // Restore full ES+PT 18-hub framing on Demo Reset
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded || cameraResetSeq === 0) {
+      return;
+    }
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    map.easeTo({
+      center: IBERIA_INITIAL_CAMERA.center,
+      zoom: IBERIA_INITIAL_CAMERA.zoom,
+      pitch: IBERIA_INITIAL_CAMERA.pitch,
+      bearing: IBERIA_INITIAL_CAMERA.bearing,
+      duration: reducedMotion ? 0 : 360,
+    });
+  }, [cameraResetSeq, mapLoaded]);
 
   const resetCamera = () => {
     const reducedMotion =
