@@ -352,10 +352,22 @@ def deterministic_sql_proposer(request: SqlGenerationRequest) -> str:
 
 _SYSTEM_PROMPT = (
     "You write a single DuckDB SELECT statement over the analytical Gold schema. "
-    "Rules: exactly one SELECT statement; only gold.* tables; use the columns from "
-    "gold.order_exposure (join gold.dependency_graph for route origin/destination, "
-    "mode and edge ids); never use DDL/DML, PRAGMA, ATTACH, COPY, table functions "
-    "or non-Gold schemas. Return only SQL. If a previous DuckDB error is provided, "
+    "Rules: exactly one SELECT statement; only gold.* tables; never use DDL/DML, "
+    "PRAGMA, ATTACH, COPY, table functions or non-Gold schemas. Return only SQL. "
+    "Schema: gold.order_exposure has columns (order_id, customer_id, customer_name, "
+    "customer_tier, sku_id, quantity_t, due_at, sla_penalty_eur_per_hour, "
+    "stoppage_cliff_eur, stoppage_threshold_hours, hub_id, hub_stock_t, "
+    "hub_daily_flow_t, hours_to_buffer_depletion, buffer_below_cliff_threshold, "
+    "route_cost_eur, scope3_tco2e, exposure_eur). "
+    "gold.dependency_graph has columns (order_id, origin_node_id, "
+    "destination_node_id, mode, edge_id) and joins gold.order_exposure ONLY on "
+    "order_id (aggregate dependency_graph by order_id via string_agg before LEFT "
+    "JOINing on e.order_id = r.order_id to produce route_origin_nodes, "
+    "route_destination_nodes, route_modes, route_edge_ids). "
+    "Always SELECT all required columns: order_id, customer_id, customer_tier, "
+    "sku_id, quantity_t, due_at, sla_penalty_eur_per_hour, stoppage_cliff_eur, "
+    "stoppage_threshold_hours, hub_id, hours_to_buffer_depletion, route_cost_eur, "
+    "plus the aggregated route_* columns. If a previous DuckDB error is provided, "
     "fix that exact error in the next SELECT."
 )
 
