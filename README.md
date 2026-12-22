@@ -1,18 +1,16 @@
-# Iberian Supply Chain Disruption Control Tower (v2.1)
+# Iberian Supply Chain Disruption Control Tower
 
-> **Autonomous closed-loop neuro-symbolic operations control tower** for simulated B2B industrial disruptions across the Iberian Peninsula (Spain + Portugal). Live public telemetry and a seeded stochastic event engine trigger 72-hour cascades across an 18-hub digital twin; a proactive Watchdog surfaces solver-verified recommendations; a two-speed time-expanded MILP (`<300 ms` warm-start fork + async Monte Carlo P90) exposes binding shadow prices and IIS conflicts; dual prices talk *back* to a bbox-grounded legal RAG subgraph to unlock contractual waivers and telemetry-verified Force Majeure clauses with proven EUR ROI; the operator inspects counterfactuals in a 2.5D WebGL theatre (with sea-lanes, 1-click Crisis Mode, 2×2 spatial diff, and read-only Ops Copilot) and approves an atomic Postgres SQL diff + legal dispatch packet + signed Post-mortem PDF before any ERP mutation.
+> **Autonomous closed-loop neuro-symbolic operations control tower** for simulated B2B industrial disruptions across the Iberian Peninsula (Spain + Portugal). Live public telemetry and a seeded stochastic event engine trigger 72-hour cascades across an 18-hub digital twin; a proactive Watchdog surfaces solver-verified recommendations; a two-speed time-expanded MILP (`<300 ms` warm-start fork + async Monte Carlo P90) exposes binding shadow prices and IIS conflicts; dual prices talk *back* to a bbox-grounded legal RAG subgraph to unlock contractual waivers and telemetry-verified Force Majeure clauses with proven EUR ROI; operators inspect counterfactuals in a 2.5D WebGL theatre and approve an atomic Postgres SQL diff, legal dispatch packet, and signed Post-mortem PDF before any ERP mutation.
 
-> **Status:** **v2.1 Final Release complete** — v1 (`F0–F6`), v2.0 (*Autonomous Event-Driven Tower*), and v2.1 (*Iberian Digital Twin 2.0, Local Plugin Kit, Read-Only Ops Copilot & `Iberia Polymers` FDE Package*) are integrated on `main` and verified via the Poteto gate (`make verify`), frozen `dev`/`golden` 10-metric scorecard, `events_dev` 6/6 scorecard, Jev vs. DeepSeek ablation, and 6/6 Chaos harness. Replay mode runs at **`€0.00` LLM cost** with zero API keys.
->
-> **Synthetic by design (`0% proprietary data — 100% synthetic entities + public APIs`):** 100% synthetic industrial entities, tariffs, contracts, and names (zero real company data, logos, or branding). The `Iberia Polymers` reference customer narrative is inspired by multimodal energy/industrial logistics patterns observed during an internship at Repsol. Real external data comes strictly from five zero-key public Spanish/EU APIs with SHA-256 cached snapshot fallbacks.
+> **Synthetic by design (`0% proprietary data — 100% synthetic entities + public APIs`):** All industrial entities, tariffs, contracts, and names are 100% synthetic (zero real company data, logos, or branding). The `Iberia Polymers` reference case is inspired by multimodal energy and industrial logistics patterns observed during an internship at Repsol. Real external data comes strictly from five zero-key public Spanish/EU APIs with SHA-256 cached snapshot fallbacks. Replay mode runs locally at **`€0.00` LLM cost** with zero API keys.
 
 ---
 
-## Hero: 2.5D Operations Theatre & Public Surfaces
+## 2.5D Operations Theatre & Public Surfaces
 
 ![2.5D Iberian Operations Theatre scrubbing the 72-hour Cartagena cascade](docs/assets/theatre-cascade.gif)
 
-*S1 Cartagena 72 h outage + Mediterranean storm in Replay mode (`€0.00`, zero API keys): scrubbing `T+0 → T+72 h` drains the Valencia 3D buffer tower at `T+18 h`, triggers the VIP IberPlast furnace-restart cliff, and drives cumulative bleed beyond `€184k` with no intervention.*
+*S1 Cartagena 72 h outage + Mediterranean storm in Replay mode (`€0.00`, zero API keys): scrubbing `T+0 → T+72 h` drains the Valencia 3D buffer tower at `T+18 h`, triggers the VIP IberPlast furnace-restart cliff, and drives cumulative bleed beyond `€184k` without intervention.*
 
 | Forensic PDF bbox split-screen (`PyMuPDF`) | Closed-loop Pareto frontier + Unlock fork |
 |---|---|
@@ -20,9 +18,9 @@
 | Actual rendered PDF page with verified `[x0, y0, x1, y1]` bbox vs. live `erp.orders` row and Force Majeure certificate. | 3-axis Pareto (`Cost EUR × Delay h × Scope 3 tCO2e`) with P50/P90 risk bands, binding shadow prices, and one-click Force Majeure unlock shifting the frontier and 2.5D map. |
 
 **Four live Next.js 15 surfaces:**
-- **`/`** — **2.5D Operations Theatre** (18-hub ES+PT network, cached maritime sea-lanes, 72 h Cascade Scrubber, 1-click Crisis Mode with reproducible seed, 2×2 Ghost-vs-Fork compare, Watchdog Recommendation Tray, What-If NL + IIS bar, narrated agent rail, read-only Ops Copilot, Cost Meter HUD, Presenter Mode) + **Lakehouse & AgentOps Forensics Workbench**.
-- **`/case-study`** — Public **`Iberia Polymers` FDE Case Study** (Discovery matrix, architecture diagram, interactive editable ROI simulator, empirical *"Why Not Just an LLM?"* ablation, 3-stage Shadow → HITL → Write rollout).
-- **`/evals`** — Static public evaluation dashboard backed by committed [`web/public/evals.json`](web/public/evals.json) (MLflow stays private).
+- **`/`** — **2.5D Operations Theatre** (18-hub Spain + Portugal network, cached maritime sea-lanes, 72 h Cascade Scrubber, 1-click Crisis Mode with reproducible seed, 2×2 Ghost-vs-Fork compare, Watchdog Recommendation Tray, What-If NL + IIS bar, narrated execution rail, read-only Ops Copilot, Cost Meter HUD, Presenter Mode) + **Lakehouse & AgentOps Forensics Workbench**.
+- **`/case-study`** — **`Iberia Polymers` Reference Case Study** (Discovery matrix, architecture diagram, interactive editable ROI simulator, empirical *"Why Not Just an LLM?"* ablation, 3-stage Shadow → HITL → Write rollout).
+- **`/evals`** — Public evaluation dashboard backed by static [`web/public/evals.json`](web/public/evals.json) (MLflow stays private).
 - **`/replay`** — Zero-backend shareable **Replay Player** backed by [`web/public/replays-bundle.json`](web/public/replays-bundle.json).
 
 High-resolution stills: [2.5D theatre](docs/assets/theatre-baseline.png) · [PDF Clause 7.2 split-screen](docs/assets/pdf-bbox-split.png) · [Force Majeure Clause 11.3 split-screen](docs/assets/pdf-bbox-fm-split.png) · [Pareto unlock](docs/assets/pareto-unlock.png) · [Fork spatial diff + IIS](docs/assets/fork-spatial-diff.png) · [Forensics Workbench](docs/assets/workbench-forensics.png) · [6/6 Chaos matrix](docs/assets/workbench-chaos.png).
@@ -32,17 +30,17 @@ High-resolution stills: [2.5D theatre](docs/assets/theatre-baseline.png) · [PDF
 ## Thesis: why this is not a chatbot wrapper
 
 1. **Legal–mathematical arbitrage closes the loop.** `domain/sensitivity.py` extracts dual shadow prices on feasible plans or the minimal **IIS** on `INFEASIBLE` plans; `waiver_arbitrage` queries contracts specifically for those binding bottlenecks and re-solves every candidate escape hatch deterministically with its exact contractual fee. An `UnlockMove` is emitted only if its net EUR ROI is mathematically proven by the solver.
-2. **LLMs never do optimization or legal-threshold math (Poteto boundary).** All 72 h temporal flow balance, ADR Class 3 segregation, rail minimum lots, Scope 3 carbon math, Force Majeure thresholds, stochastic event generation (`domain/events.py`), Monte Carlo P90 risk (`domain/risk.py`), and verifier checks live in pure `src/control_tower/domain/` (`OR-Tools` + pure Python), enforced by an AST/import boundary test against LLM/LangGraph/DB/HTTP leakage.
-3. **Proactive autonomy with zero recomputation.** The deterministic Watchdog monitors feeds + `erp.*` and emits typed Recommendation Cards; `Approve & Fork` branches from the `PostgresSaver` checkpoint at `evidence_join` and resumes downstream with **`0` SQL/RAG re-executions** (`fork_p95 = 169.96 ms < 300 ms`).
-4. **Lean cognitive topology & hard LLM budget guard.** Four typed LangGraph subgraphs (`data_graph`, `contracts_graph`, `decision_graph`, `action_graph`) and six genuine roles — deterministic logic stays pure Python (`€0.00`), never wrapped as faux-agents. `graph/llm.py` enforces per-run/daily EUR caps, content-addressed caching, and an `LLM_DISABLED=true` kill switch.
+2. **LLMs never do optimization or legal-threshold math.** All 72 h temporal flow balance, ADR Class 3 segregation, rail minimum lots, Scope 3 carbon math, Force Majeure thresholds, stochastic event generation (`domain/events.py`), Monte Carlo P90 risk (`domain/risk.py`), and verifier checks live in pure `src/control_tower/domain/` (`OR-Tools` + pure Python), enforced by an import-boundary test against LLM/LangGraph/DB/HTTP leakage.
+3. **Proactive autonomy with zero recomputation.** The deterministic Watchdog monitors feeds and `erp.*` to emit typed Recommendation Cards; `Approve & Fork` branches from the `PostgresSaver` checkpoint at `evidence_join` and resumes downstream with **`0` SQL/RAG re-executions** (`fork_p95 = 169.96 ms < 300 ms`).
+4. **Lean cognitive topology & hard LLM budget guard.** Four typed LangGraph subgraphs (`data_graph`, `contracts_graph`, `decision_graph`, `action_graph`) and six genuine roles — deterministic logic stays pure Python (`€0.00`). `graph/llm.py` enforces per-run/daily EUR caps, content-addressed caching, and an `LLM_DISABLED=true` kill switch.
 5. **Deterministic evidence, ACID writes & local extensibility.** Every PDF citation carries verified `(pdf_id, page_number, clause_id, bbox, verbatim_quote)`; ERP writes require `interrupt()` HITL + idempotent `erp.execution_ledger` (`idempotency_key`, `diff_sha256`, `legal_notice_sha256`); signed ReportLab Post-mortem PDFs export directly from ledger hashes; a local `PluginProtocol` ships 4 contract-tested connectors proving the platform is not hardcoded to Iberia.
 
 ---
 
-## Architecture (v2.1 closed loop)
+## Architecture
 
 ```text
- 5 zero-key public Iberian feeds                    Iberian Digital Twin 2.0 (seed=202701)
+ 5 zero-key public Iberian feeds                    Iberian Digital Twin (seed=202701)
  MITECO fuel · Open-Meteo weather/marine            18 hubs ES+PT (incl. Sines, Lisboa, Porto)
  OSRM road geometry · DGT DATEX II XML              36+ customers · 4 SKUs · Sea-Lanes GeoJSON
  REData apidatos.ree.es (gCO2/kWh + EUR/MWh)        10-type Stochastic Event Engine (SplitMix64)
@@ -89,7 +87,7 @@ High-resolution stills: [2.5D theatre](docs/assets/theatre-baseline.png) · [PDF
 
 ## Verification scorecards
 
-### 1. Frozen v1 `dev` vs. `golden` benchmark (10 metrics — 100% PASS)
+### 1. Core benchmark: `dev` vs. frozen `golden` (10 metrics — 100% PASS)
 
 **Reproducibility protocol:** deterministic seed `202701`, `EXTERNAL_FEEDS_MODE=snapshot`, MLflow 3 experiment `control-tower`, `30 dev` / `15 golden` split with 0 overlap. `golden` was run once and never tuned against; CI gates only `dev`.
 
@@ -113,9 +111,9 @@ High-resolution stills: [2.5D theatre](docs/assets/theatre-baseline.png) · [PDF
 
 Full per-incident breakdown: [`docs/08-evaluation-design.md` §7.3](docs/08-evaluation-design.md).
 
-### 2. v2.0 `events_dev` benchmark (30 seeded stochastic events — 6/6 PASS)
+### 2. Stochastic event benchmark: `events_dev` (30 seeded events — 6/6 PASS)
 
-Evaluated on an isolated seeded split (`uv run eval --split events_dev --no-mlflow`, `6.11 s` total, zero touch on v1 `golden`):
+Evaluated on an isolated seeded split (`uv run eval --split events_dev --no-mlflow`, `6.11 s` total, zero overlap with `golden`):
 
 | Metric | Gate threshold | `events_dev` (30 events) | Status |
 |---|---|---|---|
@@ -173,7 +171,7 @@ All captures come from the live app in `APP_MODE=replay` rendered by `Next.js 15
 ## Quickstart (from zero, zero API keys)
 
 Prerequisites: **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), **Node.js 22+ / npm**, **Docker + Docker Compose**.
-Replay/snapshot defaults require **no LLM, Jev, or external feed API keys**. Never commit `.env`.
+Replay and snapshot defaults require **no LLM, Jev, or external feed API keys**. Never commit `.env`.
 
 ```bash
 # 1. Configure environment (optional for Replay; keep secrets out of git)
@@ -195,11 +193,11 @@ EXTERNAL_FEEDS_MODE=snapshot make pipeline
 # 6. Validate all dbt data contracts
 (cd dbt_project && uv run dbt test --profiles-dir .)
 
-# 7. Run the canonical Poteto verification gate (ruff, format, mypy, proven-red eval test, pytest, web contracts)
+# 7. Run the full verification suite (ruff, format, mypy, proven-red eval test, pytest, web contracts)
 make verify
 ```
 
-### Run the full v2.1 site (API + 2.5D War-Room + Public Pages)
+### Run the application (API + 2.5D War-Room + Public Pages)
 
 ```bash
 # Terminal A — FastAPI SSE backend (Replay mode, snapshot feeds, deterministic gates, €0.00 LLM)
@@ -215,11 +213,11 @@ NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run start -- -H 127.0.0.1 -p 3000
 
 Explore all four routes:
 1. **`http://127.0.0.1:3000/`** — Operations Theatre & Forensics Workbench:
-   - Trigger **1-click Crisis Mode** (or pick `S1`–`S10`) to stream seeded events onto the 18-hub ES+PT 2.5D map with animated maritime sea-lanes.
+   - Trigger **1-click Crisis Mode** (or pick `S1`–`S10`) to stream seeded events onto the 18-hub Spain + Portugal 2.5D map with animated maritime sea-lanes.
    - Scrub **`T+0 → T+72 h`** (`0.5x / 1x / 2x`), toggle **2×2 Ghost-vs-Fork Compare**, and inspect Watchdog **Recommendation Cards** (`Approve & Fork` in `<300 ms`).
    - Open **Evidence** (PyMuPDF bbox vs. `erp.orders`), **Pareto** (3-axis SVG + async Monte Carlo P50/P90 bands + What-If NL & IIS bar + *Why this plan?* drawer), **Commit** (Git SQL diff + Legal Packet + signed Post-mortem PDF), **Ops Copilot** (read-only cited Q&A), and **Forensics** (Medallion, Delta `v0..v2`, Quarantine, Feeds, Ablation, Chaos).
-2. **`http://127.0.0.1:3000/case-study`** — Public `Iberia Polymers` FDE case study with interactive ROI simulator and *Launch Replay*.
-3. **`http://127.0.0.1:3000/evals`** — Static public evaluation & ablation dashboard.
+2. **`http://127.0.0.1:3000/case-study`** — `Iberia Polymers` case study with interactive ROI simulator and *Launch Replay*.
+3. **`http://127.0.0.1:3000/evals`** — Static evaluation & ablation dashboard.
 4. **`http://127.0.0.1:3000/replay`** — Shareable zero-backend Replay Player.
 
 ### Re-run evals, Chaos, plugins and E2E tests
@@ -238,7 +236,7 @@ uv run eval --split dev --ablation decision-engine
 # Proven-red CI regressions
 uv run pytest -q tests/evals/test_gate_proven_red.py
 
-# Local Plugin Kit (4 core plugins, D25)
+# Local Plugin Kit (4 core connectors)
 uv run plugins list
 uv run plugins validate
 ENABLED_PLUGINS=csv_topology_import,webhook_events uv run plugins list
@@ -275,36 +273,32 @@ data/
   external/snapshots/  # Versioned SHA-256 fallback snapshots + sea_lanes.geojson (committed)
   replays/             # Recorded S1–S5 normalized SSE traces (committed)
   raw/delta/duckdb/evals/outputs/contracts/cache  # Generated runtime artifacts (gitignored)
-docs/              # Spec, ADRs D1–D26, build plan, eval design, demo script, v2 roadmap, deploy/ops runbooks, FDE Iberia Polymers pack, assets
-scripts/           # Canonical Poteto gate (`verify.sh`) and public smoke verifier (`public_smoke.py`)
+docs/              # Spec, ADRs, evaluation design, deployment & ops runbooks, Iberia Polymers case pack, assets
+scripts/           # Canonical verification gate (`verify.sh`) and public smoke verifier (`public_smoke.py`)
 web/               # Next.js 15 Technical-Brutalist Obsidian frontend (/, /case-study, /evals, /replay) + contract & Playwright tests
-kanvas.json        # Live task board (state, dependencies, worker tiers, review notes)
 ```
 
 ---
 
 ## Documentation
 
-- [01 — Project Specification](docs/01-project-spec.md)
-- [03 — Architecture & Design Decisions (D1–D26)](docs/03-decisions.md)
-- [07 — Build Plan & Gates](docs/07-build-plan.md)
-- [08 — Evaluation Design, MLflow 3 & Chaos (frozen `dev`/`golden` results)](docs/08-evaluation-design.md)
-- [09 — 90-Second Demo Script & Technical Defense](docs/09-demo-script.md)
-- [10 — v2.0 / v2.1 Roadmap](docs/10-v2-roadmap.md)
-- [11 — Public Deployment Runbook](docs/11-deployment.md)
-- [12 — Operations Runbook & Hardening Checklist](docs/12-operations-runbook.md)
-- [Iberia Polymers FDE Customer Package (One-Pager, Discovery, Objections, ROI, 5–8 min Demo)](docs/fde/README.md)
+- [Project Specification](docs/01-project-spec.md)
+- [Architecture & Design Decisions (ADRs)](docs/03-decisions.md)
+- [Evaluation Design, MLflow 3 & Chaos (frozen `dev`/`golden` results)](docs/08-evaluation-design.md)
+- [Demo Script & Technical Defense](docs/09-demo-script.md)
+- [Deployment Runbook](docs/11-deployment.md)
+- [Operations Runbook & Hardening Checklist](docs/12-operations-runbook.md)
+- [Iberia Polymers Case Package (One-Pager, Discovery, Objections, ROI, Demo)](docs/fde/README.md)
 - [Static MLflow-free `/evals.json` Export](web/public/evals.json)
-- [Kanvas board snapshot (read-only HTML)](docs/kanvas-snapshot.html)
 
 ---
 
-## Gotchas
+## Operational Notes & Gotchas
 
 1. **Runtime artifacts are gitignored.** A clean clone includes committed snapshots (`data/external/snapshots/`), `sea_lanes.geojson`, and Replay traces (`data/replays/`), but not `data/delta`, `data/contracts`, `data/evals`, `data/outputs`, or `data/control_tower.duckdb`. Run `make seed && make pipeline` (and `uv run chaos` / `uv run eval --split dev` for workbench artifacts). Contract PDFs are generated lazily by the API on first run.
 2. **The `web` Compose service is a health stub, not the Next.js app.** `docker compose up -d postgres mlflow` starts the backing services; use the local `npm run build && npm run start` commands above for the full 2.5D UI and public pages.
-3. **`golden` is a frozen benchmark, not a tuning set.** Never tune prompts, retrieval, or solver parameters against `golden`; CI gates `dev`, and v2.0/v2.1 capabilities evaluate on `events_dev`. Timing metrics are wall-clock-sensitive to competing CPU-heavy builds or headless browsers.
-4. **Golden waiver coverage is vacuous.** Held-out v1 incidents `INC-F5-07..09` yielded 0 `UnlockMove` proposals, so golden `waiver_arbitrage_precision_and_roi = 100%` has a zero denominator. Waiver/Force Majeure ROI evidence rests on the `4/4` solver-verified `dev` proposals and `CH-06`.
+3. **`golden` is a frozen benchmark, not a tuning set.** Never tune prompts, retrieval, or solver parameters against `golden`; CI gates `dev`, and stochastic event capabilities evaluate on `events_dev`. Timing metrics are wall-clock-sensitive to competing CPU-heavy builds or headless browsers.
+4. **Golden waiver coverage is vacuous.** Held-out incidents `INC-F5-07..09` yielded 0 `UnlockMove` proposals, so golden `waiver_arbitrage_precision_and_roi = 100%` has a zero denominator. Waiver/Force Majeure ROI evidence rests on the `4/4` solver-verified `dev` proposals and `CH-06`.
 5. **System 1 vs. System 2 trade-off is deliberate.** DeepSeek has a small calibration edge (Brier/ECE) at ~21× latency and ~`€0.29 / 100` decisions; Jev is the default System 1 gate with deterministic fail-closed fallback. Set `LLM_API_KEY`, `TYPESAFE_API_KEY`, and `ADMIN_API_KEY` only in `.env` (never commit); `APP_MODE=live` requires `X-Admin-Key` and rejects placeholder secrets.
 6. **CORS and `NEXT_PUBLIC_API_URL` are explicit.** The API allows `http://localhost:3000` and `http://127.0.0.1:3000` by default; if you serve the frontend elsewhere, set `CORS_ALLOWED_ORIGINS` and rebuild Next.js with the matching `NEXT_PUBLIC_API_URL`.
 7. **Idempotent audit history.** Re-running `make seed` does not erase `erp.execution_ledger` or LangGraph checkpoints; `erp_executor` is idempotent via `idempotency_key`, so duplicate approvals never double-mutate ERP rows.
