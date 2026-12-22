@@ -9,7 +9,7 @@ set -euo pipefail
 
 # Always run from the active git repo/worktree root so the gate covers the
 # whole tree both when invoked from a subdirectory (e.g. `bash ../../scripts/verify.sh`)
-# and when copied to a temp script in /tmp by kanvas-dispatch.py.
+# and when copied to a temp script in /tmp.
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd))"
 cd "${REPO_ROOT}"
 
