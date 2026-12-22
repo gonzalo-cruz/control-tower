@@ -70,7 +70,7 @@ class ControlTowerState(TypedDict, total=False):
 
     # --- Raw Incident & Telemetry Provenance ---
     incident: Annotated[dict[str, Any], _keep_last]
-    telemetry_proofs: list[dict[str, Any]]
+    telemetry_proofs: Annotated[list[dict[str, Any]], _keep_last]
     pdf_dir: str
     erp_context: dict[str, Any]
     network_context: dict[str, Any]
