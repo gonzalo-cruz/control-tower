@@ -117,6 +117,21 @@ def test_cli_respects_enabled_plugins_and_fails_invalid_config() -> None:
     assert unknown_enabled.returncode == 1
     assert "unknown plugin" in unknown_enabled.stderr.lower()
 
+    unknown_list = _plugins_cli(
+        "list",
+        extra_env={"ENABLED_PLUGINS": "not_a_plugin"},
+    )
+    assert unknown_list.returncode == 1
+    assert "unknown plugin" in unknown_list.stderr.lower()
+
+    invalid_name = _plugins_cli(
+        "list",
+        extra_env={"ENABLED_PLUGINS": "Bad-Name"},
+    )
+    assert invalid_name.returncode == 1
+    assert invalid_name.stderr.startswith("ERROR ")
+    assert "Traceback" not in invalid_name.stderr
+
 
 def test_settings_pydantic_config_parses_enabled_plugins() -> None:
     defaults = Settings(enabled_plugins="")
@@ -198,6 +213,28 @@ def test_webhook_events_ingests_typed_verified_batch() -> None:
     assert result.rejection_reasons
     assert len(result.events_sha256) == 64
 
+    tampered_same_id = first.model_copy(
+        update={"telemetry_proof_sha256": tampered_proof}
+    )
+    tampered_first = plugin.execute(
+        WebhookEventsRequest(
+            source="carrier-webhook",
+            events=(tampered_same_id, first),
+        )
+    )
+    assert tampered_first.accepted_event_ids == (first.event_id,)
+    assert tampered_first.rejected_event_ids == (first.event_id,)
+    assert tampered_first.duplicate_event_ids == ()
+    valid_first = plugin.execute(
+        WebhookEventsRequest(
+            source="carrier-webhook",
+            events=(first, tampered_same_id),
+        )
+    )
+    assert valid_first.accepted_event_ids == (first.event_id,)
+    assert valid_first.rejected_event_ids == (first.event_id,)
+    assert valid_first.duplicate_event_ids == ()
+
     with pytest.raises(PluginExecutionError, match="max_events_per_batch"):
         plugin.execute(
             WebhookEventsRequest(source="carrier-webhook", events=events[:2]),
@@ -239,6 +276,13 @@ def test_pdf_folder_watcher_detects_addendum_and_changes(tmp_path: Path) -> None
     third = plugin.execute(PdfFolderWatchRequest(folder=folder), config=config)
     assert third.modified_count == 1
     assert third.addendum_count == 1
+
+    state_file.write_text("{truncated", encoding="utf-8")
+    recovered = plugin.execute(PdfFolderWatchRequest(folder=folder), config=config)
+    assert recovered.errors
+    assert "state file" in recovered.errors[0]
+    assert recovered.new_count == 2
+    assert json.loads(state_file.read_text(encoding="utf-8"))
 
 
 def test_mock_erp_odata_reads_and_proposes_without_mutating(tmp_path: Path) -> None:
@@ -308,6 +352,66 @@ def test_mock_erp_odata_reads_and_proposes_without_mutating(tmp_path: Path) -> N
             entity_set="customers",
             record={"customer_id": "CUST-C"},
         )
+
+
+def test_execute_honors_plugin_env_config_for_all_four_plugins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    csv_text = (
+        "record_type,node_id,node_type,city,province,latitude,longitude\n"
+        "node,TERM-RTM,terminal,Rotterdam,Zuid-Holland,51.95,4.14\n"
+        "node,HUB-ANR,hub,Antwerp,Antwerp,51.22,4.40\n"
+    )
+    monkeypatch.setenv(
+        "PLUGIN_CSV_TOPOLOGY_IMPORT_CONFIG",
+        json.dumps({"max_rows": 1}),
+    )
+    with pytest.raises(PluginExecutionError, match="max_rows"):
+        CsvTopologyImportPlugin().execute(CsvTopologyRequest(csv_text=csv_text))
+
+    events = generate_events(202701, "plugin-env", 1.0, horizon_hours=12)
+    monkeypatch.setenv(
+        "PLUGIN_WEBHOOK_EVENTS_CONFIG",
+        json.dumps({"max_events_per_batch": 1}),
+    )
+    with pytest.raises(PluginExecutionError, match="max_events_per_batch"):
+        WebhookEventsPlugin().execute(
+            WebhookEventsRequest(source="carrier-webhook", events=events[:2])
+        )
+
+    folder = tmp_path / "contracts"
+    folder.mkdir()
+    _write_pdf(folder / "master_agreement.pdf", "Master supply agreement 1.1")
+    monkeypatch.setenv(
+        "PLUGIN_PDF_FOLDER_WATCHER_CONFIG",
+        json.dumps({"extensions": [".nomatch"]}),
+    )
+    watcher_result = PdfFolderWatcherPlugin().execute(
+        PdfFolderWatchRequest(folder=folder)
+    )
+    assert watcher_result.detected == ()
+
+    dataset_path = tmp_path / "erp_dataset.json"
+    dataset_path.write_text(
+        json.dumps(
+            {
+                "customers": [
+                    {"customer_id": "CUST-A", "tier": "VIP"},
+                    {"customer_id": "CUST-B", "tier": "STANDARD"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "PLUGIN_MOCK_ERP_ODATA_CONFIG",
+        json.dumps({"dataset_path": str(dataset_path), "default_page_size": 1}),
+    )
+    erp_result = MockErpODataPlugin().execute(
+        MockErpODataRequest(operation="query", entity_set="customers")
+    )
+    assert erp_result.row_count == 1
 
 
 def test_plugin_validation_result_is_json_serializable() -> None:

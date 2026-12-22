@@ -85,10 +85,6 @@ class WebhookEventsPlugin(BasePlugin):
         rejection_reasons: list[str] = []
         seen: set[str] = set()
         for event in request.events:
-            if event.event_id in seen:
-                duplicate_ids.append(event.event_id)
-                continue
-            seen.add(event.event_id)
             if resolved.require_valid_telemetry_proof and not (
                 verify_event_telemetry_proof(event)
             ):
@@ -97,6 +93,10 @@ class WebhookEventsPlugin(BasePlugin):
                     f"{event.event_id}: telemetry_proof_sha256 mismatch"
                 )
                 continue
+            if event.event_id in seen:
+                duplicate_ids.append(event.event_id)
+                continue
+            seen.add(event.event_id)
             accepted.append(event)
             accepted_ids.append(event.event_id)
         return WebhookEventsResult(
