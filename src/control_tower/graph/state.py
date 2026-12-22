@@ -9,9 +9,15 @@ Time-Travel forks (D3, D6).
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+def _keep_last[T](_current: T, new: T) -> T:
+    """Keep the latest value when parallel subgraphs echo shared context keys."""
+    return new
+
 
 BranchKind = Literal["baseline", "nl_constraint", "unlock_move"]
 HitlDecisionStatus = Literal["APPROVED", "REJECTED"]
@@ -53,17 +59,17 @@ class ControlTowerState(TypedDict, total=False):
     """
 
     # --- Identity & Branch Lineage (D6) ---
-    incident_id: str
-    thread_id: str
-    branch_id: str
-    parent_branch_id: str | None
-    branch_kind: BranchKind
-    fork_reason: str | None
-    evidence_join_checkpoint_id: str | None
-    reference_time: str
+    incident_id: Annotated[str, _keep_last]
+    thread_id: Annotated[str, _keep_last]
+    branch_id: Annotated[str, _keep_last]
+    parent_branch_id: Annotated[str | None, _keep_last]
+    branch_kind: Annotated[BranchKind, _keep_last]
+    fork_reason: Annotated[str | None, _keep_last]
+    evidence_join_checkpoint_id: Annotated[str | None, _keep_last]
+    reference_time: Annotated[str, _keep_last]
 
     # --- Raw Incident & Telemetry Provenance ---
-    incident: dict[str, Any]
+    incident: Annotated[dict[str, Any], _keep_last]
     telemetry_proofs: list[dict[str, Any]]
     pdf_dir: str
     erp_context: dict[str, Any]
