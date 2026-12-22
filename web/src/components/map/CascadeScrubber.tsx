@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type {
   BranchSnapshot,
   CascadeCompareMode,
+  ScrubberSpeed,
   StreamConnectionState,
 } from "@/types/control-tower";
 import {
@@ -13,6 +14,7 @@ import {
   clampBucketIndex,
   type CascadeTelemetrySummary,
 } from "@/lib/cascade-model";
+import type { TimelineSimEvent } from "@/lib/v21-theatre";
 import { CtButton } from "@/components/ui/Primitives";
 
 export interface CascadeScrubberProps {
@@ -20,6 +22,13 @@ export interface CascadeScrubberProps {
   onBucketChange: (nextBucket: number) => void;
   isPlaying: boolean;
   onTogglePlay: () => void;
+  speedMultiplier?: ScrubberSpeed;
+  onSpeedChange?: (speed: ScrubberSpeed) => void;
+  autoPauseOnEvent?: boolean;
+  onToggleAutoPause?: () => void;
+  simTimelineEvents?: readonly TimelineSimEvent[];
+  activeSimEventId?: string | null;
+  onSelectSimEvent?: (item: TimelineSimEvent) => void;
   cascadeMode: CascadeCompareMode;
   onSelectMode: (mode: CascadeCompareMode) => void;
   telemetry: CascadeTelemetrySummary;
@@ -60,6 +69,13 @@ export function CascadeScrubber({
   onBucketChange,
   isPlaying,
   onTogglePlay,
+  speedMultiplier = 1,
+  onSpeedChange,
+  autoPauseOnEvent = true,
+  onToggleAutoPause,
+  simTimelineEvents = [],
+  activeSimEventId = null,
+  onSelectSimEvent,
   cascadeMode,
   onSelectMode,
   telemetry,
@@ -72,18 +88,18 @@ export function CascadeScrubber({
   onToggleDisruptions,
   onInjectDisruption,
 }: CascadeScrubberProps) {
-  const [speedMultiplier, setSpeedMultiplier] = useState<1 | 2>(1);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
   const bucketRef = useRef(bucketIndex);
   bucketRef.current = bucketIndex;
 
-  // Drift-free rAF playback clock (honors prefers-reduced-motion; ~680ms / 340ms per 6h step)
+  // Drift-free rAF playback clock across strict 72 h horizon: 0.5x (1360 ms) / 1x (680 ms) / 2x (340 ms)
   useEffect(() => {
     if (!isPlaying) {
       return;
     }
-    const stepIntervalMs = speedMultiplier === 2 ? 340 : 680;
+    const stepIntervalMs =
+      speedMultiplier === 0.5 ? 1360 : speedMultiplier === 2 ? 340 : 680;
     let rafId = 0;
     let lastAdvanceTs = performance.now();
 
@@ -258,6 +274,46 @@ export function CascadeScrubber({
               })}
             </div>
 
+            {/* ~10 POST /sim/events markers projected across T+0..T+72h */}
+            {simTimelineEvents.length > 0 ? (
+              <div
+                aria-label="Crisis Mode stochastic event markers"
+                className="pointer-events-none absolute inset-x-0 top-0 h-[14px] z-[6]"
+              >
+                {simTimelineEvents.map((item) => {
+                  const isActiveEv = activeSimEventId === item.event.event_id;
+                  const isPassed = item.bucketIndex <= bucketIndex;
+                  const sevBg =
+                    item.event.severity === "critical"
+                      ? "bg-error border-paper"
+                      : item.event.severity === "high"
+                        ? "bg-warn border-paper"
+                        : "bg-accent-2 border-paper";
+                  return (
+                    <button
+                      key={item.event.event_id}
+                      type="button"
+                      data-testid={`sim-event-marker-${item.event.sequence}`}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectSimEvent?.(item);
+                      }}
+                      style={{ left: `${item.trackPct}%` }}
+                      title={`#${item.event.sequence} T+${item.offsetHours.toFixed(1)}h · ${item.shortLabel} (${item.primaryNodeId}, ${item.event.severity})`}
+                      className={`pointer-events-auto absolute top-[-5px] -translate-x-1/2 w-[9px] h-[9px] border rotate-45 transition-transform duration-micro ease-ct-out cursor-pointer hover:scale-125 ${sevBg} ${
+                        isActiveEv
+                          ? "scale-125 ring-2 ring-ink"
+                          : isPassed
+                            ? "opacity-100"
+                            : "opacity-80"
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+            ) : null}
+
             {/* Crisp square scrubber playhead */}
             <div
               aria-hidden="true"
@@ -344,14 +400,51 @@ export function CascadeScrubber({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSpeedMultiplier((prev) => (prev === 1 ? 2 : 1))}
-            aria-label={`Playback speed ${speedMultiplier}x`}
-            className="hidden xl:inline-flex items-center h-[28px] px-[6px] border border-rule ct-measure text-[10px] text-muted hover:text-ink hover:bg-paper-2 cursor-pointer"
+          {/* Speed selector: 0.5x / 1x / 2x for comfortable 72 h cascade inspection */}
+          <div
+            role="group"
+            aria-label="Cascade playback speed"
+            className="inline-flex items-stretch h-[28px] border border-rule"
           >
-            {speedMultiplier}x
-          </button>
+            {([0.5, 1, 2] as const).map((sp, idx) => {
+              const active = speedMultiplier === sp;
+              return (
+                <button
+                  key={sp}
+                  type="button"
+                  data-testid={`scrubber-speed-${sp}`}
+                  aria-pressed={active}
+                  onClick={() => onSpeedChange?.(sp)}
+                  className={`px-[6px] ct-measure text-[10px] transition-colors duration-micro ease-ct-out cursor-pointer ${
+                    idx > 0 ? "border-l border-rule" : ""
+                  } ${
+                    active
+                      ? "bg-paper-2 text-ink font-medium"
+                      : "bg-paper-3 text-muted hover:text-ink"
+                  }`}
+                >
+                  {sp}x
+                </button>
+              );
+            })}
+          </div>
+
+          {simTimelineEvents.length > 0 && onToggleAutoPause ? (
+            <button
+              type="button"
+              data-testid="scrubber-autopause-toggle"
+              aria-pressed={autoPauseOnEvent}
+              onClick={onToggleAutoPause}
+              title="Auto-pause scrubber when crossing a crisis event until you Approve & Fork or Reject"
+              className={`h-[28px] px-[6px] border ct-measure text-[10px] whitespace-nowrap cursor-pointer transition-colors duration-micro ease-ct-out ${
+                autoPauseOnEvent
+                  ? "border-warn bg-warn-soft text-warn"
+                  : "border-rule bg-paper-3 text-muted hover:text-ink"
+              }`}
+            >
+              Auto-pause {autoPauseOnEvent ? "ON" : "OFF"}
+            </button>
+          ) : null}
 
           <span
             data-testid="scrubber-time-readout"

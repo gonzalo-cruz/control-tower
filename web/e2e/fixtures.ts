@@ -1048,3 +1048,184 @@ export const watchdogApproveSseBody = [
     interrupt: false,
   })}\n\n`,
 ].join("");
+
+const simEventTypes = [
+  "MARINE_STORM",
+  "PORT_STRIKE",
+  "CORRIDOR_CLOSURE_DGT",
+  "REFINERY_OUTAGE",
+  "CARRIER_CAPACITY_DROP",
+  "DEMAND_SPIKE",
+  "FUEL_PRICE_SHOCK",
+  "CONTRACT_ADDENDUM",
+  "WAREHOUSE_FAULT",
+  "CUSTOMS_INSPECTION",
+] as const;
+
+const simEventNodes = [
+  "TERM-CAR",
+  "TERM-SIN",
+  "HUB-VAL",
+  "TERM-TAR",
+  "HUB-LIS",
+  "HUB-MAD",
+  "TERM-ALG",
+  "TERM-BIL",
+  "HUB-ZAR",
+  "HUB-BAR",
+] as const;
+
+export const simEventsSseBody = [
+  ...simEventTypes.map((eventType, idx) => {
+    const seq = idx + 1;
+    const hourOffset = 6 + idx * 6.5;
+    const occurredAt = new Date(
+      Date.UTC(2027, 0, 1, 0, 0, 0) + hourOffset * 3_600_000,
+    ).toISOString();
+    const node = simEventNodes[idx]!;
+    return `id: sim-202701:${seq}\nevent: sim_event\ndata: ${JSON.stringify({
+      event_id: `SIM-202701-${String(seq).padStart(2, "0")}`,
+      stream_id: "sim-202701",
+      sequence: seq,
+      event_type: eventType,
+      scenario: "S1",
+      seed: 202701,
+      occurred_at: occurredAt,
+      duration_hours: 12,
+      severity: idx % 3 === 0 ? "critical" : "high",
+      severity_score: idx % 3 === 0 ? 92.0 : 78.0,
+      curve_shape: "ramp_plateau",
+      severity_curve: [
+        { offset_hours: 0, severity_pct: 52.0 },
+        { offset_hours: 12, severity_pct: idx % 3 === 0 ? 92.0 : 78.0 },
+      ],
+      affected_node_ids: [node],
+      affected_edge_ids: [`EDGE-${node}-HUB-MAD-TRUCK`],
+      affected_modes: ["SEA", "TRUCK"],
+      affected_sku_ids: ["PP-HOMO-25"],
+      legal_trigger: {
+        kind: idx % 2 === 0 ? "force_majeure" : "waiver_arbitrage",
+        clause_id: idx % 2 === 0 ? "11.3" : "4.1",
+        title: idx % 2 === 0 ? "Marine Storm Force Majeure" : "Rail Min-Lot Waiver",
+        requires_written_notice: idx % 2 === 0,
+        notice_window_hours: idx % 2 === 0 ? 12 : null,
+        evidence_feed: idx % 2 === 0 ? "open_meteo_marine" : "dgt_datex2",
+      },
+      telemetry_measurements: { wave_height_m: 4.3, wind_gusts_kmh: 94.0 },
+      telemetry_proof_sha256: shaA,
+      cascades: [
+        {
+          cascade_id: `CASC-${seq}`,
+          source_event_type: eventType,
+          target_event_type: "CARRIER_CAPACITY_DROP",
+          delay_hours: 6,
+          severity_pct: 64.0,
+          impact_pct: 32.0,
+          affected_node_ids: [node],
+          affected_edge_ids: [],
+          affected_modes: ["TRUCK"],
+          affected_sku_ids: ["PP-HOMO-25"],
+          rationale: "Secondary queue backlog",
+        },
+      ],
+    })}\n\n`;
+  }),
+  `id: sim-202701:11\nevent: sim_completed\ndata: ${JSON.stringify({
+    stream_id: "sim-202701",
+    seed: 202701,
+    scenario: "S1",
+    event_rate: 1.0,
+    horizon_hours: 72,
+    event_count: 10,
+    event_types: simEventTypes,
+    events_sha256: shaB,
+    persisted: false,
+    bronze_table: null,
+    bronze_version: null,
+    rows_written: 0,
+  })}\n\n`,
+].join("");
+
+export const copilotAnswerFixture = {
+  question: "List active contract contradictions and verified PDF clauses",
+  answer:
+    "Read-only Ops Copilot (no write SQL executed). Found Clause 11.3 Force Majeure relief verified by Open-Meteo Marine wave_height=4.2m (>= 3.5m) with €64,000 net ROI.",
+  mode: "deterministic",
+  read_only: true,
+  tool_calls: [
+    {
+      tool: "contract_rag",
+      arguments: { incident_id: "INC-F1-01", top_k: 5 },
+      ok: true,
+      summary: "Retrieved 1 verified bbox citation",
+      latency_ms: 8.4,
+      read_only: true,
+      result: { matches: 1 },
+      citations: [],
+      error: null,
+    },
+  ],
+  citations: [
+    {
+      pdf_id: "CONTRACT-IBERPLAST-SLA",
+      doc_type: "customer_sla",
+      entity_id: "CUST-IBERPLAST",
+      clause_id: "11.3",
+      page_number: 2,
+      bbox_json: [0.08, 0.24, 0.92, 0.36],
+      verbatim_quote:
+        "Clause 11.3: Maritime storm >= 3.5 m wave height waives VIP stoppage penalty.",
+      verified: true,
+      source: "contract_pdf",
+    },
+  ],
+  rate_limit_remaining: 19,
+};
+
+export const nodeAuditFixture = {
+  count: 2,
+  total_cost_eur: 0.0,
+  total_latency_ms: 148.5,
+  runs: [
+    {
+      run_id: "audit-run-1",
+      incident_id: "INC-F1-01",
+      thread_id: "thread-INC-F1-01",
+      branch_id: "v1",
+      node_name: "optimizer",
+      status: "completed",
+      input: { horizon_hours: 72, hubs: 18 },
+      output: { status: "OPTIMAL", pareto_plans: 3 },
+      prompt_hash: shaA,
+      cost_eur: 0.0,
+      latency_ms: 112.0,
+      llm_calls: 0,
+      cache_hits: 0,
+      fallback_used: false,
+      role: "Operations Optimizer",
+      subgraph: "SG-2 · Optimization",
+      source: "replay",
+      created_at: "2026-12-22T12:00:00Z",
+    },
+    {
+      run_id: "audit-run-2",
+      incident_id: "INC-F1-01",
+      thread_id: "thread-INC-F1-01",
+      branch_id: "v1",
+      node_name: "contracts_rag_agent",
+      status: "completed",
+      input: { incident_id: "INC-F1-01" },
+      output: { contradictions: 1, bboxes_verified: true },
+      prompt_hash: shaB,
+      cost_eur: 0.0,
+      latency_ms: 36.5,
+      llm_calls: 0,
+      cache_hits: 1,
+      fallback_used: false,
+      role: "Legal RAG Counsel",
+      subgraph: "SG-1 · Evidence",
+      source: "replay",
+      created_at: "2026-12-22T11:59:59Z",
+    },
+  ],
+};

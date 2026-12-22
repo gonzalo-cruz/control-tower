@@ -18,6 +18,8 @@ import {
   GRAPH_PIPELINE_NODES,
   type GraphNodeId,
   type InspectorTab,
+  type NodeAuditRecord,
+  type NodeAuditResponse,
 } from "@/types/control-tower";
 import {
   CACHED_CHECKPOINT_LABEL,
@@ -37,6 +39,12 @@ import {
   type FlowNodeData,
   type SelectedNodeRef,
 } from "@/lib/graph-layout";
+import {
+  GRAPH_ROLE_SUBGRAPH_MAP,
+  buildFallbackNodeAuditResponse,
+  buildRoleSubgraphNarration,
+} from "@/lib/v21-theatre";
+import { fetchIncidentNodeAudit } from "@/lib/api";
 import { AGENT_GRAPH_NODE_TYPES } from "@/components/graph/AgentFlowNodes";
 import { CtButton } from "@/components/ui/Primitives";
 
@@ -44,7 +52,10 @@ export interface AgentGraphPanelProps {
   graphStore: GraphStoreState;
   onSelectBranch: (branchId: string) => void;
   onJumpToTab?: (tab: InspectorTab) => void;
+  adminApiKey?: string;
 }
+
+type GraphSubView = "tree" | "narrator" | "audit";
 
 const NODE_META = new Map(GRAPH_PIPELINE_NODES.map((n) => [n.id, n]));
 const SHARED_PREFIX_NODE_SET: ReadonlySet<GraphNodeId> = new Set(
@@ -208,6 +219,7 @@ function NodeInspector({
   onJumpToTab,
 }: NodeInspectorProps) {
   const meta = NODE_META.get(nodeId);
+  const roleMeta = GRAPH_ROLE_SUBGRAPH_MAP[nodeId];
   const exec = branch.nodes[nodeId];
   const jumpTab = targetTabForNode(nodeId);
   const tokenBadge = formatTokenBadge(exec.totalTokens, exec.cached);
@@ -231,7 +243,7 @@ function NodeInspector({
             </span>
           </div>
           <p className="ct-measure text-[10px] text-muted mt-[2px]">
-            {nodeId}
+            {roleMeta.subgraph} · {roleMeta.role} · {nodeId}
           </p>
         </div>
         <button
@@ -340,13 +352,69 @@ export function AgentGraphPanel({
   graphStore,
   onSelectBranch,
   onJumpToTab,
+  adminApiKey,
 }: AgentGraphPanelProps) {
   const [selectedNode, setSelectedNode] = useState<SelectedNodeRef | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [subView, setSubView] = useState<GraphSubView>("tree");
+  const [auditData, setAuditData] = useState<NodeAuditResponse | null>(null);
+  const [auditSource, setAuditSource] = useState<"live" | "fallback">("fallback");
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [selectedAuditRun, setSelectedAuditRun] = useState<NodeAuditRecord | null>(
+    null,
+  );
 
   const activeBranch = getActiveBranch(graphStore);
   const baselineBranch = graphStore.branches[DEFAULT_BRANCH_ID];
   const isFork = activeBranch.branchId !== DEFAULT_BRANCH_ID;
+
+  const narratedSteps = useMemo(
+    () => buildRoleSubgraphNarration(activeBranch),
+    [activeBranch],
+  );
+
+  const fallbackAudit = useMemo(
+    () => buildFallbackNodeAuditResponse(graphStore, activeBranch.branchId),
+    [activeBranch.branchId, graphStore],
+  );
+
+  const loadNodeAudit = useCallback(async () => {
+    if (!graphStore.incidentId || !graphStore.threadId) {
+      setAuditData(fallbackAudit);
+      setAuditSource("fallback");
+      return;
+    }
+    setAuditLoading(true);
+    try {
+      const response = await fetchIncidentNodeAudit({
+        incidentId: graphStore.incidentId,
+        threadId: graphStore.threadId,
+        branchId: activeBranch.branchId,
+        adminApiKey,
+      });
+      setAuditData(response);
+      setAuditSource("live");
+    } catch {
+      setAuditData(fallbackAudit);
+      setAuditSource("fallback");
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [
+    activeBranch.branchId,
+    adminApiKey,
+    fallbackAudit,
+    graphStore.incidentId,
+    graphStore.threadId,
+  ]);
+
+  useEffect(() => {
+    if (subView === "audit") {
+      void loadNodeAudit();
+    }
+  }, [subView, loadNodeAudit]);
+
+  const effectiveAudit = auditData ?? fallbackAudit;
 
   /* Shared prefix nodes exist once in the canvas, so keep them aligned to the active branch. */
   const effectiveSelectedNode = useMemo<SelectedNodeRef | null>(() => {
@@ -519,46 +587,265 @@ export function AgentGraphPanel({
         </div>
       </div>
 
+      {/* Sub-view Switcher: Git Tree | Role/Subgraph Narrator | Node Replay Audit */}
+      <div
+        role="tablist"
+        aria-label="Execution inspector sub-views"
+        className="grid grid-cols-3 border border-rule-2 bg-paper-3"
+      >
+        {(
+          [
+            { id: "tree", label: "Git Tree" },
+            { id: "narrator", label: "Role Narrator" },
+            { id: "audit", label: `Node Replay (${effectiveAudit.count})` },
+          ] as const
+        ).map((item, idx) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            data-testid={`graph-subview-${item.id}`}
+            aria-selected={subView === item.id}
+            onClick={() => setSubView(item.id)}
+            className={`py-[5px] px-xs ct-measure text-[10px] font-medium transition-colors duration-micro ease-ct-out cursor-pointer ${
+              idx > 0 ? "border-l border-rule" : ""
+            } ${
+              subView === item.id
+                ? "bg-paper-2 text-ink"
+                : "bg-transparent text-muted hover:text-ink"
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
       {/* Git-style Branch Switcher */}
       {branchStrip}
 
       {/* Frosted zero-recompute proof banner when viewing a fork */}
       {cachedBanner}
 
-      {/* Inline React Flow interactive canvas */}
-      <div className="border border-rule bg-paper-3 h-[356px] xl:h-[392px] w-full relative overflow-hidden">
-        <ReactFlowProvider>
-          <FlowCanvasInner
-            nodes={layout.nodes as Node<FlowNodeData>[]}
-            edges={layout.edges as Edge[]}
-            branchCount={graphStore.branchOrder.length}
-            activeBranchId={graphStore.activeBranchId}
-            expanded={false}
-            onNodeClick={handleNodeClick}
-          />
-        </ReactFlowProvider>
-      </div>
+      {subView === "tree" ? (
+        <>
+          {/* Inline React Flow interactive canvas */}
+          <div className="border border-rule bg-paper-3 h-[340px] xl:h-[376px] w-full relative overflow-hidden">
+            <ReactFlowProvider>
+              <FlowCanvasInner
+                nodes={layout.nodes as Node<FlowNodeData>[]}
+                edges={layout.edges as Edge[]}
+                branchCount={graphStore.branchOrder.length}
+                activeBranchId={graphStore.activeBranchId}
+                expanded={false}
+                onNodeClick={handleNodeClick}
+              />
+            </ReactFlowProvider>
+          </div>
 
-      {/* Click-to-inspect Node Drawer */}
-      {effectiveSelectedNode ? (
-        <NodeInspector
-          branch={inspectedBranch}
-          nodeId={effectiveSelectedNode.nodeId}
-          onClose={() => setSelectedNode(null)}
-          onJumpToTab={onJumpToTab}
-        />
-      ) : (
-        <div className="flex flex-wrap items-center justify-between gap-xs text-[11px] text-muted">
-          <span className="ct-measure">
-            {activeBranch.branchId} · {activeBranch.eventCount} ev ·{" "}
-            {graphStore.branchOrder.length} branch
-            {graphStore.branchOrder.length === 1 ? "" : "es"}
-          </span>
-          <span className="ct-measure text-success">
-            Dashed green: MILP waiver ROI loop
-          </span>
-        </div>
-      )}
+          {/* Click-to-inspect Node Drawer */}
+          {effectiveSelectedNode ? (
+            <NodeInspector
+              branch={inspectedBranch}
+              nodeId={effectiveSelectedNode.nodeId}
+              onClose={() => setSelectedNode(null)}
+              onJumpToTab={onJumpToTab}
+            />
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-xs text-[11px] text-muted">
+              <span className="ct-measure">
+                {activeBranch.branchId} · {activeBranch.eventCount} ev ·{" "}
+                {graphStore.branchOrder.length} branch
+                {graphStore.branchOrder.length === 1 ? "" : "es"}
+              </span>
+              <span className="ct-measure text-success">
+                Dashed green: MILP waiver ROI loop
+              </span>
+            </div>
+          )}
+        </>
+      ) : null}
+
+      {subView === "narrator" ? (
+        <section
+          data-testid="role-subgraph-narrator"
+          aria-label="Role and subgraph narrated sidebar"
+          className="border border-rule bg-paper-3 divide-y divide-rule"
+        >
+          {(
+            [
+              "SG-1 · Evidence",
+              "SG-2 · Optimization",
+              "SG-3 · Verification",
+              "SG-4 · Execution",
+            ] as const
+          ).map((subgraphName) => {
+            const groupSteps = narratedSteps.filter(
+              (step) => step.subgraph === subgraphName,
+            );
+            return (
+              <div key={subgraphName} className="p-xs flex flex-col gap-2xs">
+                <div className="flex items-center justify-between gap-xs">
+                  <span className="ct-measure text-[10px] font-medium uppercase tracking-[0.06em] text-accent-2">
+                    {subgraphName}
+                  </span>
+                  <span className="ct-measure text-[9.5px] text-muted">
+                    {groupSteps.filter((s) => s.status === "completed" || s.cached).length}/
+                    {groupSteps.length} done
+                  </span>
+                </div>
+                <ol className="flex flex-col gap-[6px]">
+                  {groupSteps.map((step) => (
+                    <li
+                      key={step.nodeId}
+                      className="border border-rule bg-paper px-xs py-[6px] flex flex-col gap-[3px]"
+                    >
+                      <div className="flex items-center justify-between gap-xs">
+                        <span className="text-[11px] font-medium text-ink">
+                          {step.role}
+                        </span>
+                        <div className="flex items-center gap-[5px] shrink-0">
+                          <span className="ct-measure text-[9.5px] text-muted">
+                            {step.cached
+                              ? "0 ms CACHED"
+                              : step.durationMs !== null
+                                ? formatDurationBadge(step.durationMs, false)
+                                : "—"}
+                          </span>
+                          <span
+                            className={`ct-measure text-[9.5px] uppercase ${statusTextClass(
+                              step.cached ? "cached" : step.status,
+                            )}`}
+                          >
+                            {step.cached ? "cached" : step.status}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-ink-2 leading-snug">
+                        {step.narration}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            );
+          })}
+        </section>
+      ) : null}
+
+      {subView === "audit" ? (
+        <section
+          data-testid="node-replay-audit-inspector"
+          aria-label="Per-node replay audit inspector"
+          className="flex flex-col gap-xs"
+        >
+          <div className="border border-rule bg-paper-2 px-sm py-xs flex items-center justify-between gap-xs">
+            <div className="ct-measure text-[10px] text-ink-2">
+              {effectiveAudit.count} runs · €{effectiveAudit.total_cost_eur.toFixed(2)} ·{" "}
+              {Math.round(effectiveAudit.total_latency_ms)} ms
+            </div>
+            <div className="flex items-center gap-xs">
+              <span className="ct-measure text-[9.5px] text-muted">
+                {auditSource === "live" ? "/audit API" : "replay trace"}
+              </span>
+              <button
+                type="button"
+                disabled={auditLoading}
+                onClick={() => void loadNodeAudit()}
+                className="ct-measure text-[10px] px-[6px] py-[1px] border border-rule-2 bg-paper text-ink-2 hover:text-ink cursor-pointer"
+              >
+                {auditLoading ? "…" : "Reload"}
+              </button>
+            </div>
+          </div>
+
+          {effectiveAudit.runs.length === 0 ? (
+            <div className="border border-rule bg-paper-3 p-sm text-xs text-muted">
+              Run an incident or activate Crisis Mode to inspect per-node inputs,
+              outputs, prompt SHA-256 hashes, cost, and cache hits.
+            </div>
+          ) : (
+            <div className="border border-rule bg-paper-3 divide-y divide-rule">
+              {effectiveAudit.runs.map((run) => {
+                const isSelected = selectedAuditRun?.run_id === run.run_id;
+                return (
+                  <div key={run.run_id} className="bg-paper">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedAuditRun(isSelected ? null : run)
+                      }
+                      className={`w-full text-left px-sm py-xs flex items-center justify-between gap-xs hover:bg-paper-2 cursor-pointer ${
+                        isSelected ? "bg-paper-2" : ""
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-xs">
+                          <span className="ct-measure text-[11px] font-medium text-ink">
+                            {run.node_name}
+                          </span>
+                          <span className="ct-measure text-[9.5px] text-accent-2">
+                            {run.role || run.subgraph || run.branch_id}
+                          </span>
+                        </div>
+                        <span className="ct-measure text-[9.5px] text-muted">
+                          prompt:{run.prompt_hash.slice(0, 12)} · calls:{run.llm_calls} · cache:
+                          {run.cache_hits}
+                        </span>
+                      </div>
+                      <div className="text-right shrink-0 ct-measure text-[10px]">
+                        <span className={statusTextClass(run.status)}>
+                          {run.status}
+                        </span>
+                        <span className="block text-muted">
+                          {Math.round(run.latency_ms)} ms · €{run.cost_eur.toFixed(2)}
+                        </span>
+                      </div>
+                    </button>
+
+                    {isSelected ? (
+                      <div
+                        data-testid="node-replay-audit-detail"
+                        className="px-sm py-xs border-t border-rule bg-paper-3 flex flex-col gap-xs"
+                      >
+                        <div className="grid grid-cols-2 gap-xs ct-measure text-[10px]">
+                          <div>
+                            <span className="text-muted block">Prompt SHA-256</span>
+                            <span className="text-ink-2 break-all">
+                              {run.prompt_hash.slice(0, 24)}…
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-muted block">Subgraph / Source</span>
+                            <span className="text-ink-2">
+                              {run.subgraph || "core"} / {run.source}
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <span className="ct-measure text-[9.5px] uppercase text-muted-2">
+                            Input snapshot
+                          </span>
+                          <pre className="mt-[2px] p-xs border border-rule bg-paper ct-measure text-[10px] text-ink-2 overflow-x-auto max-h-[110px]">
+                            {JSON.stringify(run.input, null, 2)}
+                          </pre>
+                        </div>
+                        <div>
+                          <span className="ct-measure text-[9.5px] uppercase text-muted-2">
+                            Output snapshot
+                          </span>
+                          <pre className="mt-[2px] p-xs border border-rule bg-paper ct-measure text-[10px] text-success overflow-x-auto max-h-[110px]">
+                            {JSON.stringify(run.output, null, 2)}
+                          </pre>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : null}
 
       {/* Expandable Fullscreen Multi-Branch Git Tree Modal */}
       {expanded ? (

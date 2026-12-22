@@ -1,5 +1,11 @@
 import type { Layer } from "@deck.gl/core";
-import { ArcLayer, ColumnLayer, PathLayer, ScatterplotLayer } from "@deck.gl/layers";
+import {
+  ArcLayer,
+  ColumnLayer,
+  PathLayer,
+  ScatterplotLayer,
+  TextLayer,
+} from "@deck.gl/layers";
 import { TripsLayer } from "@deck.gl/geo-layers";
 import { DECK_COLOR_TOKENS } from "@/lib/map-theme";
 import {
@@ -10,17 +16,26 @@ import {
   type DeckLayerVisibility,
   type DgtPinDatum,
   type GhostTrailSegmentDatum,
+  type HubLabelDatum,
   type InventoryColumnDatum,
   type OsrmTrackDatum,
+  type PortQueueDatum,
   type PreparedDeckScene,
   type SeaArcDatum,
+  type SeaConvoyTripDatum,
+  type SeaLaneTrackDatum,
+  type StormOverlayDatum,
 } from "@/lib/deck-scene";
 
 export interface DeckStaticLayerBundle {
   osrmTracks: Layer | null;
+  seaLaneTracks: Layer | null;
   ghostTrails: Layer | null;
+  stormOverlay: Layer | null;
+  portQueues: Layer | null;
   calmSeaArcs: Layer | null;
   columns: Layer | null;
+  hubLabels: Layer | null;
   dgtPins: Layer | null;
 }
 
@@ -38,6 +53,9 @@ export function hasAnimatedDeckLayers(
   visibility: DeckLayerVisibility,
 ): boolean {
   if (visibility.trips && scene.trips.length > 0) {
+    return true;
+  }
+  if (visibility.seaLanes && scene.seaLaneTrips.length > 0) {
     return true;
   }
   if (visibility.arcs && scene.stormFracturedCount > 0 && scene.seaArcs.length > 0) {
@@ -312,7 +330,154 @@ export function buildStaticDeckLayers(
         })
       : null;
 
-  return { osrmTracks, ghostTrails, calmSeaArcs, columns, dgtPins };
+  const seaLaneTracks =
+    visibility.seaLanes && scene.seaLaneTracks.length > 0
+      ? new PathLayer<SeaLaneTrackDatum>({
+          id: "ct-deck-sea-lane-tracks",
+          data: scene.seaLaneTracks,
+          getPath: (d) => d.path,
+          getColor: (d) =>
+            d.stormFractured
+              ? DECK_COLOR_TOKENS.seaLaneTrackStorm!
+              : d.elevatedSwell
+                ? DECK_COLOR_TOKENS.seaLaneTrackWarn!
+                : DECK_COLOR_TOKENS.seaLaneTrackCalm!,
+          getWidth: (d) => (d.stormFractured ? 2.6 : d.elevatedSwell ? 2.1 : 1.5),
+          widthUnits: "pixels",
+          widthMinPixels: 1,
+          capRounded: true,
+          jointRounded: true,
+          pickable: false,
+        })
+      : null;
+
+  const stormOverlay =
+    visibility.stormOverlay && scene.stormCells.length > 0
+      ? new ScatterplotLayer<StormOverlayDatum>({
+          id: "ct-deck-storm-overlay",
+          data: scene.stormCells,
+          getPosition: (d) => d.position,
+          getRadius: (d) => d.radiusMeters,
+          getFillColor: (d) => d.fillColor,
+          getLineColor: (d) => d.strokeColor,
+          stroked: true,
+          filled: true,
+          lineWidthMinPixels: 1.4,
+          radiusMinPixels: 14,
+          radiusMaxPixels: 64,
+          pickable: true,
+          onHover: ({ object }) => {
+            if (!object) {
+              onHover(null);
+              return;
+            }
+            onHover({
+              kind: "storm_cell",
+              title: `${object.isStorm ? "MARINE STORM" : "HIGH SWELL"} · ${object.city}`,
+              subtitle: `${object.basin} Open-Meteo Marine overlay`,
+              metrics: [
+                {
+                  label: "Wave",
+                  value: `${object.waveHeightM.toFixed(1)} m`,
+                  tone: object.isStorm ? "error" : "warn",
+                },
+                {
+                  label: "Gusts",
+                  value: `${object.windGustsKmh} km/h`,
+                  tone: object.windGustsKmh >= 85 ? "error" : "warn",
+                },
+                {
+                  label: "Port",
+                  value: object.nodeId,
+                },
+              ],
+            });
+          },
+        })
+      : null;
+
+  const portQueues =
+    visibility.portQueues && scene.portQueues.length > 0
+      ? new ScatterplotLayer<PortQueueDatum>({
+          id: "ct-deck-port-queues",
+          data: scene.portQueues,
+          getPosition: (d) => d.position,
+          getRadius: (d) => d.radiusMeters,
+          getFillColor: (d) => d.color,
+          getLineColor: DECK_COLOR_TOKENS.dgtStroke!,
+          stroked: true,
+          filled: true,
+          lineWidthMinPixels: 1.5,
+          radiusMinPixels: 4.5,
+          radiusMaxPixels: 14,
+          pickable: true,
+          onHover: ({ object }) => {
+            if (!object) {
+              onHover(null);
+              return;
+            }
+            onHover({
+              kind: "port_queue",
+              title: `PORT QUEUE · ${object.city} (${object.country})`,
+              subtitle: object.cause,
+              metrics: [
+                {
+                  label: "Vessels",
+                  value: `${object.vesselsWaiting} queued`,
+                  tone:
+                    object.severity === "critical"
+                      ? "error"
+                      : object.severity === "congested"
+                        ? "warn"
+                        : "accent",
+                },
+                {
+                  label: "Avg wait",
+                  value: `${object.avgWaitHours.toFixed(1)} h`,
+                },
+                {
+                  label: "Port",
+                  value: object.nodeId,
+                },
+              ],
+            });
+          },
+        })
+      : null;
+
+  const hubLabels =
+    visibility.hubLabels && scene.hubLabels.length > 0
+      ? new TextLayer<HubLabelDatum>({
+          id: "ct-deck-hub-ttb-labels",
+          data: scene.hubLabels,
+          getPosition: (d) => d.position,
+          getText: (d) => d.text,
+          getColor: (d) => d.color,
+          getSize: (d) => (d.priority >= 3 ? 11.5 : 10.5),
+          sizeUnits: "pixels",
+          fontFamily: "JetBrains Mono, ui-monospace, monospace",
+          fontWeight: 600,
+          background: true,
+          getBackgroundColor: DECK_COLOR_TOKENS.labelBg!,
+          backgroundPadding: [4, 2, 4, 2],
+          getTextAnchor: "middle",
+          getAlignmentBaseline: "bottom",
+          billboard: true,
+          pickable: false,
+        })
+      : null;
+
+  return {
+    osrmTracks,
+    seaLaneTracks,
+    ghostTrails,
+    stormOverlay,
+    portQueues,
+    calmSeaArcs,
+    columns,
+    hubLabels,
+    dgtPins,
+  };
 }
 
 /**
@@ -339,6 +504,77 @@ export function buildDeckLayers(
   const stormWave = reducedMotion
     ? 0.5
     : 0.5 + 0.5 * Math.sin((currentTime / 14) * Math.PI * 2);
+
+  if (bundle.stormOverlay) {
+    layers.push(bundle.stormOverlay);
+  }
+
+  if (bundle.seaLaneTracks) {
+    layers.push(bundle.seaLaneTracks);
+  }
+
+  if (visibility.seaLanes && scene.seaLaneTrips.length > 0) {
+    layers.push(
+      new TripsLayer<SeaConvoyTripDatum>({
+        id: "ct-deck-sea-lane-trips",
+        data: scene.seaLaneTrips,
+        getPath: (d) => d.path,
+        getTimestamps: (d) => d.timestamps,
+        getColor: (d) =>
+          d.stormFractured
+            ? DECK_COLOR_TOKENS.seaTripStorm!
+            : d.elevatedSwell
+              ? DECK_COLOR_TOKENS.seaTripWarn!
+              : DECK_COLOR_TOKENS.seaTripCalm!,
+        currentTime,
+        trailLength: 32,
+        fadeTrail: true,
+        widthUnits: "pixels",
+        getWidth: (d) => (d.stormFractured ? 4.2 : 3.8),
+        widthMinPixels: 2.5,
+        capRounded: true,
+        jointRounded: true,
+        pickable: true,
+        onHover: ({ object }) => {
+          if (!object) {
+            onHover(null);
+            return;
+          }
+          onHover({
+            kind: "sea_convoy",
+            title: `SEA CONVOY · ${object.sourceNodeId} -> ${object.targetNodeId}`,
+            subtitle: `${object.corridor} (${object.basin})`,
+            metrics: [
+              {
+                label: "Status",
+                value: object.stormFractured
+                  ? "STORM HOLD"
+                  : object.elevatedSwell
+                    ? "SWELL WARN"
+                    : "UNDERWAY",
+                tone: object.stormFractured
+                  ? "error"
+                  : object.elevatedSwell
+                    ? "warn"
+                    : "accent",
+              },
+              {
+                label: "Wave",
+                value:
+                  object.waveHeightM !== null
+                    ? `${object.waveHeightM.toFixed(1)} m`
+                    : "1.4 m",
+              },
+              {
+                label: "Lane",
+                value: object.edgeId.replace("EDGE-", "").replace("-SEA", ""),
+              },
+            ],
+          });
+        },
+      }),
+    );
+  }
 
   if (bundle.osrmTracks) {
     layers.push(bundle.osrmTracks);
@@ -511,6 +747,14 @@ export function buildDeckLayers(
 
   if (bundle.columns) {
     layers.push(bundle.columns);
+  }
+
+  if (bundle.portQueues) {
+    layers.push(bundle.portQueues);
+  }
+
+  if (bundle.hubLabels) {
+    layers.push(bundle.hubLabels);
   }
 
   if (visibility.dgt && scene.dgtPins.length > 0) {
