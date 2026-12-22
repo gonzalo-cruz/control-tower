@@ -10,6 +10,7 @@ mode — are rejected at validation time rather than at first request.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -38,6 +39,13 @@ DEFAULT_DATABASE_URL = (
 )
 DEFAULT_MLFLOW_TRACKING_URI = "http://localhost:5000"
 DEFAULT_CORS_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+DEFAULT_ENABLED_PLUGINS: tuple[str, ...] = (
+    "csv_topology_import",
+    "webhook_events",
+    "pdf_folder_watcher",
+    "mock_erp_odata",
+)
+_PLUGIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 _MIN_ADMIN_KEY_LENGTH = 16
 
@@ -168,6 +176,9 @@ class Settings(BaseSettings):
     mlflow_tracking_uri: str = DEFAULT_MLFLOW_TRACKING_URI
     cors_allowed_origins: str = DEFAULT_CORS_ALLOWED_ORIGINS
     rate_limit_requests_per_minute: int = Field(default=120, ge=1, le=10000)
+
+    # Local trusted plugin kit (D25): comma-separated plugin entry-point names.
+    enabled_plugins: str = ",".join(DEFAULT_ENABLED_PLUGINS)
 
     @field_validator(
         "app_mode", "decision_engine", "external_feeds_mode", mode="before"
@@ -378,6 +389,37 @@ class Settings(BaseSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return 120
         return value
+
+    @field_validator("enabled_plugins", mode="before")
+    @classmethod
+    def _blank_enabled_plugins_uses_default(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return ",".join(DEFAULT_ENABLED_PLUGINS)
+        return value
+
+    @field_validator("enabled_plugins")
+    @classmethod
+    def _validate_enabled_plugins(cls, value: str) -> str:
+        names: list[str] = []
+        for raw in value.split(","):
+            name = raw.strip().lower()
+            if not name:
+                continue
+            if not _PLUGIN_NAME_RE.fullmatch(name):
+                raise ValueError(
+                    "ENABLED_PLUGINS entries must be lower_snake_case plugin names; "
+                    f"got {raw!r}"
+                )
+            if name not in names:
+                names.append(name)
+        if not names:
+            raise ValueError("ENABLED_PLUGINS must name at least one plugin")
+        return ",".join(names)
+
+    @property
+    def enabled_plugin_names(self) -> tuple[str, ...]:
+        """Parse validated ``ENABLED_PLUGINS`` into ordered plugin names."""
+        return tuple(name for name in self.enabled_plugins.split(",") if name)
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod
