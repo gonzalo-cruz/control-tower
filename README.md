@@ -8,6 +8,8 @@
 
 ## 2.5D Operations Theatre & Public Surfaces
 
+> **65-second Live Product Demo (1080p):** [Watch `iberian-control-tower-promo.mp4`](docs/assets/iberian-control-tower-promo.mp4) *(recorded end-to-end in controlled Live mode with DeepSeek System 2, OR-Tools MILP, TypeSafe Jev System 1, and seeded Crisis Mode).*
+
 ![2.5D Iberian Operations Theatre scrubbing the 72-hour Cartagena cascade](docs/assets/theatre-cascade.gif)
 
 *S1 Cartagena 72 h outage + Mediterranean storm in Replay mode (`€0.00`, zero API keys): scrubbing `T+0 → T+72 h` drains the Valencia 3D buffer tower at `T+18 h`, triggers the VIP IberPlast furnace-restart cliff, and drives cumulative bleed beyond `€184k` without intervention.*
