@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import { ControlTowerShell } from "@/components/shell/ControlTowerShell";
+import { LivePresenterDock } from "@/components/presenter/LivePresenterDock";
 
 function ShellFallback() {
   return (
@@ -17,6 +18,7 @@ export default function HomePage() {
   return (
     <Suspense fallback={<ShellFallback />}>
       <ControlTowerShell />
+      <LivePresenterDock />
     </Suspense>
   );
 }

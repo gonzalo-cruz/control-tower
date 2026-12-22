@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import type {
   AppRuntimeMode,
   ControlTowerView,
@@ -104,6 +105,30 @@ export function CommandRail({
             >
               Forensics
             </button>
+          </nav>
+
+          <nav
+            aria-label="Public portfolio pages"
+            className="hidden md:inline-flex items-center gap-2xs text-xs ct-measure"
+          >
+            <Link
+              href="/case-study"
+              className="px-xs py-[4px] border border-transparent text-muted hover:text-ink hover:border-rule no-underline whitespace-nowrap"
+            >
+              Case Study
+            </Link>
+            <Link
+              href="/evals"
+              className="px-xs py-[4px] border border-transparent text-muted hover:text-ink hover:border-rule no-underline whitespace-nowrap"
+            >
+              Evals
+            </Link>
+            <Link
+              href="/replay"
+              className="px-xs py-[4px] border border-transparent text-muted hover:text-ink hover:border-rule no-underline whitespace-nowrap"
+            >
+              Replay
+            </Link>
           </nav>
         </div>
 
