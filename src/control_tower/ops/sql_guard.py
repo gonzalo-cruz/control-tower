@@ -123,10 +123,9 @@ _DANGEROUS_FUNCTIONS: Final[frozenset[str]] = frozenset(
         "table_to_xml",
     }
 )
-_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
-_QUALIFIED_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b"
-)
+_WORD_FULL_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*|[().,;]")
+_PUNCTUATION: Final[frozenset[str]] = frozenset({".", "(", ")", ",", ";"})
 _SYSTEM_SCHEMAS: Final[frozenset[str]] = frozenset(
     {"pg_catalog", "information_schema", "pg_toast"}
 )
@@ -200,18 +199,29 @@ def _strip_sql_literals_and_comments(sql: str) -> str:
         if char == '"':
             index += 1
             closed = False
+            chars: list[str] = []
             while index < length:
                 if sql[index] == '"':
                     if index + 1 < length and sql[index + 1] == '"':
+                        chars.append('"')
                         index += 2
                         continue
                     closed = True
                     index += 1
                     break
+                chars.append(sql[index])
                 index += 1
             if not closed:
                 raise ReadOnlySqlViolationError("unterminated quoted SQL identifier")
-            out.append(" __quoted_identifier__ ")
+            identifier = "".join(chars)
+            if not _WORD_FULL_RE.fullmatch(identifier):
+                raise ReadOnlySqlViolationError(
+                    f"unsupported quoted SQL identifier: {identifier!r}"
+                )
+            # Keep quoted identifier text visible to the token/table validator
+            # instead of masking it with a placeholder that could hide
+            # public.users or "pg_catalog"."pg_authid".
+            out.append(f" {identifier} ")
             continue
         if char == "$":
             match = re.match(r"\$[A-Za-z0-9_]*\$", sql[index:])
@@ -226,6 +236,76 @@ def _strip_sql_literals_and_comments(sql: str) -> str:
         out.append(char)
         index += 1
     return "".join(out)
+
+
+def _validate_table_reference(tokens: list[str], start: int) -> None:
+    """Validate one table reference following FROM/JOIN/comma in a SELECT."""
+    index = start
+    while index < len(tokens) and tokens[index].upper() in {"LATERAL", "ONLY"}:
+        index += 1
+    if index >= len(tokens):
+        return
+    head = tokens[index]
+    if head == "(":
+        # Parenthesized table/subquery: a bare table reference inside parens
+        # (for example ``FROM ONLY (public.users)``) is still validated.
+        _validate_table_reference(tokens, index + 1)
+        return
+    if not _WORD_FULL_RE.fullmatch(head):
+        return
+    upper = head.upper()
+    if upper in {
+        "SELECT",
+        "WHERE",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "ON",
+        "USING",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "WINDOW",
+        "FOR",
+    }:
+        return
+    parts = [head]
+    index += 1
+    while (
+        index + 1 < len(tokens)
+        and tokens[index] == "."
+        and _WORD_FULL_RE.fullmatch(tokens[index + 1]) is not None
+    ):
+        parts.append(tokens[index + 1])
+        index += 2
+    if index < len(tokens) and tokens[index] == "(":
+        raise ReadOnlySqlViolationError(
+            "table-valued functions are not allowed: " + ".".join(parts)
+        )
+    if len(parts) > 2:
+        raise ReadOnlySqlViolationError(
+            "three-part table references are not allowed: " + ".".join(parts)
+        )
+    if len(parts) == 2:
+        schema = parts[0].lower()
+        table = parts[1].lower()
+        if schema in _SYSTEM_SCHEMAS or schema.startswith("pg_"):
+            raise ReadOnlySqlViolationError(
+                f"system schema access is forbidden: {schema}"
+            )
+        qualified = f"{schema}.{table}"
+        if qualified not in ALLOWED_TABLES:
+            raise ReadOnlySqlViolationError(f"table is not allowlisted: {qualified}")
 
 
 def validate_read_only_sql(sql: str) -> str:
@@ -256,7 +336,8 @@ def validate_read_only_sql(sql: str) -> str:
     statement = non_empty[0]
     if ";" in statement:
         raise ReadOnlySqlViolationError("semicolons are not allowed inside a statement")
-    tokens = [match.group(0) for match in _WORD_RE.finditer(statement)]
+    raw_tokens = _TOKEN_RE.findall(statement)
+    tokens = [token for token in raw_tokens if token not in _PUNCTUATION]
     if not tokens:
         raise ReadOnlySqlViolationError("SQL query has no tokens")
     first = tokens[0].upper()
@@ -278,26 +359,13 @@ def validate_read_only_sql(sql: str) -> str:
         )
     if any(token.startswith("pg_") for token in lowered):
         raise ReadOnlySqlViolationError("pg_* system identifiers are forbidden")
-    for match in _QUALIFIED_RE.finditer(statement):
-        schema = match.group(1).lower()
-        table = match.group(2).lower()
-        if schema in _SYSTEM_SCHEMAS or schema.startswith("pg_"):
-            raise ReadOnlySqlViolationError(
-                f"system schema access is forbidden: {schema}"
-            )
-        if schema in {"erp", "rag", "audit", "watchdog", "memory", "ops"}:
-            qualified = f"{schema}.{table}"
-            if schema in _ALLOWED_SCHEMAS and qualified not in ALLOWED_TABLES:
-                raise ReadOnlySqlViolationError(
-                    f"table is not allowlisted: {qualified}"
-                )
-        elif schema in _ALLOWED_SCHEMAS:
-            qualified = f"{schema}.{table}"
-            if qualified not in ALLOWED_TABLES:
-                raise ReadOnlySqlViolationError(
-                    f"table is not allowlisted: {qualified}"
-                )
-    return statement.strip()
+    for index, token in enumerate(raw_tokens):
+        if token.upper() in {"FROM", "JOIN", ","}:
+            _validate_table_reference(raw_tokens, index + 1)
+    original = sql.strip()
+    if original.endswith(";"):
+        original = original[:-1].rstrip()
+    return original
 
 
 def _json_safe(value: Any) -> Any:

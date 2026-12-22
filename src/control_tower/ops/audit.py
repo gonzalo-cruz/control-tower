@@ -277,6 +277,15 @@ def _event_name_and_data(event: Any) -> tuple[str, dict[str, Any]]:
     return "", {}
 
 
+def _output_keys_from_event(data: Mapping[str, Any]) -> list[str]:
+    output_keys_raw = data.get("output_keys") or ()
+    if not isinstance(output_keys_raw, Sequence) or isinstance(
+        output_keys_raw, str | bytes
+    ):
+        return []
+    return [str(item) for item in output_keys_raw if isinstance(item, str)]
+
+
 def derive_records_from_sse(
     *,
     incident_id: str,
@@ -287,16 +296,25 @@ def derive_records_from_sse(
     source: str = "replay",
     cost_eur: float = 0.0,
 ) -> tuple[NodeAuditRecord, ...]:
-    """Derive per-node audit records from normalized SSE node events."""
+    """Derive per-node audit records with progressive entry-state snapshots."""
+    parsed_events: list[tuple[str, dict[str, Any]]] = [
+        _event_name_and_data(event) for event in events
+    ]
+    produced_keys: set[str] = set()
+    for name, data in parsed_events:
+        if name == "node_completed":
+            produced_keys.update(_output_keys_from_event(data))
+    available_state: dict[str, Any] = {
+        key: value for key, value in state.items() if key not in produced_keys
+    }
     records: list[NodeAuditRecord] = []
-    pending_inputs: dict[str, Mapping[str, Any]] = {}
-    for event in events:
-        name, data = _event_name_and_data(event)
+    pending_inputs: dict[str, dict[str, Any]] = {}
+    for name, data in parsed_events:
         node = data.get("node")
         if not isinstance(node, str) or not node:
             continue
         if name == "node_started":
-            pending_inputs[node] = dict(state)
+            pending_inputs[node] = dict(available_state)
             continue
         if name != "node_completed":
             continue
@@ -306,13 +324,7 @@ def derive_records_from_sse(
             if raw_status in {"completed", "skipped", "interrupted", "failed"}
             else "completed"
         )
-        output_keys_raw = data.get("output_keys") or ()
-        output_keys = (
-            [str(item) for item in output_keys_raw if isinstance(item, str)]
-            if isinstance(output_keys_raw, Sequence)
-            and not isinstance(output_keys_raw, str | bytes)
-            else []
-        )
+        output_keys = _output_keys_from_event(data)
         output_values = {key: state.get(key) for key in output_keys if key in state}
         output_payload: dict[str, Any] = {
             "output_keys": output_keys,
@@ -320,7 +332,10 @@ def derive_records_from_sse(
         }
         if "duration_ms" in data:
             output_payload["duration_ms"] = data["duration_ms"]
-        input_payload = dict(pending_inputs.pop(node, state))
+        input_payload = pending_inputs.pop(node, dict(available_state))
+        for key in output_keys:
+            if key in state:
+                available_state[key] = state[key]
         latency_ms = float(data.get("duration_ms") or 0.0)
         prompt_hash = canonical_sha256(
             {
@@ -476,7 +491,7 @@ class NodeAuditStore:
         source: str | None = None,
         limit: int = 200,
     ) -> tuple[NodeAuditRecord, ...]:
-        """Return audit rows filtered by identity newest-oldest bounded by limit."""
+        """Return audit rows filtered by identity, newest-first bounded by limit."""
         clauses: list[str] = []
         params: list[Any] = []
         if incident_id:
@@ -499,7 +514,7 @@ class NodeAuditStore:
         params.append(resolved_limit)
         query = (
             f"SELECT {_SELECT_COLUMNS} FROM audit.node_runs{where} "  # noqa: S608
-            "ORDER BY created_at ASC, run_id ASC LIMIT %s"
+            "ORDER BY created_at DESC, run_id DESC LIMIT %s"
         )
         with connect(self.database_url) as conn:
             rows = conn.execute(query, params).fetchall()

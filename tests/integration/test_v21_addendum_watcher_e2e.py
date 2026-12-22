@@ -27,10 +27,17 @@ ENTITY_ID = "CUST-IBERPLAST"
 ADDENDUM_FILENAME = "CTR-IBERPLAST-2026-ADD.pdf"
 
 
-def _write_addendum(path: Path, *, sla: int, cliff: int, threshold: int) -> None:
+def _write_addendum(
+    path: Path,
+    *,
+    sla: int,
+    cliff: int,
+    threshold: int,
+    pdf_id: str = "CTR-IBERPLAST-2026-ADD",
+) -> None:
     spec = ContractSpec(
-        pdf_id="CTR-IBERPLAST-2026-ADD",
-        filename=ADDENDUM_FILENAME,
+        pdf_id=pdf_id,
+        filename=path.name,
         doc_type="ADDENDUM",
         entity_id=ENTITY_ID,
         entity_name="IberPlast Compounding S.L.",
@@ -40,8 +47,9 @@ def _write_addendum(path: Path, *, sla: int, cliff: int, threshold: int) -> None
             ContractPage(
                 heading="Schedule 7 - Amended Service Level Terms",
                 preamble=(
-                    "The parties agree that the original Schedule 7 penalty is "
-                    "replaced by the following amended commercial terms."
+                    f"Customer account {ENTITY_ID}. The parties agree that the "
+                    "original Schedule 7 penalty is replaced by the following "
+                    "amended commercial terms."
                 ),
                 clauses=(
                     ClauseSpec(
@@ -64,12 +72,32 @@ def _write_addendum(path: Path, *, sla: int, cliff: int, threshold: int) -> None
 def _cleanup(database_url: str) -> None:
     with connect(database_url) as conn:
         conn.execute(
-            "DELETE FROM ops.addendum_proposals WHERE source_filename = %s",
-            (ADDENDUM_FILENAME,),
+            "DELETE FROM ops.addendum_proposals "
+            "WHERE source_filename LIKE 'CTR-IBERPLAST-2026-ADD%'"
         )
         conn.execute("DELETE FROM audit.events WHERE incident_id LIKE 'addendum:ADD-%'")
         conn.execute(
             "DELETE FROM memory.decisions WHERE incident_id LIKE 'addendum:ADD-%'"
+        )
+        conn.commit()
+
+
+def _reset_state(env: dict[str, Any]) -> None:
+    database_url = env["database_url"]
+    inbox: Path = env["inbox"]
+    tmp: Path = env["tmp"]
+    _cleanup(database_url)
+    state_file = tmp / "state" / "watcher.json"
+    state_file.unlink(missing_ok=True)
+    for pdf in inbox.glob("*.pdf"):
+        pdf.unlink()
+    original = env["original"]
+    with connect(database_url) as conn:
+        conn.execute(
+            "UPDATE erp.customers SET sla_penalty_eur_per_hour = %s, "
+            "stoppage_cliff_eur = %s, stoppage_threshold_hours = %s "
+            "WHERE customer_id = %s",
+            (*original, ENTITY_ID),
         )
         conn.commit()
 
@@ -273,3 +301,105 @@ def test_addendum_watcher_scan_propose_approve_reject_and_modified_e2e(
         json={"folder": "../outside"},
     )
     assert escape.status_code == 400
+
+
+def test_addendum_proposal_staleness_rejects_second_concurrent_approval(
+    addendum_env: dict[str, Any],
+) -> None:
+    client: TestClient = addendum_env["client"]
+    inbox: Path = addendum_env["inbox"]
+    database_url: str = addendum_env["database_url"]
+    _reset_state(addendum_env)
+
+    first_path = inbox / ADDENDUM_FILENAME
+    second_path = inbox / "CTR-IBERPLAST-2026-ADD-B.pdf"
+    _write_addendum(first_path, sla=4100, cliff=99000, threshold=40)
+    _write_addendum(
+        second_path,
+        sla=4200,
+        cliff=100000,
+        threshold=42,
+        pdf_id="CTR-IBERPLAST-2026-ADD-B",
+    )
+    scan = client.post("/ops/addendum-watcher/scan")
+    assert scan.status_code == 200, scan.text
+    body = scan.json()
+    assert body["proposals_created"] == 2
+    proposals = {item["source_filename"]: item for item in body["proposals"]}
+    first_id = proposals[first_path.name]["proposal_id"]
+    second_id = proposals[second_path.name]["proposal_id"]
+
+    first_approval = client.post(
+        f"/ops/addendum-watcher/proposals/{first_id}/approve",
+        json={"actor": "v21-operator", "reason": "first addendum"},
+    )
+    assert first_approval.status_code == 200, first_approval.text
+    assert _erp_row(database_url) == (4100.0, 99000.0, 40)
+
+    stale = client.post(
+        f"/ops/addendum-watcher/proposals/{second_id}/approve",
+        json={"actor": "v21-operator", "reason": "second stale addendum"},
+    )
+    assert stale.status_code == 409
+    assert "stale" in stale.json()["detail"].lower()
+    assert _erp_row(database_url) == (4100.0, 99000.0, 40)
+    second_detail = client.get(f"/ops/addendum-watcher/proposals/{second_id}")
+    assert second_detail.status_code == 200
+    assert second_detail.json()["status"] == "pending"
+
+
+def test_addendum_scan_isolates_per_file_transaction_failures(
+    addendum_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime: ApiRuntime = addendum_env["runtime"]
+    inbox: Path = addendum_env["inbox"]
+    database_url: str = addendum_env["database_url"]
+    _reset_state(addendum_env)
+
+    one_path = inbox / "CTR-IBERPLAST-2026-ADD-ONE.pdf"
+    two_path = inbox / "CTR-IBERPLAST-2026-ADD-TWO.pdf"
+    _write_addendum(
+        one_path,
+        sla=4300,
+        cliff=101000,
+        threshold=41,
+        pdf_id="CTR-IBERPLAST-2026-ADD-ONE",
+    )
+    _write_addendum(
+        two_path,
+        sla=4400,
+        cliff=102000,
+        threshold=43,
+        pdf_id="CTR-IBERPLAST-2026-ADD-TWO",
+    )
+    watcher = runtime.addendum_watcher
+    original_process = watcher._process_addendum
+
+    def flaky_process(
+        conn: Any,
+        *,
+        pdf_path: Path,
+        item: Any,
+        customers: Any,
+    ) -> Any:
+        if item.filename.endswith("ADD-ONE.pdf"):
+            # Force a real PostgreSQL error so the per-file savepoint is
+            # exercised, not just a Python exception before the INSERT.
+            conn.execute("SELECT 1 / 0")
+        return original_process(
+            conn,
+            pdf_path=pdf_path,
+            item=item,
+            customers=customers,
+        )
+
+    monkeypatch.setattr(watcher, "_process_addendum", flaky_process)
+    result = watcher.scan()
+    assert len(result.errors) == 1
+    assert "ADD-ONE.pdf" in result.errors[0]
+    assert result.proposals_created == 1
+    assert result.proposals[0].source_filename == two_path.name
+    persisted = watcher.list_proposals(status="pending")
+    assert {item.source_filename for item in persisted} == {two_path.name}
+    assert _erp_row(database_url) == addendum_env["original"]

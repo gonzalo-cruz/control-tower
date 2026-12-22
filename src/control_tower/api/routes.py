@@ -1414,13 +1414,15 @@ def _node_audit_response(
                         source="replay",
                     )
                 )
-        runs = [
+        filtered_derived = [
             record
             for record in derived
             if (node_name is None or record.node_name == node_name)
             and (branch_id is None or record.branch_id == branch_id)
             and (incident_id is None or record.incident_id == incident_id)
-        ][:limit]
+        ]
+        bounded = max(1, min(limit, 2000))
+        runs = list(reversed(filtered_derived[-bounded:]))
     selected = tuple(runs[: max(1, min(limit, 2000))])
     return NodeAuditResponse(
         count=len(selected),

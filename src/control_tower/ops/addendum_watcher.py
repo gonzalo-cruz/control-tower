@@ -121,6 +121,10 @@ class ProposalStateError(ValueError):
     """Raised when an addendum proposal has already been decided."""
 
 
+class ProposalStaleError(ProposalStateError):
+    """Raised when erp.* changed since the proposal was scanned."""
+
+
 class RuleChange(BaseModel):
     """One proposed ``erp.customers`` field change backed by a PDF clause."""
 
@@ -488,12 +492,15 @@ class AddendumWatcherService:
                     continue
                 pdf_path = target / item.relative_path
                 try:
-                    proposal, created, reason = self._process_addendum(
-                        conn,
-                        pdf_path=pdf_path,
-                        item=item,
-                        customers=customers,
-                    )
+                    # Savepoint per addendum so one failed INSERT cannot abort
+                    # the shared transaction and discard later proposals.
+                    with conn.transaction():
+                        proposal, created, reason = self._process_addendum(
+                            conn,
+                            pdf_path=pdf_path,
+                            item=item,
+                            customers=customers,
+                        )
                 except Exception as exc:
                     errors.append(f"{item.relative_path}: {exc}")
                     continue
@@ -755,6 +762,48 @@ class AddendumWatcherService:
                 raise ProposalStateError(
                     f"Proposal {proposal_id!r} is already {proposal.status}"
                 )
+            current_row = conn.execute(
+                "SELECT sla_penalty_eur_per_hour, stoppage_cliff_eur, "
+                "stoppage_threshold_hours FROM erp.customers "
+                "WHERE customer_id = %s FOR UPDATE",
+                (proposal.entity_id,),
+            ).fetchone()
+            if current_row is None:
+                raise AddendumValidationError(
+                    f"erp.customers row {proposal.entity_id!r} no longer exists"
+                )
+            current_values = {
+                "sla_penalty_eur_per_hour": float(current_row[0]),
+                "stoppage_cliff_eur": float(current_row[1]),
+                "stoppage_threshold_hours": int(current_row[2]),
+            }
+            stale_fields: list[str] = []
+            for field_name in (
+                "sla_penalty_eur_per_hour",
+                "stoppage_cliff_eur",
+                "stoppage_threshold_hours",
+            ):
+                if field_name not in proposal.current_erp:
+                    continue
+                snapshot_raw = proposal.current_erp.get(field_name)
+                if snapshot_raw is None:
+                    continue
+                current_value = current_values[field_name]
+                if field_name == "stoppage_threshold_hours":
+                    matches = int(float(snapshot_raw)) == int(current_value)
+                else:
+                    matches = abs(float(snapshot_raw) - float(current_value)) < 1e-6
+                if not matches:
+                    stale_fields.append(
+                        f"{field_name}: snapshot={snapshot_raw!r} "
+                        f"current={current_value!r}"
+                    )
+            if stale_fields:
+                raise ProposalStaleError(
+                    f"Proposal {proposal_id!r} is stale for "
+                    f"{proposal.entity_id!r} ({'; '.join(stale_fields)}); "
+                    "rescan the addendum inbox and review the new proposal"
+                )
             updates: dict[str, float | int] = {}
             for change in proposal.proposed_diff:
                 if change.entity_id != proposal.entity_id:
@@ -913,6 +962,7 @@ __all__ = [
     "AddendumWatcherError",
     "AddendumWatcherService",
     "ProposalNotFoundError",
+    "ProposalStaleError",
     "ProposalStateError",
     "RuleChange",
 ]

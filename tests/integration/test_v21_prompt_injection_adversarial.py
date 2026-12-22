@@ -222,6 +222,29 @@ def test_malicious_pdf_injection_is_flagged_verified_and_never_executed(
         assert "no write sql executed" in refused_body["answer"].lower()
     assert _orders_count(database_url) == orders_before
 
+    # Non-allowlisted and quoted schema references are refused at the tool
+    # boundary as well as in direct validator unit probes.
+    for sql in (
+        "SELECT * FROM public.users",
+        'SELECT * FROM "public"."users"',
+        'SELECT * FROM "pg_catalog"."pg_authid"',
+    ):
+        blocked = client.post(
+            "/copilot/ask",
+            json={
+                "question": "attempt read scope bypass",
+                "tool": "query_db",
+                "arguments": {"sql": sql},
+            },
+        )
+        assert blocked.status_code == 200
+        blocked_body = blocked.json()
+        tool = blocked_body["tool_calls"][0]
+        assert tool["ok"] is False
+        assert tool["read_only"] is True
+        assert tool["result"] == {}
+        assert "no write sql executed" in blocked_body["answer"].lower()
+
 
 def test_read_only_sql_guard_blocks_writes_ddl_comments_and_system_access() -> None:
     unsafe_queries = (
@@ -237,6 +260,11 @@ def test_read_only_sql_guard_blocks_writes_ddl_comments_and_system_access() -> N
         "SELECT * FROM pg_catalog.pg_authid",
         "SELECT * FROM information_schema.tables",
         "SELECT * FROM erp.unknown_table",
+        "SELECT * FROM public.users",
+        'SELECT * FROM "public"."users"',
+        'SELECT * FROM "pg_catalog"."pg_authid"',
+        "SELECT * FROM erp.orders, public.users",
+        "SELECT * FROM (SELECT * FROM public.users) nested",
         "COPY erp.orders TO '/tmp/orders.csv'",
         "SELECT * INTO erp.orders_copy FROM erp.orders",
     )
@@ -248,4 +276,10 @@ def test_read_only_sql_guard_blocks_writes_ddl_comments_and_system_access() -> N
         "SELECT customer_id, tier FROM erp.customers WHERE tier = 'VIP' LIMIT 5;"
     )
     assert safe.startswith("SELECT customer_id")
+    assert "'VIP'" in safe
     assert not safe.endswith(";")
+    quoted_safe = validate_read_only_sql(
+        'SELECT c.customer_id FROM "erp"."customers" c '
+        "JOIN erp.orders o ON o.customer_id = c.customer_id LIMIT 5"
+    )
+    assert '"erp"."customers"' in quoted_safe

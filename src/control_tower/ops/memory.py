@@ -679,7 +679,7 @@ class IncidentMemoryStore:
                 "sum(delayed_shipments), sum(disrupted_shipments), "
                 "avg(reliability_score), "
                 "CASE WHEN sum(total_shipments) > 0 THEN "
-                "sum(on_time_shipments * reliability_score) "
+                "sum(total_shipments * reliability_score) "
                 "/ sum(total_shipments) ELSE 0.0 END AS weighted_score "
                 f"FROM memory.carrier_reliability{where} "
                 "GROUP BY carrier_id, mode ORDER BY carrier_id, mode"
