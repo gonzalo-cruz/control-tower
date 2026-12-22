@@ -4,7 +4,7 @@
 
 > **Status:** v2.0 reference implementation complete — Phases 0–5 verified with the Poteto gate (`make verify`), frozen `dev`/`golden` scorecard, 6/6 Chaos harness, and zero-key Replay UI. Public deploy and Gate 6 sign-off are tracked in `kanvas.json` (`F6-01`, `GT-07`); Replay runs locally with zero API keys using the quickstart below.
 >
-> **Synthetic by design:** 100% synthetic industrial entities, tariffs, contracts and names (no real company data, logos or branding). Real external data comes only from zero-key public Spanish/EU APIs with SHA-256 cached snapshot fallbacks.
+> **Synthetic by design (`0% proprietary data — 100% synthetic entities + public APIs`):** 100% synthetic industrial entities, tariffs, contracts and names (no real company data, logos or branding). The `Iberia Polymers` reference case is inspired by multimodal energy/industrial logistics patterns observed during an internship at Repsol. Real external data comes only from zero-key public Spanish/EU APIs with SHA-256 cached snapshot fallbacks.
 
 ---
 
@@ -266,6 +266,10 @@ kanvas.json        # Live task board (state, dependencies, worker tiers, review 
 - [08 — Evaluation Design, MLflow 3 & Chaos (frozen `dev`/`golden` results)](docs/08-evaluation-design.md)
 - [09 — 90-Second Demo Script & Technical Defense](docs/09-demo-script.md)
 - [10 — v2.0 / v2.1 Roadmap](docs/10-v2-roadmap.md)
+- [11 — Public Deployment Runbook](docs/11-deployment.md)
+- [12 — Operations Runbook & Hardening Checklist](docs/12-operations-runbook.md)
+- [Iberia Polymers FDE Customer Package (One-Pager, Discovery, Objections, ROI, 5–8 min Demo)](docs/fde/README.md)
+- [Static MLflow-free `/evals.json` Export](web/public/evals.json)
 - [Kanvas board snapshot (read-only HTML)](docs/kanvas-snapshot.html)
 
 ---

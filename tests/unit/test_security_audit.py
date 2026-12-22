@@ -188,6 +188,31 @@ def test_rate_limit_middleware_returns_429_and_skips_preflight_budget() -> None:
     assert throttled.json()["detail"].startswith("Rate limit exceeded")
     assert throttled.headers["x-ratelimit-remaining"] == "0"
     assert int(throttled.headers["retry-after"]) >= 1
+    assert throttled.headers["x-content-type-options"] == "nosniff"
+    assert throttled.headers["x-frame-options"] == "DENY"
+
+
+def test_security_headers_attached_to_ok_and_preflight_responses() -> None:
+    client = _stub_app(Settings())
+
+    for response in (
+        client.get("/health"),
+        client.options(
+            "/health",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "GET",
+            },
+        ),
+    ):
+        assert response.status_code == 200
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["permissions-policy"] == (
+            "camera=(), microphone=(), geolocation=()"
+        )
+        assert response.headers["cross-origin-resource-policy"] == "cross-origin"
 
 
 # --- Admin key guard ---------------------------------------------------------

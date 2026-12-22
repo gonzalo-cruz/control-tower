@@ -14,7 +14,11 @@ from control_tower.config import DEFAULT_CORS_ALLOWED_ORIGINS, Settings
 
 from .routes import public_router, router
 from .runtime import ApiRuntime
-from .security import RateLimitMiddleware, SlidingWindowRateLimiter
+from .security import (
+    RateLimitMiddleware,
+    SecurityHeadersMiddleware,
+    SlidingWindowRateLimiter,
+)
 
 API_VERSION = "2.0.0"
 DEFAULT_CORS_ORIGINS = tuple(DEFAULT_CORS_ALLOWED_ORIGINS.split(","))
@@ -69,6 +73,8 @@ def create_app(
     )
     # Strict CORS: explicit validated origins only (no wildcard), no credentials,
     # minimal methods/headers, and response headers exposed for PDF forensics.
+    # SecurityHeadersMiddleware sits outermost so even 429 and CORS preflight
+    # responses carry baseline hardening headers.
     limiter = SlidingWindowRateLimiter(
         max_requests=resolved_settings.rate_limit_requests_per_minute,
         window_seconds=60.0,
@@ -82,6 +88,7 @@ def create_app(
         allow_headers=list(CORS_ALLOW_HEADERS),
         expose_headers=list(CORS_EXPOSE_HEADERS),
     )
+    app.add_middleware(SecurityHeadersMiddleware)
     app.state.settings = resolved_settings
     app.state.runtime = resolved_runtime
     app.include_router(public_router)

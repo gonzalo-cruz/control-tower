@@ -1,0 +1,699 @@
+{
+  "schema_version": "1.0",
+  "provenance": {
+    "reference_customer": "Iberia Polymers",
+    "disclaimer": "0% proprietary data \u2014 100% synthetic entities + public APIs",
+    "seed": 202701,
+    "external_feeds_mode": "snapshot",
+    "mlflow_experiment": "control-tower",
+    "mlflow_publicly_exposed": false,
+    "golden_split_isolated": true,
+    "generated_from": [
+      "docs/08-evaluation-design.md \u00a77.1-\u00a77.3",
+      "data/evals/ablation_dev.json",
+      "data/evals/eval_events_dev.json",
+      "data/outputs/chaos_report.json"
+    ]
+  },
+  "v1_dev": {
+    "split": "dev",
+    "label": "v1 Frozen Dev (30 incidents)",
+    "incidents_total": 30,
+    "incidents_evaluated": 30,
+    "elapsed_seconds": 483.81,
+    "all_passed": true,
+    "mlflow_run_id": "a55855eac56449749d652bcbbb9f4084",
+    "source": "docs/08-evaluation-design.md \u00a77.1",
+    "golden_incidents_used": 0,
+    "metrics": [
+      {
+        "name": "sql_impact_exact_match",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 95%",
+        "passed": true,
+        "note": "30/30 matched"
+      },
+      {
+        "name": "sql_recovery_rate",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 90%",
+        "passed": true,
+        "note": "30/30 recovered"
+      },
+      {
+        "name": "citation_faithfulness",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 98%",
+        "passed": true,
+        "note": "784/784 verbatim"
+      },
+      {
+        "name": "bbox_citation_validity",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "== 100%",
+        "passed": true,
+        "note": "784/784 PyMuPDF bbox verified"
+      },
+      {
+        "name": "contradiction_detection_f1",
+        "value": 1.0,
+        "unit": "f1",
+        "threshold": "F1 >= 0.92 & 0 FN on CRITICAL",
+        "passed": true,
+        "note": "TP 249 / FP 0 / FN 0; critical FN 0/112"
+      },
+      {
+        "name": "plan_mathematical_validity",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "== 100%",
+        "passed": true,
+        "note": "30/30 valid (23 OPTIMAL, 7 honest INFEASIBLE)"
+      },
+      {
+        "name": "optimality_gap_pct",
+        "value": 0.0,
+        "unit": "%",
+        "threshold": "<= 2.0%",
+        "passed": true,
+        "note": "92 anchors; max gap 0.0%"
+      },
+      {
+        "name": "waiver_arbitrage_precision_and_roi",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "precision >= 95% & 100% solver-verified ROI",
+        "passed": true,
+        "note": "4/4 solver-verified proposals; 0 hallucinated"
+      },
+      {
+        "name": "time_travel_zero_recompute",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "== 100%",
+        "passed": true,
+        "note": "30/30 spy + trace verified"
+      },
+      {
+        "name": "cost_and_latency",
+        "value": 0.0,
+        "unit": "EUR/incident",
+        "threshold": "< 0.03 EUR/inc & E2E p95 < 12 s & fork < 300 ms",
+        "passed": true,
+        "note": "E2E p95 1600.4 ms; fork mean 216.4 ms / p95 297.0 ms"
+      }
+    ],
+    "caveats": [
+      "Timing thresholds require an isolated host without competing CPU-heavy builds or browsers."
+    ]
+  },
+  "v1_golden": {
+    "split": "golden",
+    "label": "v1 Frozen Golden (15 held-out incidents)",
+    "incidents_total": 15,
+    "incidents_evaluated": 15,
+    "elapsed_seconds": 232.26,
+    "all_passed": true,
+    "mlflow_run_id": "c96a0142403143e4bb606c3f3af3bebf",
+    "source": "docs/08-evaluation-design.md \u00a77.1",
+    "golden_incidents_used": 15,
+    "metrics": [
+      {
+        "name": "sql_impact_exact_match",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 95%",
+        "passed": true,
+        "note": "15/15 matched"
+      },
+      {
+        "name": "sql_recovery_rate",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 90%",
+        "passed": true,
+        "note": "15/15 recovered"
+      },
+      {
+        "name": "citation_faithfulness",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 98%",
+        "passed": true,
+        "note": "390/390 verbatim"
+      },
+      {
+        "name": "bbox_citation_validity",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "== 100%",
+        "passed": true,
+        "note": "390/390 PyMuPDF bbox verified"
+      },
+      {
+        "name": "contradiction_detection_f1",
+        "value": 1.0,
+        "unit": "f1",
+        "threshold": "F1 >= 0.92 & 0 FN on CRITICAL",
+        "passed": true,
+        "note": "TP 116 / FP 0 / FN 0; critical FN 0/50"
+      },
+      {
+        "name": "plan_mathematical_validity",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "== 100%",
+        "passed": true,
+        "note": "15/15 valid (13 OPTIMAL, 2 honest INFEASIBLE)"
+      },
+      {
+        "name": "optimality_gap_pct",
+        "value": 0.0,
+        "unit": "%",
+        "threshold": "<= 2.0%",
+        "passed": true,
+        "note": "52 anchors; max gap 0.0%"
+      },
+      {
+        "name": "waiver_arbitrage_precision_and_roi",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "precision >= 95% & 100% solver-verified ROI",
+        "passed": true,
+        "note": "0 proposals (vacuous denominator \u2014 see caveat)"
+      },
+      {
+        "name": "time_travel_zero_recompute",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "== 100%",
+        "passed": true,
+        "note": "15/15 spy + trace verified"
+      },
+      {
+        "name": "cost_and_latency",
+        "value": 0.0,
+        "unit": "EUR/incident",
+        "threshold": "< 0.03 EUR/inc & E2E p95 < 12 s & fork < 300 ms",
+        "passed": true,
+        "note": "E2E p95 1468.7 ms; fork mean 210.1 ms / p95 287.5 ms"
+      }
+    ],
+    "caveats": [
+      "Golden waiver_arbitrage_precision_and_roi is vacuous (0 UnlockMove proposals); waiver ROI evidence comes from dev (4/4) and Chaos CH-06.",
+      "Run was re-executed once after fixing LLMDecisionEngine response-shape parsing and isolating host CPU load (see docs/08-evaluation-design.md \u00a77)."
+    ]
+  },
+  "v1_golden_incidents": [
+    {
+      "incident_id": "INC-F1-07",
+      "family": "terminal_cascade",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 8,
+      "contradictions_expected": 8,
+      "critical_fn": 0,
+      "critical_gt": 4,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 1411.0
+    },
+    {
+      "incident_id": "INC-F1-08",
+      "family": "terminal_cascade",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 6,
+      "contradictions_expected": 6,
+      "critical_fn": 0,
+      "critical_gt": 2,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 876.0
+    },
+    {
+      "incident_id": "INC-F1-09",
+      "family": "terminal_cascade",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 6,
+      "contradictions_expected": 6,
+      "critical_fn": 0,
+      "critical_gt": 2,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 1034.0
+    },
+    {
+      "incident_id": "INC-F2-07",
+      "family": "storm_adr_scope3",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 7,
+      "contradictions_expected": 7,
+      "critical_fn": 0,
+      "critical_gt": 3,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 737.0
+    },
+    {
+      "incident_id": "INC-F2-08",
+      "family": "storm_adr_scope3",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 8,
+      "contradictions_expected": 8,
+      "critical_fn": 0,
+      "critical_gt": 4,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 1143.0
+    },
+    {
+      "incident_id": "INC-F2-09",
+      "family": "storm_adr_scope3",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 8,
+      "contradictions_expected": 8,
+      "critical_fn": 0,
+      "critical_gt": 4,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 1603.0
+    },
+    {
+      "incident_id": "INC-F3-07",
+      "family": "multidoc_force_majeure",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 6,
+      "contradictions_expected": 6,
+      "critical_fn": 0,
+      "critical_gt": 2,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 1108.0
+    },
+    {
+      "incident_id": "INC-F3-08",
+      "family": "multidoc_force_majeure",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 12,
+      "contradictions_expected": 12,
+      "critical_fn": 0,
+      "critical_gt": 4,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 1056.0
+    },
+    {
+      "incident_id": "INC-F3-09",
+      "family": "multidoc_force_majeure",
+      "plan_status": "INFEASIBLE",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 7,
+      "contradictions_expected": 7,
+      "critical_fn": 0,
+      "critical_gt": 3,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 492.0
+    },
+    {
+      "incident_id": "INC-F4-07",
+      "family": "schema_drift_quarantine",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 7,
+      "contradictions_expected": 7,
+      "critical_fn": 0,
+      "critical_gt": 3,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 1020.0
+    },
+    {
+      "incident_id": "INC-F4-08",
+      "family": "schema_drift_quarantine",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 9,
+      "contradictions_expected": 9,
+      "critical_fn": 0,
+      "critical_gt": 5,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 907.0
+    },
+    {
+      "incident_id": "INC-F4-09",
+      "family": "schema_drift_quarantine",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 6,
+      "contradictions_expected": 6,
+      "critical_fn": 0,
+      "critical_gt": 3,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 953.0
+    },
+    {
+      "incident_id": "INC-F5-07",
+      "family": "iis_waiver_arbitrage",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 10,
+      "contradictions_expected": 10,
+      "critical_fn": 0,
+      "critical_gt": 3,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 738.0
+    },
+    {
+      "incident_id": "INC-F5-08",
+      "family": "iis_waiver_arbitrage",
+      "plan_status": "OPTIMAL",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 8,
+      "contradictions_expected": 8,
+      "critical_fn": 0,
+      "critical_gt": 4,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 557.0
+    },
+    {
+      "incident_id": "INC-F5-09",
+      "family": "iis_waiver_arbitrage",
+      "plan_status": "INFEASIBLE",
+      "citations_valid": 26,
+      "citations_total": 26,
+      "contradictions_predicted": 8,
+      "contradictions_expected": 8,
+      "critical_fn": 0,
+      "critical_gt": 4,
+      "plan_valid": true,
+      "zero_recompute": true,
+      "e2e_ms": 422.0
+    }
+  ],
+  "v2_events_dev": {
+    "split": "events_dev",
+    "label": "v2 Isolated Events Dev (30 seeded events)",
+    "incidents_total": 30,
+    "incidents_evaluated": 30,
+    "elapsed_seconds": 6.105,
+    "all_passed": true,
+    "mlflow_run_id": null,
+    "source": "data/evals/eval_events_dev.json",
+    "golden_incidents_used": 0,
+    "metrics": [
+      {
+        "name": "event_detection_rate",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 95%",
+        "passed": true,
+        "note": "30/30"
+      },
+      {
+        "name": "recommendation_acceptance_rate",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": ">= 95%",
+        "passed": true,
+        "note": "30/30"
+      },
+      {
+        "name": "p90_calibration_coverage",
+        "value": 88.8333,
+        "unit": "%",
+        "threshold": ">= 80%",
+        "passed": true,
+        "note": "533/600 holdouts covered"
+      },
+      {
+        "name": "fork_p95_latency_ms",
+        "value": 169.963,
+        "unit": "ms",
+        "threshold": "< 300 ms",
+        "passed": true,
+        "note": "p50 35.8458 ms / p95 169.963 ms / max 218.5032 ms (30 samples)"
+      },
+      {
+        "name": "zero_recompute_rate",
+        "value": 100.0,
+        "unit": "%",
+        "threshold": "== 100%",
+        "passed": true,
+        "note": "30/30 forks"
+      },
+      {
+        "name": "llm_cost_eur_per_event",
+        "value": 0.0,
+        "unit": "EUR/event",
+        "threshold": "== 0.0 EUR/event",
+        "passed": true,
+        "note": "0.0 EUR across 30 events"
+      }
+    ],
+    "caveats": [
+      "Strictly isolated from v1 frozen golden split (golden_incidents_used=0)."
+    ]
+  },
+  "ablation_runs": [
+    {
+      "id": "dev_pre_fix_raw_schema",
+      "label": "dev \u2014 pre-fix raw schema contract",
+      "split": "dev",
+      "mlflow_run_id": "bd14b082b6ec447383f4aa25cf5e87cf",
+      "source": "data/evals/ablation_dev.json",
+      "summary": "Raw generative JSON output caused DeepSeek to fall back on 32/52 (61.5%) gate decisions with 15.32 s p95 latency, versus 0/52 (0.0%) fallbacks and 212.3 ms p95 latency for calibrated System 1 (Jev).",
+      "engines": [
+        {
+          "engine": "jev",
+          "display_name": "System 1 (Jev)",
+          "decisions": 52,
+          "fallback_decisions": 0,
+          "fallback_rate_pct": 0.0,
+          "gate_latency_p50_ms": 164.105,
+          "gate_latency_p95_ms": 212.2745,
+          "cost_eur_per_100_incidents": 0.0,
+          "contradiction_f1": 1.0,
+          "brier_score": 0.004006,
+          "ece": 0.043654,
+          "constraint_parser_accuracy": 1.0,
+          "escalation_tier_accuracy": 1.0,
+          "effective_engines": [
+            "jev"
+          ]
+        },
+        {
+          "engine": "deepseek",
+          "display_name": "System 2 (DeepSeek)",
+          "decisions": 52,
+          "fallback_decisions": 32,
+          "fallback_rate_pct": 61.54,
+          "gate_latency_p50_ms": 5782.37,
+          "gate_latency_p95_ms": 15322.369,
+          "cost_eur_per_100_incidents": 0.093848,
+          "contradiction_f1": 1.0,
+          "brier_score": 0.000672,
+          "ece": 0.024038,
+          "constraint_parser_accuracy": 1.0,
+          "escalation_tier_accuracy": 1.0,
+          "effective_engines": [
+            "deterministic",
+            "llm"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dev_post_fix_frozen",
+      "label": "dev \u2014 post-fix hardened parser",
+      "split": "dev",
+      "mlflow_run_id": "a55855eac56449749d652bcbbb9f4084",
+      "source": "docs/08-evaluation-design.md \u00a77.2",
+      "summary": "After hardening LLMDecisionEngine JSON key/rubric parsing, both engines hit 0/52 fallbacks; DeepSeek remains ~23x slower p50 (4.63 s vs 0.20 s) and ~39x slower p95 (9.34 s vs 0.24 s) at EUR 0.3075/100 vs EUR 0.00/100.",
+      "engines": [
+        {
+          "engine": "jev",
+          "display_name": "System 1 (Jev)",
+          "decisions": 52,
+          "fallback_decisions": 0,
+          "fallback_rate_pct": 0.0,
+          "gate_latency_p50_ms": 200.3,
+          "gate_latency_p95_ms": 237.4,
+          "cost_eur_per_100_incidents": 0.0,
+          "contradiction_f1": 1.0,
+          "brier_score": 0.0041,
+          "ece": 0.044,
+          "constraint_parser_accuracy": 1.0,
+          "escalation_tier_accuracy": 1.0,
+          "effective_engines": [
+            "jev"
+          ]
+        },
+        {
+          "engine": "deepseek",
+          "display_name": "System 2 (DeepSeek)",
+          "decisions": 52,
+          "fallback_decisions": 0,
+          "fallback_rate_pct": 0.0,
+          "gate_latency_p50_ms": 4626.4,
+          "gate_latency_p95_ms": 9341.9,
+          "cost_eur_per_100_incidents": 0.3075,
+          "contradiction_f1": 1.0,
+          "brier_score": 0.0005,
+          "ece": 0.0187,
+          "constraint_parser_accuracy": 1.0,
+          "escalation_tier_accuracy": 1.0,
+          "effective_engines": [
+            "llm"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "golden_post_fix_frozen",
+      "label": "golden \u2014 post-fix hardened parser",
+      "split": "golden",
+      "mlflow_run_id": "c96a0142403143e4bb606c3f3af3bebf",
+      "source": "docs/08-evaluation-design.md \u00a77.2",
+      "summary": "Both engines achieve 0/25 fallbacks and F1 1.00; DeepSeek retains a small calibration edge (Brier 0.0005 vs 0.0029) but is ~21x slower p50 (4.30 s vs 0.20 s) and ~38x slower p95 (9.32 s vs 0.24 s).",
+      "engines": [
+        {
+          "engine": "jev",
+          "display_name": "System 1 (Jev)",
+          "decisions": 25,
+          "fallback_decisions": 0,
+          "fallback_rate_pct": 0.0,
+          "gate_latency_p50_ms": 201.1,
+          "gate_latency_p95_ms": 242.8,
+          "cost_eur_per_100_incidents": 0.0,
+          "contradiction_f1": 1.0,
+          "brier_score": 0.0029,
+          "ece": 0.0384,
+          "constraint_parser_accuracy": 1.0,
+          "escalation_tier_accuracy": 1.0,
+          "effective_engines": [
+            "jev"
+          ]
+        },
+        {
+          "engine": "deepseek",
+          "display_name": "System 2 (DeepSeek)",
+          "decisions": 25,
+          "fallback_decisions": 0,
+          "fallback_rate_pct": 0.0,
+          "gate_latency_p50_ms": 4304.7,
+          "gate_latency_p95_ms": 9318.1,
+          "cost_eur_per_100_incidents": 0.2887,
+          "contradiction_f1": 1.0,
+          "brier_score": 0.0005,
+          "ece": 0.0198,
+          "constraint_parser_accuracy": 1.0,
+          "escalation_tier_accuracy": 1.0,
+          "effective_engines": [
+            "llm"
+          ]
+        }
+      ]
+    }
+  ],
+  "chaos": {
+    "schema_version": "1.0",
+    "seed": 202701,
+    "total": 6,
+    "passed": 6,
+    "failed": 0,
+    "all_passed": true,
+    "duration_ms": 16855.48,
+    "scenarios": [
+      {
+        "scenario_id": "CH-01",
+        "title": "External feed HTTP 500 / timeout fallback",
+        "fault_injected": "All 5 real Iberian feed clients return HTTP 500 or timeout failures",
+        "acceptance": "Exponential backoff (3 attempts) + SHA-256 snapshot fallback + degradation tag",
+        "status": "PASS",
+        "passed": true,
+        "duration_ms": 384.32,
+        "summary": "5/5 external feeds retried with exponential backoff and fell back to SHA-256 verified snapshots"
+      },
+      {
+        "scenario_id": "CH-02",
+        "title": "Critical Addendum stoppage-cliff contradiction",
+        "fault_injected": "Signed Addendum Clause 7.2 (+183% SLA, 85,000 EUR cliff) contradicts stale ERP",
+        "acceptance": "CRITICAL with valid PyMuPDF bbox, requires_escalation=true and auto-commit blocked",
+        "status": "PASS",
+        "passed": true,
+        "duration_ms": 321.46,
+        "summary": "Addendum Clause 7.2 flagged CRITICAL with verified PyMuPDF bbox and guardrail blocked auto-commit"
+      },
+      {
+        "scenario_id": "CH-03",
+        "title": "Schema drift + -450 t stock + malformed DGT XML quarantine",
+        "fault_injected": "delay_mins->eta_slip_minutes drift, negative stock and malformed DATEX II XML in Bronze v2",
+        "acceptance": "Valid rows promoted to Silver, corrupt rows quarantined with counterfactual impact and green pipeline",
+        "status": "PASS",
+        "passed": true,
+        "duration_ms": 21.05,
+        "summary": "Schema drift promoted, 8/8 corrupt XML/ERP rows quarantined with -450 t counterfactual proof and green dbt pipeline"
+      },
+      {
+        "scenario_id": "CH-04",
+        "title": "SQL retry loop and non-SELECT AST guard",
+        "fault_injected": "Nonexistent column + malformed SQL on attempt 1/2",
+        "acceptance": "DuckDB error feedback repairs SQL within <=3 tries, matches GT and blocks DDL",
+        "status": "PASS",
+        "passed": true,
+        "duration_ms": 159.89,
+        "summary": "SQL retry recovered from nonexistent column + syntax error in 3 attempts, matched ground truth and blocked DDL"
+      },
+      {
+        "scenario_id": "CH-05",
+        "title": "Duplicate ERP commit idempotency",
+        "fault_injected": "Duplicate invocation of erp_executor for same incident/branch",
+        "acceptance": "execution_ledger idempotency_key guarantees exactly 1 mutation and records diff/legal SHA-256",
+        "status": "PASS",
+        "passed": true,
+        "duration_ms": 50.5,
+        "summary": "Duplicate ERP execution applied exactly once and replayed the ledger receipt with identical SHA-256 digests"
+      },
+      {
+        "scenario_id": "CH-06",
+        "title": "INFEASIBLE IIS escalation + spot-charter waiver rescue",
+        "fault_injected": "Huelva outage with Puertollano node + Rail mode bans (Time-Travel)",
+        "acceptance": "Honest INFEASIBLE + IIS shortfall, hallucinated plan blocked and lawful spot-charter rescue surfaced",
+        "status": "PASS",
+        "passed": true,
+        "duration_ms": 1065.77,
+        "summary": "S4 reported INFEASIBLE with minimal IIS + shortfall, verifier blocked relaxed hallucination and Clause 9.2 spot charter rescued"
+      }
+    ]
+  }
+}
