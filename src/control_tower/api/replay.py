@@ -1146,12 +1146,9 @@ class ReplayEngine:
 
     @staticmethod
     def _solver_key(problem: SolverProblem) -> str:
-        canonical = json.dumps(
-            problem.model_dump(mode="json"),
-            ensure_ascii=True,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+        # Pydantic's Rust serializer keeps field order deterministic and is an
+        # order of magnitude faster than json.dumps(sort_keys=True) on fork keys.
+        canonical = problem.model_dump_json()
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def _acquire_compute(self, *, interactive: bool) -> None:

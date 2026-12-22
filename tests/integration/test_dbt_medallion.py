@@ -100,7 +100,7 @@ def test_dbt_medallion_build_and_test_green(tmp_path: Path) -> None:
     dataset = generate_dataset()
     bronze_dir = tmp_path / "delta" / "bronze"
     history = build_bronze_history(bronze_dir, dataset=dataset)
-    assert history.row_counts[2]["erp_orders_raw"] == 434
+    assert history.row_counts[2]["erp_orders_raw"] == 890
     assert history.dirty_report.expected_quarantined_total == 8
 
     duckdb_path = tmp_path / "lakehouse.duckdb"
@@ -115,16 +115,20 @@ def test_dbt_medallion_build_and_test_green(tmp_path: Path) -> None:
 
     con = duckdb.connect(str(duckdb_path), read_only=True)
     try:
-        assert con.execute("select count(*) from silver.orders").fetchone() == (432,)
-        assert con.execute("select count(*) from silver.inventory").fetchone() == (29,)
-        assert con.execute("select count(*) from silver.shipments").fetchone() == (864,)
+        assert con.execute("select count(*) from silver.orders").fetchone() == (888,)
+        assert con.execute("select count(*) from silver.inventory").fetchone() == (64,)
+        assert con.execute("select count(*) from silver.shipments").fetchone() == (
+            1776,
+        )
         assert con.execute(
             "select count(*), count(eta_slip_minutes) from silver.telemetry_events"
-        ).fetchone() == (864, 864)
-        assert con.execute("select count(*) from silver.fuel_prices").fetchone() == (8,)
+        ).fetchone() == (1776, 1776)
+        assert con.execute("select count(*) from silver.fuel_prices").fetchone() == (
+            14,
+        )
         assert con.execute(
             "select count(*) from silver.weather_conditions"
-        ).fetchone() == (8,)
+        ).fetchone() == (18,)
         assert con.execute("select count(*) from silver.dgt_incidents").fetchone() == (
             2,
         )
@@ -171,10 +175,10 @@ def test_dbt_medallion_build_and_test_green(tmp_path: Path) -> None:
         assert edge_summary is not None
         total_edges, fuel_edges, weather_edges, grid_edges = edge_summary[:4]
         osrm_edges, diesel_edges, traffic_edges = edge_summary[4:]
-        assert total_edges == 67
-        assert fuel_edges == weather_edges == grid_edges == 67
-        assert osrm_edges == 17
-        assert diesel_edges == 43
+        assert total_edges == 139
+        assert fuel_edges == weather_edges == grid_edges == 139
+        assert osrm_edges == 45
+        assert diesel_edges == 93
         assert traffic_edges > 0
 
         misaligned_rail = con.execute(
@@ -193,7 +197,7 @@ def test_dbt_medallion_build_and_test_green(tmp_path: Path) -> None:
         dep_summary = con.execute(
             "select count(*), count(distinct shipment_id) from gold.dependency_graph"
         ).fetchone()
-        assert dep_summary == (864, 864)
+        assert dep_summary == (1776, 1776)
         expected_hours = dataset.ground_truth.baseline_reference.hub_buffer_hours
         actual_hours = {
             (hub_id, sku_id): hours
@@ -214,7 +218,7 @@ def test_dbt_medallion_build_and_test_green(tmp_path: Path) -> None:
         exposure_summary = con.execute(
             "select count(*), count(distinct order_id) from gold.order_exposure"
         ).fetchone()
-        assert exposure_summary == (432, 432)
+        assert exposure_summary == (888, 888)
         assert con.execute(
             "select count(*) from gold.order_exposure "
             "where exposure_eur < route_cost_eur - 0.01"

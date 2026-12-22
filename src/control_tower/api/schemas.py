@@ -448,6 +448,20 @@ class OsrmRouteView(BaseModel):
     coordinates: tuple[tuple[float, float], ...] = Field(min_length=2)
 
 
+class SeaLaneView(BaseModel):
+    """Cached versioned GeoJSON offshore polyline for one SEA network lane."""
+
+    model_config = _FROZEN
+
+    edge_id: str
+    source_node_id: str
+    target_node_id: str
+    corridor: str
+    basin: str
+    version: str
+    coordinates: tuple[tuple[float, float], ...] = Field(min_length=2)
+
+
 class NodeWeatherView(BaseModel):
     """Open-Meteo marine and wind telemetry observation at an Iberian node."""
 
@@ -502,6 +516,7 @@ class GeospatialTelemetryProvenance(BaseModel):
     osrm_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     open_meteo_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     dgt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sea_lanes_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class GeospatialThresholds(BaseModel):
@@ -515,11 +530,12 @@ class GeospatialThresholds(BaseModel):
 
 
 class NetworkTelemetryResponse(BaseModel):
-    """Real OSRM routes, Open-Meteo marine/wind, DGT pins and 8-node inventory."""
+    """Real OSRM routes, cached SEA GeoJSON, marine/wind, DGT and inventory."""
 
     model_config = _FROZEN
 
     osrm_routes: tuple[OsrmRouteView, ...]
+    sea_lanes: tuple[SeaLaneView, ...]
     marine_weather: tuple[NodeWeatherView, ...]
     dgt_incidents: tuple[DgtIncidentPinView, ...]
     dgt_total_count: int = Field(ge=0)
@@ -736,6 +752,7 @@ __all__ = [
     "RiskEnvelopeRequest",
     "RiskScenarioFrame",
     "RunIncidentRequest",
+    "SeaLaneView",
     "SimEventBatchSummary",
     "SimEventsRequest",
     "StructuredUnlockAction",

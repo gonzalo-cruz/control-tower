@@ -65,6 +65,18 @@ fuel as (
     where product_id = '4' or lower(product_name) like '%gas%leo a%'
 ),
 
+fuel_default as (
+    -- Portuguese hubs have no MITECO price (Spanish-only public feed); use the
+    -- Spanish national average as an explicit Iberian fallback so every lane
+    -- carries a deterministic diesel cost.
+    select
+        avg(price_eur_per_l) as default_fuel_price_eur_per_l,
+        max(snapshot_sha256) as default_fuel_snapshot_sha256,
+        max(fetched_at) as default_fuel_fetched_at
+    from {{ ref('fuel_prices') }}
+    where product_id = '4' or lower(product_name) like '%gas%leo a%'
+),
+
 weather as (
     select
         node_id,
@@ -117,13 +129,22 @@ enriched as (
         o.geometry_geojson,
         o.osrm_snapshot_sha256,
         n.province_id as fuel_province_id,
-        f.fuel_province_name,
-        f.fuel_price_eur_per_l,
-        f.fuel_snapshot_sha256,
-        f.fuel_fetched_at,
+        coalesce(f.fuel_province_name, 'Iberia-ES-average') as fuel_province_name,
+        coalesce(
+            f.fuel_price_eur_per_l,
+            fd.default_fuel_price_eur_per_l
+        ) as fuel_price_eur_per_l,
+        coalesce(
+            f.fuel_snapshot_sha256,
+            fd.default_fuel_snapshot_sha256
+        ) as fuel_snapshot_sha256,
+        coalesce(f.fuel_fetched_at, fd.default_fuel_fetched_at) as fuel_fetched_at,
         case
             when b.mode = 'TRUCK'
-                then f.fuel_price_eur_per_l * {{ truck_liters_per_km }}
+                then coalesce(
+                    f.fuel_price_eur_per_l,
+                    fd.default_fuel_price_eur_per_l
+                ) * {{ truck_liters_per_km }}
         end as diesel_eur_per_km,
         w.temperature_c,
         w.wind_speed_kmh,
@@ -154,6 +175,7 @@ enriched as (
         and b.mode = 'TRUCK'
     left join fuel as f
         on n.province_id = f.province_id
+    cross join fuel_default as fd
     left join weather as w
         on b.source_node_id = w.node_id
     cross join grid as g

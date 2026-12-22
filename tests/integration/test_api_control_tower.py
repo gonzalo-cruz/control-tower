@@ -187,15 +187,15 @@ def test_health_incidents_network_pdf_png_and_bbox(api_env: dict[str, Any]) -> N
     assert network.status_code == 200
     net = network.json()
     assert net["counts"] == {
-        "terminals": 5,
-        "hubs": 3,
-        "customers": 18,
-        "nodes": 26,
-        "edges": 67,
+        "terminals": 9,
+        "hubs": 9,
+        "customers": 37,
+        "nodes": 55,
+        "edges": 139,
         "skus": 4,
     }
-    assert len(net["nodes"]) == 26
-    assert len(net["edges"]) == 67
+    assert len(net["nodes"]) == 55
+    assert len(net["edges"]) == 139
     assert any(
         node["node_id"] == "CUST-IBERPLAST" and node["tier"] == "VIP"
         for node in net["nodes"]
@@ -208,12 +208,13 @@ def test_health_incidents_network_pdf_png_and_bbox(api_env: dict[str, Any]) -> N
     telemetry_resp = client.get("/network/telemetry")
     assert telemetry_resp.status_code == 200
     tel = telemetry_resp.json()
-    assert len(tel["osrm_routes"]) == 17
+    assert len(tel["osrm_routes"]) == 45
+    assert len(tel["sea_lanes"]) == 19
     assert len(tel["osrm_routes"][0]["coordinates"]) >= 2
-    assert len(tel["marine_weather"]) == 8
+    assert len(tel["marine_weather"]) == 18
     assert tel["dgt_total_count"] > 0
     assert len(tel["dgt_incidents"]) > 0
-    assert len(tel["node_inventories"]) == 8
+    assert len(tel["node_inventories"]) == 18
     assert all(inv["total_tonnes"] > 0 for inv in tel["node_inventories"])
     assert tel["thresholds"]["wave_storm_m"] == 3.5
     assert tel["thresholds"]["wind_gust_storm_kmh"] == 90.0
@@ -522,7 +523,7 @@ def test_lakehouse_delta_diff_ablation_and_chaos(
     assert set(transitions) == {(0, 1), (1, 2)}
     v0_v1 = {table["table_name"]: table for table in transitions[(0, 1)]["tables"]}
     assert v0_v1["external_dgt_incidents_raw"]["added_rows"] == 793
-    assert v0_v1["external_fuel_prices_raw"]["added_rows"] == 8
+    assert v0_v1["external_fuel_prices_raw"]["added_rows"] == 14
     v1_v2 = {table["table_name"]: table for table in transitions[(1, 2)]["tables"]}
     assert len(v1_v2["telemetry_events_raw"]["changed_keys"]) == 12
     assert v1_v2["erp_orders_raw"]["added_rows"] == 2
@@ -703,7 +704,7 @@ def test_live_mode_blocks_missing_and_wrong_admin_key(tmp_path: Path) -> None:
         "/network/telemetry", headers={"X-Admin-Key": admin_key}
     )
     assert authorized_telemetry.status_code == 200
-    assert len(authorized_telemetry.json()["osrm_routes"]) == 17
+    assert len(authorized_telemetry.json()["osrm_routes"]) == 45
 
 
 def test_empty_delta_log_does_not_fabricate_versions(tmp_path: Path) -> None:

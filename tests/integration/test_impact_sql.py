@@ -104,8 +104,8 @@ def test_impact_sql_retries_injected_error_and_recovers_within_3(
     assert second_request.previous_sql is not None
     assert "column_that_does_not_exist" in second_request.previous_sql
 
-    assert result.rows_returned == 432
-    assert len(result.query_rows) == 432
+    assert result.rows_returned == 888
+    assert len(result.query_rows) == 888
     assert len(result.cascade_72h) == 12
     assert [bucket.bucket_start_hour for bucket in result.cascade_72h] == [
         0,
@@ -191,7 +191,7 @@ def test_impact_sql_blocks_ddl_before_execution(
     con = duckdb.connect(str(warehouse_path), read_only=True)
     try:
         assert con.execute("SELECT count(*) FROM gold.order_exposure").fetchone() == (
-            432,
+            888,
         )
     finally:
         con.close()

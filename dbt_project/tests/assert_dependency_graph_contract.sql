@@ -12,7 +12,13 @@ with expected(hub_id, sku_id, expected_hours) as (
         ('HUB-VAL', 'ADD-LUB-40', 24.0),
         ('HUB-ZAR', 'PP-HOMO-25', 30.0),
         ('HUB-ZAR', 'HDPE-BLOW-10', 24.0),
-        ('HUB-ZAR', 'ADD-LUB-40', 18.0)
+        ('HUB-ZAR', 'ADD-LUB-40', 18.0),
+        ('HUB-BAR', 'PP-HOMO-25', 24.0),
+        ('HUB-SEV', 'PP-HOMO-25', 27.0),
+        ('HUB-LIS', 'PP-HOMO-25', 24.0),
+        ('HUB-POR', 'PP-HOMO-25', 21.0),
+        ('HUB-VLL', 'PP-HOMO-25', 30.0),
+        ('HUB-BAD', 'PP-HOMO-25', 27.0)
 ),
 
 actual as (
@@ -39,7 +45,7 @@ select
     'dependency_row_count_mismatch',
     cast(count(*) as varchar)
 from {{ ref('dependency_graph') }}
-having count(*) <> 864
+having count(*) <> 1776
 
 union all
 
@@ -52,7 +58,11 @@ where customer_id in (
         'CUST-POLI-EBRO',
         'CUST-TECNOPACK',
         'CUST-ENVASENORTE',
-        'CUST-POLISUR'
+        'CUST-POLISUR',
+        'CUST-LUSOPLAST',
+        'CUST-ATLANTIPOL',
+        'CUST-BETIPLAST',
+        'CUST-MEDIPOL'
     )
     and is_single_point_of_failure
 

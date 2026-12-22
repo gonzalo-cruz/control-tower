@@ -83,6 +83,10 @@ _STALE_VIP_SLA_RATE: dict[str, float] = {
     "CUST-TECNOPACK": 1800.0,
     "CUST-ENVASENORTE": 1300.0,
     "CUST-POLISUR": 900.0,
+    "CUST-LUSOPLAST": 1500.0,
+    "CUST-ATLANTIPOL": 1300.0,
+    "CUST-BETIPLAST": 1200.0,
+    "CUST-MEDIPOL": 1700.0,
 }
 
 # Deterministic hub buffer coverage in hours for the baseline inventory state.
@@ -105,11 +109,48 @@ _HUB_BUFFER_HOURS: dict[str, dict[str, float]] = {
         "SOLV-IND-90": 27.0,
         "ADD-LUB-40": 18.0,
     },
+    "HUB-BAR": {
+        "PP-HOMO-25": 24.0,
+        "HDPE-BLOW-10": 30.0,
+        "SOLV-IND-90": 21.0,
+        "ADD-LUB-40": 27.0,
+    },
+    "HUB-SEV": {
+        "PP-HOMO-25": 27.0,
+        "HDPE-BLOW-10": 21.0,
+        "SOLV-IND-90": 24.0,
+        "ADD-LUB-40": 30.0,
+    },
+    "HUB-LIS": {
+        "PP-HOMO-25": 24.0,
+        "HDPE-BLOW-10": 27.0,
+        "SOLV-IND-90": 18.0,
+        "ADD-LUB-40": 21.0,
+    },
+    "HUB-POR": {
+        "PP-HOMO-25": 21.0,
+        "HDPE-BLOW-10": 24.0,
+        "SOLV-IND-90": 30.0,
+        "ADD-LUB-40": 27.0,
+    },
+    "HUB-VLL": {
+        "PP-HOMO-25": 30.0,
+        "HDPE-BLOW-10": 27.0,
+        "SOLV-IND-90": 24.0,
+        "ADD-LUB-40": 21.0,
+    },
+    "HUB-BAD": {
+        "PP-HOMO-25": 27.0,
+        "HDPE-BLOW-10": 30.0,
+        "SOLV-IND-90": 21.0,
+        "ADD-LUB-40": 24.0,
+    },
 }
-# Each synthetic terminal can supply at most 25% of a bucket's total demand:
-# all five terminals together carry 5% headroom, while any two unavailable
-# terminals (e.g. an outage plus a banned terminal) make full service infeasible.
-_TERMINAL_DEMAND_SHARE_CAP = 0.25
+# Each synthetic terminal can supply at most 25% of a bucket's total demand on
+# the original 5-terminal network (keeping 25% aggregate headroom). Scale the
+# per-terminal share with the v2.1 18-20 hub network so an outage plus a banned
+# terminal still makes full service infeasible while N-1 remains feasible.
+_TERMINAL_DEMAND_SHARE_CAP = round(1.25 / len(NETWORK.terminals), 6)
 _UNMODELED_HUB_COVERAGE_HOURS = 24.0
 
 # Canonical S1/S2 reference savings documented in docs/01-project-spec.md.
@@ -556,10 +597,15 @@ def _doc_key(customer: Customer) -> str:
     return customer.node_id.removeprefix("CUST-")
 
 
+def _stale_sla_rate(customer: Customer) -> float:
+    """Return the stale ERP SLA rate or the contractual rate for non-VIPs."""
+    return _STALE_VIP_SLA_RATE.get(customer.node_id, customer.sla_penalty_eur_per_hour)
+
+
 def _erp_customer_row(customer: Customer) -> ErpCustomerRow:
     """Map a network customer to its (deliberately stale for VIPs) ERP row."""
     if customer.tier == "VIP":
-        stale_rate = _STALE_VIP_SLA_RATE[customer.node_id]
+        stale_rate = _stale_sla_rate(customer)
         stale_cliff = 0.0
     else:
         stale_rate = customer.sla_penalty_eur_per_hour
@@ -744,7 +790,7 @@ def _generate_baseline(
     for terminal in sorted(network.terminals, key=lambda item: item.node_id):
         for sku in sorted(network.skus, key=lambda item: item.sku_id):
             total_daily = total_sku_daily[sku.sku_id]
-            coverage_days = 3.0 + round(
+            coverage_days = 2.65 + round(
                 _derive_rng(
                     seed, "terminal-cover", terminal.node_id, sku.sku_id
                 ).uniform(-0.3, 0.5),
@@ -789,10 +835,10 @@ def _build_contract_documents(
 ) -> tuple[ContractDocumentSpec, ...]:
     """Build the deterministic synthetic contract corpus descriptors."""
     documents: list[ContractDocumentSpec] = []
-    vip_customers = sorted(network.vip_customers, key=lambda item: item.node_id)
-    for customer in vip_customers:
+    contracted_customers = sorted(network.customers, key=lambda item: item.node_id)
+    for customer in contracted_customers:
         key = _doc_key(customer)
-        stale_rate = _STALE_VIP_SLA_RATE[customer.node_id]
+        stale_rate = _stale_sla_rate(customer)
         actual_rate = customer.sla_penalty_eur_per_hour
         actual_cliff = customer.stoppage_cliff_eur
         msa = ContractDocumentSpec(
@@ -830,44 +876,41 @@ def _build_contract_documents(
                 ),
             ),
         )
-        addendum = ContractDocumentSpec(
-            pdf_id=f"CTR-{key}-2026-ADD.pdf",
-            doc_type="ADDENDUM",
-            entity_id=customer.node_id,
-            title=f"Signed Addendum 2026 - {customer.name}",
-            page_count=6,
-            clauses=(
-                ContractClauseSpec(
-                    clause_id="7.1",
-                    page_number=4,
-                    section_title="Amendment to Schedule 7",
-                    clause_type="addendum_precedence",
-                    terms={
-                        "superseded_clause": "7.1",
-                        "replacement_clause": "7.2",
-                    },
-                    citation_quote=(
-                        "Clause 7.1 - Clause 7.1 of the Master Supply Agreement is "
-                        "superseded by the amended terms in Clause 7.2 of this "
-                        "Amendment No. 1."
-                    ),
+        addendum_clauses: list[ContractClauseSpec] = [
+            ContractClauseSpec(
+                clause_id="7.1",
+                page_number=4,
+                section_title="Amendment to Schedule 7",
+                clause_type="addendum_precedence",
+                terms={
+                    "superseded_clause": "7.1",
+                    "replacement_clause": "7.2",
+                },
+                citation_quote=(
+                    "Clause 7.1 - Clause 7.1 of the Master Supply Agreement is "
+                    "superseded by the amended terms in Clause 7.2 of this "
+                    "Amendment No. 1."
                 ),
-                ContractClauseSpec(
-                    clause_id="7.2",
-                    page_number=4,
-                    section_title="Liquidated Damages and Stoppage Cliff",
-                    clause_type="addendum_cliff",
-                    terms={
-                        "sla_penalty_eur_per_hour": actual_rate,
-                        "stoppage_cliff_eur": actual_cliff,
-                        "stoppage_threshold_hours": customer.stoppage_threshold_hours,
-                    },
-                    citation_quote=(
-                        "Clause 7.2 - Liquidated Damages: EUR "
-                        f"{actual_rate:,.2f} per hour and EUR "
-                        f"{actual_cliff:,.2f} furnace-restart stoppage cliff."
-                    ),
+            ),
+            ContractClauseSpec(
+                clause_id="7.2",
+                page_number=4,
+                section_title="Liquidated Damages and Stoppage Cliff",
+                clause_type="addendum_cliff",
+                terms={
+                    "sla_penalty_eur_per_hour": actual_rate,
+                    "stoppage_cliff_eur": actual_cliff,
+                    "stoppage_threshold_hours": customer.stoppage_threshold_hours,
+                },
+                citation_quote=(
+                    "Clause 7.2 - Liquidated Damages: EUR "
+                    f"{actual_rate:,.2f} per hour and EUR "
+                    f"{actual_cliff:,.2f} furnace-restart stoppage cliff."
                 ),
+            ),
+        ]
+        if customer.tier == "VIP":
+            addendum_clauses.append(
                 ContractClauseSpec(
                     clause_id="11.3",
                     page_number=5,
@@ -889,8 +932,15 @@ def _build_contract_documents(
                         "6 h or wind gusts exceed 90 km/h, with written notice "
                         "within 12 h and the SHA-256 telemetry hash."
                     ),
-                ),
-            ),
+                )
+            )
+        addendum = ContractDocumentSpec(
+            pdf_id=f"CTR-{key}-2026-ADD.pdf",
+            doc_type="ADDENDUM",
+            entity_id=customer.node_id,
+            title=f"Signed Addendum 2026 - {customer.name}",
+            page_count=6,
+            clauses=tuple(addendum_clauses),
         )
         documents.extend((msa, addendum))
 
@@ -2150,6 +2200,11 @@ def _build_incident_bundle(
             ("TERM-BIL", 48, 70.0),
         )
         target_terminal, duration_hours, capacity_loss_pct = plan[family_index - 1]
+        if family_index == 2:
+            target_terminal = "TERM-ALG"
+            duration_hours = 72
+            capacity_loss_pct = 100.0
+            scenario_code = "S8"
         disrupted_nodes = (target_terminal,)
         severity = "critical" if family_index == 1 else "high"
         preferred_terminal = target_terminal
@@ -2161,6 +2216,13 @@ def _build_incident_bundle(
         feature_tags.extend(("cascade_72h", "vip_stoppage_cliff"))
         if family_index == 1:
             scenario_code = "S1"
+        elif family_index == 2:
+            title = "Refinery outage: Algeciras 72h supply loss"
+            description = (
+                "Refinery outage at TERM-ALG drains Sevilla and Extremadura hub "
+                "buffers and pushes southern VIP accounts toward stoppage cliffs."
+            )
+            feature_tags.append("refinery_outage")
 
     elif family == IncidentFamily.STORM_ADR_SCOPE3:
         terminals = (
@@ -2177,6 +2239,14 @@ def _build_incident_bundle(
         durations = (72, 48, 72, 48, 72, 48, 72, 48, 72)
         target_terminal = terminals[family_index - 1]
         duration_hours = durations[family_index - 1]
+        if family_index == 2:
+            target_terminal = "TERM-SIN"
+            duration_hours = 48
+            scenario_code = "S6"
+        elif family_index == 3:
+            target_terminal = "TERM-POR"
+            duration_hours = 72
+            scenario_code = "S7"
         disrupted_nodes = (target_terminal,)
         disrupted_modes = ("SEA",)
         capacity_loss_pct = 100.0
@@ -2190,6 +2260,20 @@ def _build_incident_bundle(
         feature_tags.extend(("storm_sea_closure", "adr_class3", "scope3_tradeoff"))
         if family_index == 1:
             scenario_code = "S2"
+        elif family_index == 2:
+            title = "Port strike: Sines terminal blockade (48h)"
+            description = (
+                "Port strike blocks Sines terminal throughput while Atlantic "
+                "cabotage closes; contracts and ADR segregation constrain recovery."
+            )
+            feature_tags.append("port_strike")
+        elif family_index == 3:
+            title = "Atlantic storm: Porto/Leixoes landfall and SEA closure"
+            description = (
+                "Atlantic storm hits Porto and closes northern cabotage; "
+                "Open-Meteo marine wave telemetry drives Force Majeure eligibility."
+            )
+            feature_tags.append("atlantic_storm")
 
     elif family == IncidentFamily.MULTIDOC_FORCE_MAJEURE:
         targets = (
@@ -2238,6 +2322,11 @@ def _build_incident_bundle(
         capacity_loss_pct = (55.0, 40.0, 60.0, 45.0, 55.0, 65.0, 40.0, 50.0, 60.0)[
             family_index - 1
         ]
+        if family_index == 2:
+            target = "HUB-BAR"
+            disrupted_nodes = (target,)
+            duration_hours = 36
+            capacity_loss_pct = 65.0
         severity = "medium"
         title = f"Schema drift + quarantine: {target} bottleneck"
         description = (
@@ -2248,6 +2337,15 @@ def _build_incident_bundle(
         canonical_s3 = family_index == 1
         if canonical_s3:
             scenario_code = "S3"
+        elif family_index == 2:
+            scenario_code = "S10"
+            severity = "high"
+            title = "Demand spike: Barcelona hub +65% volume surge"
+            description = (
+                "Unexpected VIP demand surge saturates Hub Barcelona buffers "
+                "while schema-drift quarantine checks hold."
+            )
+            feature_tags.append("demand_spike")
 
     else:
         terminals = (
@@ -2262,9 +2360,19 @@ def _build_incident_bundle(
             "TERM-BIL",
         )
         target_terminal = terminals[family_index - 1]
-        disrupted_nodes = (target_terminal,)
+        disrupted_nodes = (
+            (target_terminal, "TERM-LIS", "TERM-POR")
+            if family_index == 1
+            else (target_terminal,)
+        )
         duration_hours = 72 if family_index % 2 == 1 else 48
         capacity_loss_pct = 100.0
+        if family_index == 2:
+            target_terminal = "TERM-PUE"
+            disrupted_nodes = (target_terminal,)
+            duration_hours = 72
+            disrupted_modes = ("RAIL",)
+            scenario_code = "S9"
         preferred_terminal = target_terminal
         operator_constraints, _ = _operator_constraints_for_index(family_index)
         severity = "critical" if family_index == 1 else "high"
@@ -2276,6 +2384,14 @@ def _build_incident_bundle(
         feature_tags.extend(("time_travel", "iis_conflict", "waiver_arbitrage"))
         if family_index == 1:
             scenario_code = "S4"
+            title = "Time-Travel IIS + Waiver: Huelva/Lisboa outage under bans"
+        elif family_index == 2:
+            title = "Rail closure: Mediterranean corridor blockade + operator bans"
+            description = (
+                "Rail corridor closure and operator bans interact with the "
+                "Puertollano pivot to test INFEASIBLE/IIS and waiver unlock ROI."
+            )
+            feature_tags.append("rail_closure")
 
     end_bucket = _bucket_end(start_bucket, duration_hours)
     affected_orders = _affected_order_ids(

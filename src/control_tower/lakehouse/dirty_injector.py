@@ -32,6 +32,11 @@ from pathlib import Path
 import pyarrow as pa
 from pydantic import BaseModel, ConfigDict
 
+from control_tower.external.nodes import (
+    IBERIAN_NODES,
+    OSRM_ROUTE_SPECS,
+    SPANISH_NODES,
+)
 from control_tower.lakehouse.delta_io import DeltaCommit, write_versioned_tables
 from control_tower.synthetic.generator import (
     ErpBaseline,
@@ -40,7 +45,6 @@ from control_tower.synthetic.generator import (
     SyntheticDataset,
     generate_dataset,
 )
-from control_tower.synthetic.network import NETWORK, Hub, Terminal
 
 logger = logging.getLogger(__name__)
 
@@ -81,39 +85,6 @@ _REDATA_SOURCE_URL = (
 )
 
 _UTC_TS = pa.timestamp("us", tz="UTC")
-
-_PROVINCE_IDS: dict[str, str] = {
-    "Murcia": "30",
-    "Tarragona": "43",
-    "Huelva": "21",
-    "Ciudad Real": "13",
-    "Bizkaia": "48",
-    "Madrid": "28",
-    "Valencia": "46",
-    "Zaragoza": "50",
-}
-_COASTAL_NODE_IDS = frozenset(
-    {"TERM-CAR", "TERM-TAR", "TERM-HUE", "TERM-BIL", "HUB-VAL"}
-)
-_OSRM_ROUTE_SPECS: tuple[tuple[str, str, str, str], ...] = (
-    ("ROUTE-CAR-VAL", "TERM-CAR", "HUB-VAL", "A-30/AP-7"),
-    ("ROUTE-CAR-MAD", "TERM-CAR", "HUB-MAD", "A-30/A-4"),
-    ("ROUTE-TAR-ZAR", "TERM-TAR", "HUB-ZAR", "AP-2/AP-68"),
-    ("ROUTE-TAR-VAL", "TERM-TAR", "HUB-VAL", "AP-7"),
-    ("ROUTE-TAR-MAD", "TERM-TAR", "HUB-MAD", "A-2/AP-2"),
-    ("ROUTE-HUE-MAD", "TERM-HUE", "HUB-MAD", "A-66/A-5"),
-    ("ROUTE-PUE-MAD", "TERM-PUE", "HUB-MAD", "A-41/A-4"),
-    ("ROUTE-PUE-VAL", "TERM-PUE", "HUB-VAL", "A-43/AP-7"),
-    ("ROUTE-PUE-ZAR", "TERM-PUE", "HUB-ZAR", "A-43/AP-68"),
-    ("ROUTE-BIL-ZAR", "TERM-BIL", "HUB-ZAR", "AP-68"),
-    ("ROUTE-BIL-MAD", "TERM-BIL", "HUB-MAD", "AP-68/A-1"),
-    ("ROUTE-MAD-VAL", "HUB-MAD", "HUB-VAL", "A-3"),
-    ("ROUTE-VAL-MAD", "HUB-VAL", "HUB-MAD", "A-3"),
-    ("ROUTE-MAD-ZAR", "HUB-MAD", "HUB-ZAR", "A-2"),
-    ("ROUTE-ZAR-MAD", "HUB-ZAR", "HUB-MAD", "A-2"),
-    ("ROUTE-VAL-ZAR", "HUB-VAL", "HUB-ZAR", "A-23"),
-    ("ROUTE-ZAR-VAL", "HUB-ZAR", "HUB-VAL", "A-23"),
-)
 
 BRONZE_SCHEMAS: dict[str, pa.Schema] = {
     "erp_orders_raw": pa.schema(
@@ -542,11 +513,9 @@ def _dgt_row(
 
 def build_external_fixture_rows(base_time: datetime) -> dict[str, list[Row]]:
     """Build deterministic v1 rows for the five Iberian zero-key feeds."""
-    nodes: list[Terminal | Hub] = sorted(
-        [*NETWORK.terminals, *NETWORK.hubs], key=lambda node: node.node_id
-    )
+    nodes = sorted(IBERIAN_NODES, key=lambda node: node.node_id)
 
-    province_by_id = {_PROVINCE_IDS[node.province]: node.province for node in nodes}
+    province_by_id = {node.province_id: node.province for node in SPANISH_NODES}
     fuel_records: list[dict[str, object]] = []
     for index, (province_id, province_name) in enumerate(
         sorted(province_by_id.items())
@@ -584,7 +553,7 @@ def build_external_fixture_rows(base_time: datetime) -> dict[str, list[Row]]:
 
     weather_records: list[dict[str, object]] = []
     for index, node in enumerate(nodes):
-        coastal = node.node_id in _COASTAL_NODE_IDS
+        coastal = node.coastal
         temperature = round(15.0 + index * 0.75, 2)
         wind_speed = round(12.0 + (index * 3) % 18, 2)
         wind_gusts = round(wind_speed * 1.8, 2)
@@ -645,7 +614,11 @@ def build_external_fixture_rows(base_time: datetime) -> dict[str, list[Row]]:
 
     node_by_id = {node.node_id: node for node in nodes}
     osrm_records: list[dict[str, object]] = []
-    for route_id, source_id, target_id, corridor in _OSRM_ROUTE_SPECS:
+    for spec in OSRM_ROUTE_SPECS:
+        route_id = spec.route_id
+        source_id = spec.source_node_id
+        target_id = spec.target_node_id
+        corridor = spec.corridor
         source = node_by_id[source_id]
         target = node_by_id[target_id]
         direct_km = _haversine_km(

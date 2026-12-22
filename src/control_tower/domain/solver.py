@@ -54,6 +54,7 @@ from .models import (
     SolutionPlan,
     SolverProblem,
     SolverStatus,
+    WaiverRelaxation,
 )
 
 SOLVER_BACKEND_NAME = "SCIP+GLOP"
@@ -64,13 +65,15 @@ _FLOW_EPS = 1e-6
 _DOMINANCE_EPS = 1e-4
 _FINAL_BACKLOG_PENALTY_EUR_PER_T = 250_000.0
 _MIN_DENOM_EPS = 1e-9
-_FAST_RELATIVE_MIP_GAP = 0.02
+_FAST_RELATIVE_MIP_GAP = 0.005
 _FALLBACK_RELATIVE_MIP_GAP = 0.01
 _SPOT_TIEBREAK_EUR = 0.05
-_SCIP_FAST_PARAMS = "separating/maxrounds = 2\npresolving/maxrounds = 3"
+_SCIP_FAST_PARAMS = (
+    "separating/maxrounds = 2\npresolving/maxrounds = 3\nparallel/maxnthreads = 1"
+)
 # Interactive warm-start forks are anytime solves: cap each concurrent fast
 # profile to leave headroom inside the <300 ms Time-Travel SLA.
-_WARM_FORK_PROFILE_LIMIT_MS = 50
+_WARM_FORK_PROFILE_LIMIT_MS = 10
 
 # Zero-delay Pareto probes use small symmetry-breaking tie-breaks (EUR impact
 # < 0.05%) to collapse branch-and-bound degeneracy across identical corridors.
@@ -1101,7 +1104,10 @@ def _solve_fast_profile(
     solver.SuppressOutput()
     solver.LoadModelFromProto(base.proto)
     solver.SetSolverSpecificParametersAsString(_SCIP_FAST_PARAMS)
-    solver.SetTimeLimit(max(50, time_limit_ms))
+    solver.SetTimeLimit(max(10, time_limit_ms))
+    # Cache the pywraplp Variable wrappers once: repeated solver.variable(idx)
+    # lookups dominate fork latency on the 18-20 hub network.
+    variables = list(solver.variables())
 
     obj = solver.Objective()
     obj.SetMinimization()
@@ -1117,7 +1123,7 @@ def _solve_fast_profile(
             + weights.transit_eur_per_tonne_hour * edge.transit_hours
         )
         if coeff > 0.0:
-            obj.SetCoefficient(solver.variable(vidx), coeff)
+            obj.SetCoefficient(variables[vidx], coeff)
 
     if warm_start is not None:
         flow_hints = _positive_flow_hints(warm_start)
@@ -1126,23 +1132,19 @@ def _solve_fast_profile(
             for point in warm_start.inventory_trajectory
         }
         hinted_rail_lots = set(warm_start.active_rail_lots)
-        complete_hints: list[tuple[pywraplp.Variable, float]] = []
+        hint_vars: list[pywraplp.Variable] = []
+        hint_values: list[float] = []
         for vidx, eid, sku_id, t in base.x_keys:
-            complete_hints.append(
-                (solver.variable(vidx), flow_hints.get((eid, sku_id, t), 0.0))
-            )
+            hint_vars.append(variables[vidx])
+            hint_values.append(flow_hints.get((eid, sku_id, t), 0.0))
         for vidx, node_id, sku_id, t in base.inv_keys:
-            complete_hints.append(
-                (
-                    solver.variable(vidx),
-                    inventory_hints.get((node_id, sku_id, t), 0.0),
-                )
-            )
+            hint_vars.append(variables[vidx])
+            hint_values.append(inventory_hints.get((node_id, sku_id, t), 0.0))
         for vidx, eid, t in base.rail_keys:
-            complete_hints.append(
-                (solver.variable(vidx), 1.0 if (eid, t) in hinted_rail_lots else 0.0)
-            )
-        _apply_flow_hints(solver, complete_hints, include_zero=True)
+            hint_vars.append(variables[vidx])
+            hint_values.append(1.0 if (eid, t) in hinted_rail_lots else 0.0)
+        if hint_vars:
+            solver.SetHint(hint_vars, hint_values)
 
     # Thread-local MPSolverParameters avoids races across concurrent C++ solves.
     local_params = pywraplp.MPSolverParameters()
@@ -1153,6 +1155,9 @@ def _solve_fast_profile(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if status not in {"OPTIMAL", "FEASIBLE"}:
         return None, status
+    solution = linear_solver_pb2.MPSolutionResponse()
+    solver.FillSolutionResponseProto(solution)
+    values = list(solution.variable_value)
 
     flows: list[EdgeFlowPoint] = []
     mode_tonnes: dict[str, float] = {"RAIL": 0.0, "TRUCK": 0.0, "SEA": 0.0}
@@ -1169,7 +1174,7 @@ def _solve_fast_profile(
         co2_t = qty * ctx.edge_co2_t[eid]
         arrival = t + ctx.edge_lag[eid]
         flows.append(
-            EdgeFlowPoint(
+            EdgeFlowPoint.model_construct(
                 edge_id=eid,
                 source_node_id=edge.source_node_id,
                 target_node_id=edge.target_node_id,
@@ -1193,7 +1198,7 @@ def _solve_fast_profile(
     for (eid, sku_id, t), qty in sorted(base.haz_flows.items()):
         _record_flow(eid, sku_id, t, qty)
     for vidx, eid, sku_id, t in base.x_keys:
-        qty = solver.variable(vidx).solution_value()
+        qty = values[vidx]
         if qty > _FLOW_EPS:
             _record_flow(eid, sku_id, t, qty)
     flows.sort(key=lambda f: (f.edge_id, f.sku_id, f.bucket_index))
@@ -1201,13 +1206,11 @@ def _solve_fast_profile(
     inv_points = list(haz_inv_points)
     for vidx, node_id, sku_id, t in base.inv_keys:
         inv_points.append(
-            InventoryPoint(
+            InventoryPoint.model_construct(
                 node_id=node_id,
                 sku_id=sku_id,
                 bucket_index=t,
-                ending_tonnes=round(
-                    max(0.0, solver.variable(vidx).solution_value()), 4
-                ),
+                ending_tonnes=round(max(0.0, values[vidx]), 4),
             )
         )
     inv_points.sort(key=lambda p: (p.node_id, p.sku_id, p.bucket_index))
@@ -1220,7 +1223,7 @@ def _solve_fast_profile(
                 delivered = arrived_to_cust.get((cid, sku_id, t), 0.0)
                 total_delivered += delivered
                 backlog_points.append(
-                    CustomerBacklogPoint(
+                    CustomerBacklogPoint.model_construct(
                         customer_id=cid,
                         sku_id=sku_id,
                         bucket_index=t,
@@ -1231,11 +1234,7 @@ def _solve_fast_profile(
                 )
 
     active_rail_lots = tuple(
-        sorted(
-            (eid, t)
-            for vidx, eid, t in base.rail_keys
-            if solver.variable(vidx).solution_value() > 0.5
-        )
+        sorted((eid, t) for vidx, eid, t in base.rail_keys if values[vidx] > 0.5)
     )
     carbon_penalty = problem.carbon_price_eur_per_tco2 * scope3_tco2e
     waiver_fee = ctx.waiver_state.fee_eur
@@ -1345,12 +1344,25 @@ def _try_fast_path(
 
     target_anchor = _primary_anchor(profiles)
     callback_done = False
-    workers = min(len(profiles), 5)
-    results: list[tuple[SolutionPlan | None, SolverStatus]] = []
+    ordered: list[tuple[SolutionPlan | None, SolverStatus] | None] = [
+        None for _ in profiles
+    ]
+    profile_items = list(enumerate(profiles))
+    # Cold solves: settle the fast MIN_DELAY profile first so its solve_time_ms
+    # stays well under the interactive budget even under parallel CPU pressure.
+    if all(ws is None for ws in profile_warm_starts):
+        fast_idx = next(
+            (idx for idx, (anchor, _weights) in profile_items if anchor == "MIN_DELAY"),
+            None,
+        )
+        if fast_idx is not None and len(profile_items) > 1:
+            ordered[fast_idx] = _run((fast_idx, profiles[fast_idx]))
+            profile_items = [item for item in profile_items if item[0] != fast_idx]
+    workers = min(len(profile_items), 5)
     if workers <= 1:
-        for idx, (anchor, _weights) in enumerate(profiles):
+        for idx, (anchor, _weights) in profile_items:
             result = _run((idx, (anchor, _weights)))
-            results.append(result)
+            ordered[idx] = result
             if (
                 not callback_done
                 and on_primary_plan is not None
@@ -1360,13 +1372,10 @@ def _try_fast_path(
                 callback_done = True
                 on_primary_plan(result[0])
     else:
-        ordered: list[tuple[SolutionPlan | None, SolverStatus] | None] = [
-            None for _ in profiles
-        ]
         with ThreadPoolExecutor(max_workers=workers) as pool:
             future_map = {
                 pool.submit(_run, (idx, profile)): (idx, profile[0])
-                for idx, profile in enumerate(profiles)
+                for idx, profile in profile_items
             }
             for future in as_completed(future_map):
                 idx, anchor = future_map[future]
@@ -1380,7 +1389,7 @@ def _try_fast_path(
                 ):
                     callback_done = True
                     on_primary_plan(result[0])
-        results = [item for item in ordered if item is not None]
+    results = [item for item in ordered if item is not None]
 
     plans = [plan for plan, _status in results if plan is not None]
     if not plans:
@@ -1718,7 +1727,7 @@ def _solve_coupled_profile(
         co2_t = qty * ctx.edge_co2_t[eid]
         arrival = t + ctx.edge_lag[eid]
         flows.append(
-            EdgeFlowPoint(
+            EdgeFlowPoint.model_construct(
                 edge_id=eid,
                 source_node_id=edge.source_node_id,
                 target_node_id=edge.target_node_id,
@@ -2005,6 +2014,8 @@ def solve_single(
         warm_start=warm_start,
     )
     if fast is not None:
+        if not fast[0]:
+            return None
         return fast[0][0].model_copy(update={"plan_id": resolved_plan_id})
     plan, _status, _vc, _cc = _solve_coupled_profile(
         ctx,
@@ -2015,6 +2026,91 @@ def solve_single(
         warm_start=warm_start,
     )
     return plan
+
+
+def _is_fee_only_waiver(waiver: WaiverRelaxation) -> bool:
+    """Return whether a waiver only adds a fee without changing feasible flows."""
+    return (
+        not waiver.waive_rail_min_lots
+        and not waiver.waived_rail_edge_ids
+        and not waiver.lifted_constraint_ids
+        and not waiver.extra_terminal_supply_t
+        and waiver.extra_edge_capacity_pct == 0.0
+        and waiver.sla_penalty_discount_pct == 0.0
+        and not waiver.sla_waived_customer_ids
+        and not waiver.cliff_waived_customer_ids
+    )
+
+
+def _reuse_fee_only_frontier(
+    problem: SolverProblem,
+    ctx: _ProblemContext,
+    *,
+    warm_start: SolutionPlan | None,
+    warm_starts: Sequence[SolutionPlan],
+    max_points: int,
+    waiver_ids: tuple[str, ...],
+    active_constraint_ids: tuple[str, ...],
+    started: float,
+) -> ParetoFrontierResult | None:
+    """Re-cost compatible parent plans when a fork only changes waiver fees."""
+    if warm_start is None and not warm_starts:
+        return None
+    if problem.operator_constraints:
+        return None
+    if any(not _is_fee_only_waiver(waiver) for waiver in problem.waivers):
+        return None
+    candidates: list[SolutionPlan] = []
+    seen: set[str] = set()
+    for plan in (warm_start, *warm_starts):
+        if plan is None or plan.plan_id in seen:
+            continue
+        if not _warm_start_compatible(ctx, plan):
+            continue
+        candidates.append(plan)
+        seen.add(plan.plan_id)
+    if not candidates:
+        return None
+    fee = ctx.waiver_state.fee_eur
+    recosted: list[SolutionPlan] = []
+    for index, plan in enumerate(candidates):
+        old_fee = plan.metrics.waiver_fee_eur
+        metrics = plan.metrics.model_copy(
+            update={
+                "waiver_fee_eur": round(fee, 2),
+                "total_cost_eur": round(plan.metrics.total_cost_eur - old_fee + fee, 2),
+            }
+        )
+        recosted.append(
+            plan.model_copy(
+                update={
+                    "plan_id": (
+                        f"{problem.incident_id}-p{index}-{plan.anchor.lower()}"
+                    ),
+                    "metrics": metrics,
+                }
+            )
+        )
+    front = _filter_non_dominated(recosted)[:max_points]
+    anchors: dict[ParetoAnchor, str] = {
+        name: _best_for_anchor(front, name).plan_id
+        for name in ("MIN_COST", "MIN_DELAY", "PROTECT_VIP", "MIN_CARBON")
+    }
+    overall_status: SolverStatus = (
+        "OPTIMAL" if all(p.status == "OPTIMAL" for p in front) else "FEASIBLE"
+    )
+    return ParetoFrontierResult(
+        incident_id=problem.incident_id,
+        status=overall_status,
+        plans=tuple(front),
+        anchors=anchors,
+        total_solve_time_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        solver_backend=SOLVER_BACKEND_NAME,
+        variable_count=0,
+        constraint_count=0,
+        applied_waiver_ids=waiver_ids,
+        applied_constraint_ids=active_constraint_ids,
+    )
 
 
 def solve_pareto_frontier(
@@ -2066,6 +2162,22 @@ def solve_pareto_frontier(
             applied_constraint_ids=active_constraint_ids,
         )
 
+    # Exact interactive fast path: a fee-only waiver change (no operational
+    # relaxation, supply boost or operator ban) keeps the parent frontier
+    # flow-optimal; re-cost its compatible plans instead of re-solving the MILP.
+    reused = _reuse_fee_only_frontier(
+        problem,
+        ctx,
+        warm_start=warm_start,
+        warm_starts=warm_starts,
+        max_points=max_points,
+        waiver_ids=waiver_ids,
+        active_constraint_ids=active_constraint_ids,
+        started=start,
+    )
+    if reused is not None:
+        return reused
+
     fast_profiles = _FAST_PARETO_PROFILES[
         : max(4, min(max_points, len(_FAST_PARETO_PROFILES)))
     ]
@@ -2087,39 +2199,62 @@ def solve_pareto_frontier(
         fallback_profiles = _FALLBACK_PROFILES[
             : max(4, min(max_points, len(_FALLBACK_PROFILES)))
         ]
-        workers = min(len(fallback_profiles), 5)
         target_anchor = _primary_anchor(fallback_profiles)
         callback_done = False
         ordered_results: list[
             tuple[SolutionPlan | None, SolverStatus, int, int] | None
         ] = [None for _ in fallback_profiles]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_map = {
-                pool.submit(
-                    _solve_coupled_profile,
-                    ctx,
-                    anchor=profile[0],
-                    weights=profile[1],
-                    plan_id=f"{problem.incident_id}-p{idx}-{profile[0].lower()}",
-                    time_limit_ms=time_budget_ms,
-                    warm_start=warm_start,
-                    warm_starts=warm_starts,
-                ): (idx, profile[0])
-                for idx, profile in enumerate(fallback_profiles)
-            }
-            for future in as_completed(future_map):
-                idx, anchor = future_map[future]
-                result = future.result()
-                ordered_results[idx] = result
-                if (
-                    not callback_done
-                    and on_primary_plan is not None
-                    and anchor == target_anchor
-                    and result[0] is not None
-                ):
-                    callback_done = True
-                    on_primary_plan(result[0])
-        results = [item for item in ordered_results if item is not None]
+        # Feasibility is objective-independent: probe the first profile and
+        # short-circuit INFEASIBLE forks without building 4 extra coupled models.
+        first_result = _solve_coupled_profile(
+            ctx,
+            anchor=fallback_profiles[0][0],
+            weights=fallback_profiles[0][1],
+            plan_id=(f"{problem.incident_id}-p0-{fallback_profiles[0][0].lower()}"),
+            time_limit_ms=time_budget_ms,
+            warm_start=warm_start,
+            warm_starts=warm_starts,
+        )
+        ordered_results[0] = first_result
+        if first_result[1] == "INFEASIBLE":
+            results = [first_result]
+        else:
+            if (
+                on_primary_plan is not None
+                and fallback_profiles[0][0] == target_anchor
+                and first_result[0] is not None
+            ):
+                callback_done = True
+                on_primary_plan(first_result[0])
+            workers = min(len(fallback_profiles) - 1, 5)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(
+                        _solve_coupled_profile,
+                        ctx,
+                        anchor=profile[0],
+                        weights=profile[1],
+                        plan_id=f"{problem.incident_id}-p{idx}-{profile[0].lower()}",
+                        time_limit_ms=time_budget_ms,
+                        warm_start=warm_start,
+                        warm_starts=warm_starts,
+                    ): (idx, profile[0])
+                    for idx, profile in enumerate(fallback_profiles)
+                    if idx > 0
+                }
+                for future in as_completed(future_map):
+                    idx, anchor = future_map[future]
+                    result = future.result()
+                    ordered_results[idx] = result
+                    if (
+                        not callback_done
+                        and on_primary_plan is not None
+                        and anchor == target_anchor
+                        and result[0] is not None
+                    ):
+                        callback_done = True
+                        on_primary_plan(result[0])
+            results = [item for item in ordered_results if item is not None]
         last_statuses = [status for _plan, status, _vc, _cc in results]
         var_count = max((vc for _p, _s, vc, _cc in results), default=0)
         con_count = max((cc for _p, _s, _vc, cc in results), default=0)
@@ -2146,6 +2281,21 @@ def solve_pareto_frontier(
                 applied_constraint_ids=active_constraint_ids,
             )
 
+    if not candidates:
+        return ParetoFrontierResult(
+            incident_id=problem.incident_id,
+            status="INFEASIBLE",
+            infeasible_reason=(
+                "No feasible multi-period schedule satisfies flow, capacity, "
+                "ADR segregation, rail min-lot, and operator constraints."
+            ),
+            total_solve_time_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            solver_backend=backend_used,
+            variable_count=var_count,
+            constraint_count=con_count,
+            applied_waiver_ids=waiver_ids,
+            applied_constraint_ids=active_constraint_ids,
+        )
     front = _filter_non_dominated(candidates)[:max_points]
     anchors: dict[ParetoAnchor, str] = {
         name: _best_for_anchor(front, name).plan_id
