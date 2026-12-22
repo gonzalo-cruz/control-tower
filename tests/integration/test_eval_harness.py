@@ -19,6 +19,9 @@ def test_eval_harness_limit_one_logs_metrics_and_ablation_table(
     settings = Settings(
         mlflow_tracking_uri=mlflow_uri,
         external_feeds_mode="snapshot",
+        decision_engine="deterministic",
+        llm_api_key=None,
+        typesafe_api_key=None,
     )
     sentinel_chunk = "EVAL-SENTINEL-PRESERVE-CHUNK"
     database_url = Settings().database_url

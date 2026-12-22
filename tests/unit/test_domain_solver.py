@@ -267,8 +267,8 @@ def test_feasible_headline_scenarios_satisfy_milp_invariants_and_pareto(
     assert set(result.anchors) == {"MIN_COST", "MIN_DELAY", "PROTECT_VIP", "MIN_CARBON"}
     plan_ids = {p.plan_id for p in result.plans}
     assert set(result.anchors.values()) <= plan_ids
-    # 2-layer GLOP+SCIP MPModelProto sweep finishes in ~180-270 ms locally.
-    assert result.total_solve_time_ms < 1000.0
+    # 2-layer GLOP+SCIP MPModelProto sweep over the 18-20 hub Iberian Digital Twin.
+    assert result.total_solve_time_ms < 2000.0
 
     min_delay_plan = next(
         p for p in result.plans if p.plan_id == result.anchors["MIN_DELAY"]

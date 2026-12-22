@@ -183,9 +183,6 @@ class Settings(BaseSettings):
     # Local trusted plugin kit (D25): comma-separated plugin entry-point names.
     enabled_plugins: str = ",".join(DEFAULT_ENABLED_PLUGINS)
 
-    # Local trusted plugin kit (D25): comma-separated plugin entry-point names.
-    enabled_plugins: str = ",".join(DEFAULT_ENABLED_PLUGINS)
-
     @field_validator(
         "app_mode", "decision_engine", "external_feeds_mode", mode="before"
     )
