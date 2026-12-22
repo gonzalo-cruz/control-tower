@@ -43,77 +43,49 @@ High-resolution stills: [2.5D theatre](docs/assets/theatre-baseline.png) · [PDF
 
 ## Architecture
 
-### Closed-Loop Neuro-Symbolic Graph (`LangGraph`)
-
 ```mermaid
-flowchart TD
-    Feeds["5 Zero-Key Public Iberian Feeds\n(MITECO · Open-Meteo · OSRM · DGT · REData)"]
-    Events["Stochastic Event Engine\n(SplitMix64 · 10-Type Taxonomy · Seeded)"]
-    Lakehouse["Delta Lakehouse + dbt-duckdb\n(Bronze v0..v2 -> Silver + Quarantine -> Gold)"]
-    PG[("PostgreSQL 16 + pgvector\nerp.* · rag.contract_chunks · incident memory · PostgresSaver")]
+flowchart LR
+    classDef data fill:#0f172a,stroke:#38bdf8,color:#e2e8f0,stroke-width:1.5px
+    classDef core fill:#111827,stroke:#10b981,color:#ecfdf5,stroke-width:1.5px
+    classDef loop fill:#1c1917,stroke:#f59e0b,color:#fef3c7,stroke-width:1.5px
+    classDef gate fill:#1e1b4b,stroke:#818cf8,color:#e0e7ff,stroke-width:1.5px
 
-    Feeds --> Lakehouse
-    Events --> Lakehouse
-
-    Watchdog["Proactive Watchdog\n(EWMA + Thresholds + Dedupe/Cooldown)"]
-    RecCard["Recommendation Card\n(Approve & Auto-Fork / Reject)"]
-    Lakehouse --> Watchdog
-    PG --> Watchdog
-    Watchdog --> RecCard
-
-    Intake["intake\n(Incident / Crisis Trigger)"]
-    RecCard --> Intake
-
-    subgraph data_graph ["data_graph"]
-        SQL["SQL Impact Agent\n(DuckDB Gold · AST SELECT Guard · Self-Repair <= 3)"]
+    subgraph IN ["1. Signals & Lakehouse"]
+        direction TB
+        F["5 Public Feeds + Events"]:::data --> LH["Delta Bronze→Gold\n(DuckDB · dbt)"]:::data
+        LH --> WD["Proactive Watchdog"]:::data
     end
 
-    subgraph contracts_graph ["contracts_graph"]
-        RAG["Contracts & Contradiction Agent\n(BM25 + pgvector RRF · PyMuPDF BBox · 4-Class)"]
-        Addendum["Addendum Watcher\n(pdf_folder_watcher -> HITL Diff)"]
+    subgraph EV ["2. Evidence Subgraphs"]
+        direction TB
+        SQL["data_graph\nGold SQL · AST Guard"]:::core
+        RAG["contracts_graph\nRRF + PyMuPDF BBox"]:::core
     end
 
-    Intake --> SQL
-    Intake --> RAG
-    Lakehouse -.-> SQL
-    PG -.-> RAG
+    JOIN{{"evidence_join\n0-Recompute Anchor"}}:::gate
 
-    Join{{"evidence_join\nPostgresSaver Fork Anchor (0 SQL/RAG Recompute)"}}
-    SQL --> Join
-    RAG --> Join
-
-    subgraph decision_graph ["decision_graph"]
-        Parser["Event Triage & Constraint Parser\n(System 1 Jev Choice / What-If NL DSL -> Pydantic)"]
-        MILP["Two-Speed MILP Solver (Pure domain/ OR-Tools)\nSync Warm-Start Fork (<300 ms) + Async Monte Carlo P90"]
-        Arbitrage["Waiver Arbitrage Loop\n(Dual Shadow Prices / IIS -> Legal RAG -> Net EUR ROI)"]
-        Verifier["Independent Critic & Verifier\n(domain/verifier.py + System 1 Jev Noul/Score)"]
-
-        Parser --> MILP
-        MILP --> Arbitrage
-        Arbitrage -- "Deterministic Re-Solve" --> MILP
-        Arbitrage --> Verifier
+    subgraph DEC ["3. Decision & Arbitrage"]
+        direction TB
+        CP["Constraint Parser\nJev S1 / What-If NL"]:::loop
+        MILP["OR-Tools 72h MILP\n<300ms Fork + MC P90"]:::loop
+        ARB["Waiver Arbitrage\nShadow Prices / IIS"]:::loop
+        VER["Verifier + Critic\nFail-Closed"]:::core
+        CP --> MILP --> ARB --> VER
+        ARB -. "Re-solve ROI" .-> MILP
     end
 
-    Join --> Parser
-    RecCard -. "Approve & Fork (<300 ms)" .-> Join
-
-    subgraph action_graph ["action_graph"]
-        Diff["Legal Drafting + Dry-Run Artifacts\n(Git SQL Diff + Legal Notice Packet + Telemetry SHA-256)"]
-        HITL{{"hitl_approval\nLangGraph interrupt()"}}
-        Executor["erp_executor\n(ACID erp.execution_ledger · idempotency_key)"]
-        PostMortem["Signed Post-Mortem PDF\n(ReportLab · EUR 0.00 from Ledger Hashes)"]
-
-        Diff --> HITL
-        HITL -- "Approved" --> Executor
-        Executor --> PostMortem
+    subgraph ACT ["4. Action & Audit"]
+        direction TB
+        DIFF["SQL Diff + Legal PDF"]:::core
+        HITL{{"HITL interrupt()"}}:::gate
+        ERP[("ACID ERP Ledger\n+ Post-Mortem PDF")]:::core
+        DIFF --> HITL --> ERP
     end
 
-    Verifier --> Diff
-    Executor --> PG
-
-    Copilot["Read-Only Ops Copilot\n(On-Demand Cited Q&A · Zero Write SQL)"]
-    PG -.-> Copilot
-    Lakehouse -.-> Copilot
+    WD --> SQL & RAG
+    WD -. "Approve & Fork" .-> JOIN
+    SQL & RAG --> JOIN --> CP
+    VER --> DIFF
 ```
 
 **Stack:** Python 3.12 · `uv` · `deltalake` (delta-rs) · `DuckDB` · `dbt-duckdb` · PostgreSQL 16 + `pgvector` · `psycopg` v3 · LangGraph + `PostgresSaver` · OR-Tools (`SCIP+GLOP`) · PyMuPDF + ReportLab · MLflow 3 · FastAPI SSE · Next.js 15 + Tailwind + MapLibre GL JS + Deck.gl + React Flow.
