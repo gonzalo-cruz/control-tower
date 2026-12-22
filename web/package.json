@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "prepare-maplibre": "node -e \"const fs=require('node:fs');fs.mkdirSync('public',{recursive:true});fs.copyFileSync('node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs','public/maplibre-gl-worker.mjs');\"",
+    "build:replays": "node scripts/build-replays-bundle.mjs",
+    "check:replays": "node scripts/build-replays-bundle.mjs --check",
     "postinstall": "npm run prepare-maplibre",
     "predev": "npm run prepare-maplibre",
     "dev": "next dev --turbopack",

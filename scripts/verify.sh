@@ -29,9 +29,9 @@ echo "== verify: tests (e2e-first) =="
 uv run pytest -q
 
 if [ -f web/package.json ] && [ -d web/tests ]; then
-  echo "== verify: web SSE-sync contract tests & typecheck =="
+  echo "== verify: web SSE-sync contract tests, replay bundle parity & typecheck =="
   if [ ! -d web/node_modules ]; then
     (cd web && npm ci --prefer-offline --no-audit --no-fund)
   fi
-  (cd web && node --test tests/*.test.mjs && npm run typecheck)
+  (cd web && npm run check:replays && node --test tests/*.test.mjs && npm run typecheck)
 fi

@@ -401,6 +401,18 @@ function buildScenario(code, filename) {
         fetched_at: String(t.fetched_at ?? ""),
       }))
     : [];
+  const telemetryObservations = Array.isArray(incident.telemetry_observations)
+    ? incident.telemetry_observations
+        .filter((obs) => obs && typeof obs.node_id === "string" && typeof obs.observed_value === "number")
+        .map((obs) => ({
+          feed: String(obs.feed ?? ""),
+          metric: String(obs.metric ?? ""),
+          node_id: String(obs.node_id),
+          observed_at: String(obs.observed_at ?? ""),
+          observed_value: Number(obs.observed_value),
+          unit: String(obs.unit ?? ""),
+        }))
+    : [];
 
   return {
     scenario_code: code,
@@ -455,6 +467,7 @@ function buildScenario(code, filename) {
         }
       : null,
     telemetry_proofs: telemetryProofs,
+    telemetry_observations: telemetryObservations,
   };
 }
 
@@ -467,8 +480,28 @@ const bundle = {
   scenarios: SCENARIO_FILES.map(({ code, file }) => buildScenario(code, file)),
 };
 
-fs.mkdirSync(path.dirname(outPath), { recursive: true });
-fs.writeFileSync(outPath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
-console.log(
-  `Wrote ${outPath} (${Math.round(fs.statSync(outPath).size / 1024)} KB, ${bundle.scenarios.length} scenarios)`,
-);
+const serialized = `${JSON.stringify(bundle, null, 2)}\n`;
+const checkOnly = process.argv.includes("--check");
+
+if (checkOnly) {
+  if (!fs.existsSync(outPath)) {
+    console.error(`Missing ${outPath}. Run: (cd web && npm run build:replays)`);
+    process.exit(1);
+  }
+  const existing = fs.readFileSync(outPath, "utf8");
+  if (existing !== serialized) {
+    console.error(
+      `Stale ${outPath}: derived static replay bundle differs from data/replays/*.jsonl + data/external/snapshots/*. Run: (cd web && npm run build:replays)`,
+    );
+    process.exit(1);
+  }
+  console.log(
+    `OK ${outPath} matches data/replays + snapshots (${Math.round(Buffer.byteLength(serialized, "utf8") / 1024)} KB, ${bundle.scenarios.length} scenarios)`,
+  );
+} else {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, serialized, "utf8");
+  console.log(
+    `Wrote ${outPath} (${Math.round(fs.statSync(outPath).size / 1024)} KB, ${bundle.scenarios.length} scenarios)`,
+  );
+}
