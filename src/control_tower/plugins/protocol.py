@@ -138,8 +138,8 @@ class BasePlugin(ABC):
         config: PluginConfig | None,
         model: type[ConfigT],
     ) -> ConfigT:
-        """Coerce an optional explicit config into the expected plugin model."""
-        candidate = self.validate_config() if config is None else config
+        """Coerce explicit config or load env/default config into the model."""
+        candidate = self.load_config() if config is None else config
         if not isinstance(candidate, model):
             raise PluginExecutionError(
                 f"{self.name}: expected {model.__name__}, "

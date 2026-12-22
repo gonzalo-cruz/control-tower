@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,30 +67,41 @@ class PdfFolderWatchResult(PluginResult):
     errors: tuple[str, ...] = ()
 
 
-def _load_state(path: Path | None) -> dict[str, str]:
+def _load_state(path: Path | None) -> tuple[dict[str, str], list[str]]:
     if path is None or not path.exists():
-        return {}
+        return {}, []
     try:
         payload: Any = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise PluginExecutionError(f"invalid watcher state file {path}: {exc}") from exc
+        return {}, [f"state file {path}: ignoring unreadable state: {exc}"]
     if not isinstance(payload, dict):
-        raise PluginExecutionError(f"watcher state file {path} must be an object")
+        return {}, [f"state file {path}: must be an object; ignoring"]
     state: dict[str, str] = {}
     for key, value in payload.items():
         if not isinstance(key, str) or not isinstance(value, str):
-            raise PluginExecutionError(
-                f"watcher state file {path} must map filenames to sha256 strings"
-            )
+            return {}, [
+                f"state file {path}: must map filenames to sha256 strings; ignoring"
+            ]
         state[key] = value
-    return state
+    return state, []
 
 
 def _save_state(path: Path, state: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(state, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    payload = json.dumps(state, sort_keys=True, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
     )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _extract_pdf_text(path: Path) -> str:
@@ -137,7 +150,7 @@ class PdfFolderWatcherPlugin(BasePlugin):
                 f"folder does not exist or is not a dir: {folder}"
             )
         state_path = request.state_file or resolved.state_file
-        previous = _load_state(state_path)
+        previous, errors = _load_state(state_path)
         extensions = tuple(ext.lower() for ext in resolved.extensions)
         iterator = folder.rglob("*") if resolved.recursive else folder.glob("*")
         candidates = sorted(
@@ -149,7 +162,6 @@ class PdfFolderWatcherPlugin(BasePlugin):
             key=lambda path: path.relative_to(folder).as_posix(),
         )
         detected: list[DetectedPdf] = []
-        errors: list[str] = []
         next_state: dict[str, str] = {}
         for path in candidates:
             relative = path.relative_to(folder).as_posix()

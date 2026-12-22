@@ -7,6 +7,8 @@ import json
 import sys
 from collections.abc import Sequence
 
+from pydantic import ValidationError
+
 from control_tower.config import Settings
 
 from .protocol import PluginError
@@ -15,6 +17,7 @@ from .registry import (
     PluginValidationResult,
     discover_plugins,
     list_plugins,
+    resolve_enabled_plugins,
     validate_plugins,
 )
 
@@ -86,6 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         registry = discover_plugins()
         enabled_names = settings.enabled_plugin_names
         if args.command == "list":
+            resolve_enabled_plugins(enabled_names, registry)
             rows = list_plugins(registry, enabled_names)
             if args.json:
                 payload = [row.model_dump(mode="json") for row in rows]
@@ -98,7 +102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             enabled_names,
             selected=args.plugins,
         )
-    except PluginError as exc:
+    except (PluginError, ValidationError) as exc:
         _write_error(f"ERROR {exc}")
         return 1
     if args.json:
