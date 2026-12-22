@@ -719,7 +719,9 @@ from control_tower.domain.models import WaiverRelaxation
 from control_tower.domain.solver import solve_pareto_frontier
 from control_tower.evals.runner import build_incident_problem
 from control_tower.synthetic.generator import generate_dataset
+from control_tower.synthetic.network import NETWORK
 
+assert 18 <= len(NETWORK.terminals) + len(NETWORK.hubs) <= 20
 dataset = generate_dataset(seed=202701)
 latencies = []
 gc.collect()
