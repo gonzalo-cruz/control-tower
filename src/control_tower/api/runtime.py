@@ -68,6 +68,10 @@ from control_tower.lakehouse.health import (
     build_lakehouse_health_report,
     build_quarantine_impact_report,
 )
+from control_tower.ops.addendum_watcher import AddendumWatcherService
+from control_tower.ops.audit import NodeAuditRecord, NodeAuditStore
+from control_tower.ops.copilot import OpsCopilotService
+from control_tower.ops.memory import IncidentMemoryStore
 from control_tower.rag.ingest_pdfs import ingest_directory
 from control_tower.rag.render_page import (
     DEFAULT_DPI,
@@ -250,6 +254,19 @@ class ApiRuntime:
         self.database_url = (
             database_url if database_url is not None else self.settings.database_url
         )
+        self.audit_store = NodeAuditStore(self.database_url)
+        self.memory = IncidentMemoryStore(self.database_url)
+        self.copilot = OpsCopilotService(
+            self,
+            rate_limit_per_minute=self.settings.copilot_rate_limit_per_minute,
+        )
+        self.addendum_watcher = AddendumWatcherService(
+            database_url=self.database_url,
+            watch_dir=self.settings.addendum_watch_dir,
+            state_file=self.settings.addendum_watch_state_file,
+        )
+        self._ops_schema_lock = threading.Lock()
+        self._ops_schema_ready = False
         self.arbitrage_config = (
             arbitrage_config
             if arbitrage_config is not None
@@ -272,6 +289,139 @@ class ApiRuntime:
         self._reserved_threads: set[str] = set()
         self._reserved_branches: dict[str, set[str]] = {}
         self._watchdog: WatchdogService | None = None
+
+    def ensure_ops_schema(self) -> None:
+        """Apply pending migrations once so v2.1 ops tables are available."""
+        with self._ops_schema_lock:
+            if self._ops_schema_ready:
+                return
+            with connect(self.database_url, autocommit=True) as conn:
+                apply_migrations(conn)
+            self._ops_schema_ready = True
+
+    def record_node_audit(self, record: NodeAuditRecord) -> None:
+        """Best-effort persistence for one live per-node audit record."""
+        try:
+            if not self._ops_schema_ready:
+                self.ensure_ops_schema()
+            self.audit_store.record(record)
+        except Exception as exc:  # pragma: no cover - never break graph execution
+            logger.debug(
+                "Node audit persistence skipped for %s: %s", record.node_name, exc
+            )
+
+    def remember_incident_memory(
+        self,
+        state: Mapping[str, Any],
+        *,
+        source: str = "replay",
+    ) -> None:
+        """Best-effort pgvector incident memory upsert from branch state."""
+        incident_id = str(state.get("incident_id") or "").strip()
+        thread_id = str(state.get("thread_id") or "").strip()
+        branch_id = str(state.get("branch_id") or "v1").strip()
+        if not incident_id or not thread_id:
+            return
+        try:
+            if not self._ops_schema_ready:
+                self.ensure_ops_schema()
+            frontier = state.get("pareto_frontier") or {}
+            selected = state.get("selected_plan") or {}
+            metrics = selected.get("metrics") if isinstance(selected, Mapping) else None
+            plan_status = (
+                str(frontier.get("status"))
+                if isinstance(frontier, Mapping) and frontier.get("status")
+                else "UNKNOWN"
+            )
+            selected_plan_id = (
+                str(selected.get("plan_id"))
+                if isinstance(selected, Mapping) and selected.get("plan_id")
+                else ""
+            )
+            execution = state.get("erp_execution") or {}
+            decision = state.get("hitl_decision") or {}
+            outcome = (
+                "committed"
+                if isinstance(execution, Mapping) and execution.get("applied")
+                else str(decision.get("decision"))
+                if isinstance(decision, Mapping) and decision.get("decision")
+                else "replay_baseline"
+            )
+            customer_ids = (
+                state.get("sql_impact", {}).get("affected_customer_ids")
+                if isinstance(state.get("sql_impact"), Mapping)
+                else None
+            )
+            entity_id = (
+                str(customer_ids[0])
+                if isinstance(customer_ids, Sequence)
+                and not isinstance(customer_ids, str | bytes)
+                and customer_ids
+                else ""
+            )
+            summary = (
+                f"Incident {incident_id} branch {branch_id} {source}: "
+                f"plan_status={plan_status} selected_plan={selected_plan_id or 'none'} "
+                f"outcome={outcome}"
+            )
+            self.memory.remember_incident(
+                incident_id=incident_id,
+                thread_id=thread_id,
+                branch_id=branch_id,
+                outcome=outcome,
+                summary=summary,
+                scenario_code=str(
+                    (state.get("incident") or {}).get("scenario_code")
+                    if isinstance(state.get("incident"), Mapping)
+                    else ""
+                ),
+                entity_id=entity_id,
+                payload={
+                    "plan_status": plan_status,
+                    "selected_plan_id": selected_plan_id,
+                    "metrics": dict(metrics) if isinstance(metrics, Mapping) else {},
+                    "branch_kind": str(state.get("branch_kind") or "baseline"),
+                    "parent_branch_id": state.get("parent_branch_id"),
+                    "node_execution_counts": dict(
+                        state.get("node_execution_counts") or {}
+                    ),
+                },
+            )
+        except Exception as exc:  # pragma: no cover - memory must not break runs
+            logger.debug("Incident memory upsert skipped for %s: %s", incident_id, exc)
+
+    def remember_decision_memory(
+        self,
+        *,
+        incident_id: str,
+        thread_id: str,
+        branch_id: str,
+        decision: Literal["APPROVED", "REJECTED"],
+        actor: str,
+        notes: str = "",
+        entity_id: str = "",
+        idempotency_key: str | None = None,
+        action: Mapping[str, Any] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Best-effort pgvector decision memory upsert."""
+        try:
+            if not self._ops_schema_ready:
+                self.ensure_ops_schema()
+            self.memory.remember_decision(
+                incident_id=incident_id,
+                thread_id=thread_id,
+                branch_id=branch_id,
+                decision=decision,
+                actor=actor,
+                notes=notes,
+                entity_id=entity_id,
+                idempotency_key=idempotency_key,
+                action=action,
+                summary=summary,
+            )
+        except Exception as exc:  # pragma: no cover - memory must not break runs
+            logger.debug("Decision memory upsert skipped for %s: %s", incident_id, exc)
 
     @property
     def watchdog(self) -> WatchdogService:
@@ -833,6 +983,7 @@ class ApiRuntime:
             settings=self.settings,
             arbitrage_config=self.arbitrage_config,
             dry_run_request_builder=self.build_dry_run_request,
+            node_audit_sink=self.record_node_audit,
         )
 
     def _select_primary_move(

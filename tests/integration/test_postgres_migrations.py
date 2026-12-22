@@ -25,6 +25,7 @@ EXPECTED_MIGRATIONS = [
     "002_rag_pgvector.sql",
     "003_audit.sql",
     "004_watchdog.sql",
+    "005_ops_copilot_memory_audit.sql",
 ]
 
 

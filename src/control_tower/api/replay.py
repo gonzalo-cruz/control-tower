@@ -192,6 +192,8 @@ class ReplayBranch:
     warm_start: SolutionPlan | None = None
     warm_starts: tuple[SolutionPlan, ...] = ()
     warm_cache_ready: bool = False
+    created_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC))
+    audit_events: tuple[Any, ...] = ()
 
 
 @dataclass(slots=True)
@@ -1485,6 +1487,7 @@ class ReplayEngine:
                 future.result()
             except Exception as exc:  # pragma: no cover - defensive warmup
                 logger.debug("Replay baseline warmup solve failed: %s", exc)
+        runtime.remember_incident_memory(state, source="replay_baseline")
         return session, events
 
     def get_session(self, thread_id: str) -> ReplaySession:
@@ -2102,6 +2105,7 @@ class ReplayEngine:
             parent_checkpoint_id=source_checkpoint_id,
             state=state,
             pending_payload=payload,
+            audit_events=tuple(events),
         )
         return ForkComputation(branch=branch, events=tuple(events))
 
@@ -2282,6 +2286,7 @@ class ReplayEngine:
             parent_checkpoint_id=branch.parent_checkpoint_id,
             state=state,
             pending_payload=None,
+            audit_events=tuple(events),
         )
         events.append(
             RunCompletedEvent(

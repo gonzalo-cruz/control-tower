@@ -53,6 +53,42 @@ from control_tower.lakehouse.health import (
     build_medallion_flow_report,
     read_quarantine_records,
 )
+from control_tower.ops.addendum_watcher import (
+    AddendumDecisionRequest,
+    AddendumDecisionResult,
+    AddendumProposal,
+    AddendumProposalListResponse,
+    AddendumScanRequest,
+    AddendumScanResult,
+    AddendumValidationError,
+    AddendumWatcherError,
+    ProposalNotFoundError,
+    ProposalStateError,
+)
+from control_tower.ops.audit import (
+    NodeAuditRecord,
+    NodeAuditResponse,
+    derive_records_from_sse,
+)
+from control_tower.ops.copilot import (
+    CopilotAnswerResponse,
+    CopilotAskRequest,
+    CopilotRateLimitError,
+)
+from control_tower.ops.gc import (
+    BranchGCRequest,
+    BranchGCResponse,
+    BranchGCResult,
+    gc_thread_branches,
+    replay_sessions_for_incident,
+)
+from control_tower.ops.memory import (
+    CarrierReliabilityResponse,
+    MemoryKind,
+    MemorySearchRequest,
+    MemorySearchResponse,
+)
+from control_tower.plugins.protocol import PluginError
 from control_tower.rag.render_page import DEFAULT_DPI, PageRenderError
 from control_tower.synthetic.generator import IncidentSpec
 from control_tower.watchdog.service import (
@@ -296,7 +332,7 @@ async def resume_hitl(
     runtime = _runtime(request)
     if runtime.replay.session_exists(thread_id):
         try:
-            runtime.replay.pending_hitl(
+            pending = runtime.replay.pending_hitl(
                 incident_id,
                 thread_id,
                 branch_id=body.branch_id,
@@ -305,6 +341,25 @@ async def resume_hitl(
             raise _not_found(str(exc)) from exc
         except ValueError as exc:
             raise _conflict(str(exc)) from exc
+        runtime.remember_decision_memory(
+            incident_id=incident_id,
+            thread_id=thread_id,
+            branch_id=pending.branch_id,
+            decision=body.decision,
+            actor=body.actor,
+            notes=body.notes,
+            idempotency_key=body.idempotency_key_override
+            or (pending.payload or {}).get("idempotency_key"),
+            action={
+                "selected_plan_id": body.selected_plan_id,
+                "notes": body.notes,
+            },
+            summary=(
+                f"{body.decision} HITL decision on {incident_id} "
+                f"branch {pending.branch_id} by {body.actor}"
+                + (f": {body.notes}" if body.notes else "")
+            ),
+        )
         replay_stream = stream_replay_resume(runtime, incident_id, thread_id, body)
         return StreamingResponse(
             replay_stream,
@@ -314,7 +369,7 @@ async def resume_hitl(
     from .streaming import get_pending_hitl, stream_incident_resume
 
     try:
-        await get_pending_hitl(
+        pending = await get_pending_hitl(
             runtime,
             incident_id,
             thread_id,
@@ -324,6 +379,22 @@ async def resume_hitl(
         raise _not_found(str(exc)) from exc
     except ValueError as exc:
         raise _conflict(str(exc)) from exc
+    runtime.remember_decision_memory(
+        incident_id=incident_id,
+        thread_id=thread_id,
+        branch_id=pending.branch_id,
+        decision=body.decision,
+        actor=body.actor,
+        notes=body.notes,
+        idempotency_key=body.idempotency_key_override
+        or (pending.payload or {}).get("idempotency_key"),
+        action={"selected_plan_id": body.selected_plan_id, "notes": body.notes},
+        summary=(
+            f"{body.decision} HITL decision on {incident_id} "
+            f"branch {pending.branch_id} by {body.actor}"
+            + (f": {body.notes}" if body.notes else "")
+        ),
+    )
     stream = stream_incident_resume(runtime, incident_id, thread_id, body)
     return StreamingResponse(
         stream,
@@ -1156,6 +1227,26 @@ async def approve_watchdog_recommendation(
                 actor=body.actor,
                 branch_id=branch_id,
             )
+            runtime.remember_decision_memory(
+                incident_id=incident_id,
+                thread_id=thread_id,
+                branch_id=branch_id,
+                decision="APPROVED",
+                actor=body.actor,
+                notes="",
+                idempotency_key=card.action.unlock_id or card.action.clause_id,
+                action={
+                    "recommendation_id": recommendation_id,
+                    "move_type": card.action.move_type,
+                    "unlock_id": card.action.unlock_id,
+                    "clause_id": card.action.clause_id,
+                },
+                summary=(
+                    f"APPROVED watchlist recommendation {recommendation_id} "
+                    f"for {incident_id} branch {branch_id}: "
+                    f"{card.action.move_type}"
+                ),
+            )
 
         replay_stream = stream_replay_time_travel(
             runtime,
@@ -1198,7 +1289,8 @@ def reject_watchdog_recommendation(
     """Reject a Recommendation Card storing a traceable operator reason."""
     runtime = _runtime(request)
     try:
-        return runtime.watchdog.reject_recommendation(
+        record = runtime.watchdog.get_recommendation(recommendation_id)
+        result = runtime.watchdog.reject_recommendation(
             recommendation_id,
             actor=body.actor,
             reason=body.reason,
@@ -1209,6 +1301,26 @@ def reject_watchdog_recommendation(
         raise _conflict(str(exc)) from exc
     except WatchdogValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    card = record.card
+    runtime.remember_decision_memory(
+        incident_id=card.incident_id,
+        thread_id=card.thread_id,
+        branch_id=card.source_branch_id,
+        decision="REJECTED",
+        actor=body.actor,
+        notes=body.reason,
+        action={
+            "recommendation_id": recommendation_id,
+            "move_type": card.action.move_type,
+            "unlock_id": card.action.unlock_id,
+            "clause_id": card.action.clause_id,
+        },
+        summary=(
+            f"REJECTED recommendation {recommendation_id} for {card.incident_id}: "
+            f"{body.reason}"
+        ),
+    )
+    return result
 
 
 # --- Evaluations & chaos ----------------------------------------------------
@@ -1233,6 +1345,452 @@ def chaos(request: Request) -> ChaosReport:
         raise _not_found(str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+# --- v2.1 Ops Copilot, pgvector memory, Addendum Watcher, audit & GC --------
+def _node_audit_response(
+    runtime: ApiRuntime,
+    *,
+    incident_id: str | None = None,
+    thread_id: str | None = None,
+    branch_id: str | None = None,
+    node_name: str | None = None,
+    source: str | None = None,
+    limit: int = 200,
+) -> NodeAuditResponse:
+    """Load persisted audit rows, deriving Replay baseline rows when needed."""
+    runtime.ensure_ops_schema()
+    runs: list[NodeAuditRecord] = list(
+        runtime.audit_store.list(
+            incident_id=incident_id,
+            thread_id=thread_id,
+            branch_id=branch_id,
+            node_name=node_name,
+            source=source,
+            limit=limit,
+        )
+    )
+    if not runs and source in {None, "replay"}:
+        derived: list[NodeAuditRecord] = []
+        if thread_id and runtime.replay.session_exists(thread_id):
+            session = runtime.replay.get_session(thread_id)
+            resolved_incident = incident_id or session.incident_id
+            target_branch = branch_id or (session.order[-1] if session.order else "v1")
+            branch = session.branches.get(target_branch)
+            if branch is not None:
+                branch_events = (
+                    session.trace.events
+                    if branch.parent_branch_id is None
+                    else branch.audit_events
+                )
+                if branch_events:
+                    derived = list(
+                        derive_records_from_sse(
+                            incident_id=resolved_incident,
+                            thread_id=thread_id,
+                            branch_id=target_branch,
+                            state=branch.state,
+                            events=branch_events,
+                            source="replay",
+                        )
+                    )
+        elif incident_id:
+            try:
+                incident = runtime.get_incident(incident_id)
+                trace = runtime.replay.get_trace(
+                    incident_id,
+                    incident.scenario_code,
+                )
+            except KeyError:
+                trace = None
+            if trace is not None:
+                derived = list(
+                    derive_records_from_sse(
+                        incident_id=incident_id,
+                        thread_id=thread_id or f"thread-{incident_id}",
+                        branch_id=branch_id or "v1",
+                        state=trace.meta.state,
+                        events=trace.events,
+                        source="replay",
+                    )
+                )
+        filtered_derived = [
+            record
+            for record in derived
+            if (node_name is None or record.node_name == node_name)
+            and (branch_id is None or record.branch_id == branch_id)
+            and (incident_id is None or record.incident_id == incident_id)
+        ]
+        bounded = max(1, min(limit, 2000))
+        runs = list(reversed(filtered_derived[-bounded:]))
+    selected = tuple(runs[: max(1, min(limit, 2000))])
+    return NodeAuditResponse(
+        count=len(selected),
+        total_cost_eur=round(sum(item.cost_eur for item in selected), 8),
+        total_latency_ms=round(sum(item.latency_ms for item in selected), 3),
+        runs=selected,
+    )
+
+
+@router.get("/copilot/tools")
+def copilot_tools(request: Request) -> dict[str, Any]:
+    """List the read-only Ops Copilot tool catalogue."""
+    runtime = _runtime(request)
+    return {"read_only": True, "tools": list(runtime.copilot.tool_catalog())}
+
+
+@router.post("/copilot/ask", response_model=CopilotAnswerResponse)
+async def copilot_ask(
+    request: Request,
+    body: CopilotAskRequest,
+) -> CopilotAnswerResponse:
+    """Ask the read-only Ops Copilot with per-client rate limiting."""
+    runtime = _runtime(request)
+    client_key = request.client.host if request.client is not None else "unknown"
+    allowed, remaining, reset_after = runtime.copilot.check_rate_limit(client_key)
+    if not allowed:
+        retry_after = max(1, int(reset_after + 0.999))
+        raise HTTPException(
+            status_code=429,
+            detail="Ops Copilot rate limit exceeded; retry after window reset",
+            headers={
+                "Retry-After": str(retry_after),
+                "X-Copilot-RateLimit-Remaining": "0",
+            },
+        )
+    try:
+        runtime.ensure_ops_schema()
+        return await runtime.copilot.ask(
+            body,
+            client_key=client_key,
+            rate_limit_remaining=remaining,
+        )
+    except CopilotRateLimitError as exc:
+        retry_after = max(1, int(exc.retry_after_seconds + 0.999))
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(retry_after)},
+        ) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/ops/memory/search", response_model=MemorySearchResponse)
+def search_memory(
+    request: Request,
+    body: MemorySearchRequest,
+) -> MemorySearchResponse:
+    """Search pgvector incident/decision/carrier reliability memory."""
+    runtime = _runtime(request)
+    try:
+        runtime.ensure_ops_schema()
+        return runtime.memory.search(
+            body.query,
+            kinds=body.kinds,
+            entity_id=body.entity_id,
+            incident_id=body.incident_id,
+            limit=body.limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/ops/memory/search", response_model=MemorySearchResponse)
+def search_memory_get(
+    request: Request,
+    q: Annotated[str, Query(max_length=2000)] = "",
+    kind: Annotated[
+        Literal["incident", "decision", "carrier_reliability"] | None, Query()
+    ] = None,
+    entity_id: Annotated[str | None, Query()] = None,
+    incident_id: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 5,
+) -> MemorySearchResponse:
+    """GET alias for read-only pgvector memory search."""
+    runtime = _runtime(request)
+    kinds: tuple[MemoryKind, ...] = (
+        (kind,) if kind is not None else ("incident", "decision", "carrier_reliability")
+    )
+    try:
+        runtime.ensure_ops_schema()
+        return runtime.memory.search(
+            q,
+            kinds=kinds,
+            entity_id=entity_id,
+            incident_id=incident_id,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/ops/memory/carriers", response_model=CarrierReliabilityResponse)
+def memory_carriers(
+    request: Request,
+    carrier_id: Annotated[str | None, Query()] = None,
+) -> CarrierReliabilityResponse:
+    """Aggregate historical carrier reliability records."""
+    runtime = _runtime(request)
+    try:
+        runtime.ensure_ops_schema()
+        summaries = runtime.memory.carrier_reliability_summary(carrier_id=carrier_id)
+        return CarrierReliabilityResponse(
+            count=len(summaries),
+            carriers=summaries,
+        )
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/ops/addendum-watcher/scan", response_model=AddendumScanResult)
+def addendum_watcher_scan(
+    request: Request,
+    body: Annotated[AddendumScanRequest | None, Body()] = None,
+) -> AddendumScanResult:
+    """Scan the addendum inbox via ``pdf_folder_watcher`` and propose diffs."""
+    runtime = _runtime(request)
+    try:
+        runtime.ensure_ops_schema()
+        return runtime.addendum_watcher.scan(body.folder if body is not None else None)
+    except (AddendumValidationError, AddendumWatcherError, PluginError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get(
+    "/ops/addendum-watcher/proposals",
+    response_model=AddendumProposalListResponse,
+)
+def addendum_watcher_proposals(
+    request: Request,
+    status: Annotated[
+        Literal["pending", "approved", "rejected"] | None, Query()
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> AddendumProposalListResponse:
+    """List Addendum Watcher proposals newest-first."""
+    runtime = _runtime(request)
+    try:
+        runtime.ensure_ops_schema()
+        proposals = runtime.addendum_watcher.list_proposals(status=status, limit=limit)
+    except AddendumValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return AddendumProposalListResponse(count=len(proposals), proposals=proposals)
+
+
+@router.get(
+    "/ops/addendum-watcher/proposals/{proposal_id}",
+    response_model=AddendumProposal,
+)
+def addendum_watcher_proposal(
+    request: Request,
+    proposal_id: str,
+) -> AddendumProposal:
+    """Return one Addendum Watcher proposal with its rule diff."""
+    runtime = _runtime(request)
+    try:
+        runtime.ensure_ops_schema()
+        return runtime.addendum_watcher.get_proposal(proposal_id)
+    except ProposalNotFoundError as exc:
+        raise _not_found(str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post(
+    "/ops/addendum-watcher/proposals/{proposal_id}/approve",
+    response_model=AddendumDecisionResult,
+)
+def approve_addendum_proposal(
+    request: Request,
+    proposal_id: str,
+    body: AddendumDecisionRequest,
+) -> AddendumDecisionResult:
+    """Apply a pending addendum rule diff to ``erp.customers`` after approval."""
+    runtime = _runtime(request)
+    try:
+        runtime.ensure_ops_schema()
+        result = runtime.addendum_watcher.approve_proposal(
+            proposal_id,
+            actor=body.actor,
+            reason=body.reason,
+        )
+    except ProposalNotFoundError as exc:
+        raise _not_found(str(exc)) from exc
+    except ProposalStateError as exc:
+        raise _conflict(str(exc)) from exc
+    except AddendumValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    runtime.remember_decision_memory(
+        incident_id=f"addendum:{proposal_id}",
+        thread_id=proposal_id,
+        branch_id="addendum-watcher",
+        decision="APPROVED",
+        actor=body.actor,
+        notes=body.reason,
+        entity_id=result.proposal.entity_id,
+        action={
+            "proposal_id": proposal_id,
+            "applied_fields": list(result.applied_fields),
+            "diff_sha256": result.proposal.diff_sha256,
+        },
+        summary=(
+            f"APPROVED addendum ERP rule diff {proposal_id} for "
+            f"{result.proposal.entity_id}: {', '.join(result.applied_fields)}"
+        ),
+    )
+    return result
+
+
+@router.post(
+    "/ops/addendum-watcher/proposals/{proposal_id}/reject",
+    response_model=AddendumDecisionResult,
+)
+def reject_addendum_proposal(
+    request: Request,
+    proposal_id: str,
+    body: AddendumDecisionRequest,
+) -> AddendumDecisionResult:
+    """Reject a pending addendum proposal without mutating ``erp.*``."""
+    runtime = _runtime(request)
+    try:
+        runtime.ensure_ops_schema()
+        result = runtime.addendum_watcher.reject_proposal(
+            proposal_id,
+            actor=body.actor,
+            reason=body.reason,
+        )
+    except ProposalNotFoundError as exc:
+        raise _not_found(str(exc)) from exc
+    except ProposalStateError as exc:
+        raise _conflict(str(exc)) from exc
+    except AddendumValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    runtime.remember_decision_memory(
+        incident_id=f"addendum:{proposal_id}",
+        thread_id=proposal_id,
+        branch_id="addendum-watcher",
+        decision="REJECTED",
+        actor=body.actor,
+        notes=body.reason,
+        entity_id=result.proposal.entity_id,
+        action={"proposal_id": proposal_id},
+        summary=(
+            f"REJECTED addendum ERP rule diff {proposal_id} for "
+            f"{result.proposal.entity_id}: {body.reason}"
+        ),
+    )
+    return result
+
+
+@router.get("/ops/audit/runs", response_model=NodeAuditResponse)
+def node_audit_runs(
+    request: Request,
+    incident_id: Annotated[str | None, Query()] = None,
+    thread_id: Annotated[str | None, Query()] = None,
+    branch_id: Annotated[str | None, Query()] = None,
+    node: Annotated[str | None, Query()] = None,
+    source: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+) -> NodeAuditResponse:
+    """Per-node replay/audit trail: input, output, cost, latency, prompt hash."""
+    runtime = _runtime(request)
+    try:
+        return _node_audit_response(
+            runtime,
+            incident_id=incident_id,
+            thread_id=thread_id,
+            branch_id=branch_id,
+            node_name=node,
+            source=source,
+            limit=limit,
+        )
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get(
+    "/incidents/{incident_id}/audit/{thread_id}",
+    response_model=NodeAuditResponse,
+)
+def incident_node_audit(
+    request: Request,
+    incident_id: str,
+    thread_id: str,
+    branch_id: Annotated[str | None, Query()] = None,
+    node: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+) -> NodeAuditResponse:
+    """Incident-scoped alias for the per-node audit trail."""
+    runtime = _runtime(request)
+    try:
+        return _node_audit_response(
+            runtime,
+            incident_id=incident_id,
+            thread_id=thread_id,
+            branch_id=branch_id,
+            node_name=node,
+            limit=limit,
+        )
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/ops/branches/gc", response_model=BranchGCResponse)
+def gc_branches(
+    request: Request,
+    body: BranchGCRequest,
+) -> BranchGCResponse:
+    """Garbage-collect old Time-Travel branches (Replay or Postgres)."""
+    runtime = _runtime(request)
+    if body.thread_id is None and body.incident_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="thread_id or incident_id is required for branch GC",
+        )
+    thread_ids: list[str]
+    if body.thread_id is not None:
+        thread_ids = [body.thread_id]
+    else:
+        incident_id = body.incident_id
+        if incident_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="thread_id or incident_id is required for branch GC",
+            )
+        thread_ids = list(replay_sessions_for_incident(runtime, incident_id))
+    results: list[BranchGCResult] = []
+    try:
+        for thread_id in thread_ids:
+            results.append(
+                gc_thread_branches(
+                    runtime,
+                    thread_id,
+                    keep_branches=body.keep_branches,
+                    keep_latest=body.keep_latest,
+                    max_age_seconds=body.max_age_seconds,
+                    dry_run=body.dry_run,
+                )
+            )
+    except LookupError as exc:
+        raise _not_found(str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return BranchGCResponse(count=len(results), results=tuple(results))
 
 
 __all__ = ["SSE_HEADERS", "public_router", "router"]
