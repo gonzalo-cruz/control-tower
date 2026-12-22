@@ -23,7 +23,11 @@
 - **`/evals`** — Public evaluation dashboard backed by static [`web/public/evals.json`](web/public/evals.json) (MLflow stays private).
 - **`/replay`** — Zero-backend shareable **Replay Player** backed by [`web/public/replays-bundle.json`](web/public/replays-bundle.json).
 
-High-resolution stills: [2.5D theatre](docs/assets/theatre-baseline.png) · [PDF Clause 7.2 split-screen](docs/assets/pdf-bbox-split.png) · [Force Majeure Clause 11.3 split-screen](docs/assets/pdf-bbox-fm-split.png) · [Pareto unlock](docs/assets/pareto-unlock.png) · [Fork spatial diff + IIS](docs/assets/fork-spatial-diff.png) · [Forensics Workbench](docs/assets/workbench-forensics.png) · [6/6 Chaos matrix](docs/assets/workbench-chaos.png).
+High-resolution stills: [2.5D theatre](docs/assets/theatre-baseline.png) · [PDF Clause 7.2 split-screen](docs/assets/pdf-bbox-split.png) · [Force Majeure Clause 11.3 split-screen](docs/assets/pdf-bbox-fm-split.png) · [Pareto unlock](docs/assets/pareto-unlock.png) · [Fork spatial diff + IIS](docs/assets/fork-spatial-diff.png) · [Forensics Workbench](docs/assets/workbench-forensics.png) · [6/6 Chaos matrix](docs/assets/workbench-chaos.png) · [`/case-study`](docs/assets/case-study.png) · [`/evals`](docs/assets/evals-dashboard.png) · [`/replay`](docs/assets/replay-player.png).
+
+| Public Case Study (`/case-study`) | Static Evals Dashboard (`/evals`) | Zero-Backend Replay Player (`/replay`) |
+|---|---|---|
+| ![Iberia Polymers Case Study](docs/assets/case-study.png) | ![Public Evals Dashboard](docs/assets/evals-dashboard.png) | ![Zero-Backend Replay Player](docs/assets/replay-player.png) |
 
 ---
 
