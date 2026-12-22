@@ -171,4 +171,56 @@ class RateLimitMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-__all__ = ["RateLimitMiddleware", "SlidingWindowRateLimiter", "require_admin_key"]
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+    ("X-Frame-Options", "DENY"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    ("Cross-Origin-Resource-Policy", "cross-origin"),
+)
+
+
+class SecurityHeadersMiddleware:
+    """ASGI middleware setting baseline HTTP security headers on every response.
+
+    Matches the frontend ``web/vercel.json`` policy without breaking cross-origin
+    API reads from the Vercel origin (``Cross-Origin-Resource-Policy: cross-origin``)
+    or SSE/PDF response-specific headers. Existing header keys are preserved.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        """Wrap ``app`` so every HTTP response carries baseline security headers."""
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        """Inject missing security headers into ``http.response.start`` messages."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", []))
+                present = {key.lower() for key, _ in raw_headers}
+                for name, value in SECURITY_HEADERS:
+                    encoded_name = name.lower().encode("latin-1")
+                    if encoded_name not in present:
+                        raw_headers.append((encoded_name, value.encode("latin-1")))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+__all__ = [
+    "SECURITY_HEADERS",
+    "RateLimitMiddleware",
+    "SecurityHeadersMiddleware",
+    "SlidingWindowRateLimiter",
+    "require_admin_key",
+]

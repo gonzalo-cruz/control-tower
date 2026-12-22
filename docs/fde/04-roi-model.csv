@@ -1,0 +1,4 @@
+scenario,data_classification,pilot_cost_eur,annual_run_cost_eur,total_yr1_cost_eur,disruptions_per_year,avg_exposure_eur,avoidable_loss_pct,waiver_hits_per_year,avg_waiver_net_roi_eur,analyst_hours_saved_per_incident,analyst_rate_eur_per_hr,penalty_savings_eur,waiver_savings_eur,labor_savings_eur,gross_annual_benefit_eur,yr1_net_benefit_eur,yr1_roi_pct,payback_months
+Conservative,SIMULATED_ILLUSTRATIVE_0_PCT_PROPRIETARY,65000,24000,89000,12,120000,0.10,2,25000,6,65,144000,50000,4680,198680,109680,123.2,5.38
+Base,SIMULATED_ILLUSTRATIVE_0_PCT_PROPRIETARY,65000,24000,89000,18,184200,0.15,4,42000,10,65,497340,168000,11700,677040,588040,660.7,1.58
+Upside,SIMULATED_ILLUSTRATIVE_0_PCT_PROPRIETARY,65000,24000,89000,24,240000,0.20,6,55000,14,65,1152000,330000,21840,1503840,1414840,1589.7,0.71
