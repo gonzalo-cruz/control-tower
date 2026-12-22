@@ -29,6 +29,13 @@ eval = "control_tower.evals.runner:main"
 chaos = "control_tower.evals.chaos:main"
 gate = "control_tower.evals.gate:main"
 record-replays = "control_tower.api.replay_recording:main"
+plugins = "control_tower.plugins.cli:main"
+
+[project.entry-points."control_tower.plugins"]
+csv_topology_import = "control_tower.plugins.csv_topology_import:CsvTopologyImportPlugin"
+webhook_events = "control_tower.plugins.webhook_events:WebhookEventsPlugin"
+pdf_folder_watcher = "control_tower.plugins.pdf_folder_watcher:PdfFolderWatcherPlugin"
+mock_erp_odata = "control_tower.plugins.mock_erp_odata:MockErpODataPlugin"
 
 [build-system]
 requires = ["uv_build>=0.11.14,<0.12.0"]

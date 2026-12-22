@@ -1,0 +1,93 @@
+"""Local trusted Plugin Kit: protocol, entry-point registry and 4 core plugins."""
+
+from .csv_topology_import import (
+    CsvTopologyConfig,
+    CsvTopologyImportPlugin,
+    CsvTopologyRequest,
+    CsvTopologyResult,
+)
+from .mock_erp_odata import (
+    MockErpDataset,
+    MockErpODataConfig,
+    MockErpODataPlugin,
+    MockErpODataRequest,
+    MockErpODataResult,
+    MockErpWriteProposal,
+)
+from .pdf_folder_watcher import (
+    DetectedPdf,
+    PdfFolderWatcherConfig,
+    PdfFolderWatcherPlugin,
+    PdfFolderWatchRequest,
+    PdfFolderWatchResult,
+)
+from .protocol import (
+    PLUGIN_ENTRY_POINT_GROUP,
+    BasePlugin,
+    PluginConfig,
+    PluginConfigError,
+    PluginError,
+    PluginExecutionError,
+    PluginProtocol,
+    PluginRegistryError,
+    PluginRequest,
+    PluginResult,
+    plugin_config_env_var,
+)
+from .registry import (
+    PluginSummary,
+    PluginValidationResult,
+    RegisteredPlugin,
+    discover_plugins,
+    list_plugins,
+    resolve_enabled_plugins,
+    validate_plugin,
+    validate_plugins,
+)
+from .webhook_events import (
+    WebhookEventsConfig,
+    WebhookEventsPlugin,
+    WebhookEventsRequest,
+    WebhookEventsResult,
+)
+
+__all__ = [
+    "PLUGIN_ENTRY_POINT_GROUP",
+    "BasePlugin",
+    "CsvTopologyConfig",
+    "CsvTopologyImportPlugin",
+    "CsvTopologyRequest",
+    "CsvTopologyResult",
+    "DetectedPdf",
+    "MockErpDataset",
+    "MockErpODataConfig",
+    "MockErpODataPlugin",
+    "MockErpODataRequest",
+    "MockErpODataResult",
+    "MockErpWriteProposal",
+    "PdfFolderWatchRequest",
+    "PdfFolderWatchResult",
+    "PdfFolderWatcherConfig",
+    "PdfFolderWatcherPlugin",
+    "PluginConfig",
+    "PluginConfigError",
+    "PluginError",
+    "PluginExecutionError",
+    "PluginProtocol",
+    "PluginRegistryError",
+    "PluginRequest",
+    "PluginResult",
+    "PluginSummary",
+    "PluginValidationResult",
+    "RegisteredPlugin",
+    "WebhookEventsConfig",
+    "WebhookEventsPlugin",
+    "WebhookEventsRequest",
+    "WebhookEventsResult",
+    "discover_plugins",
+    "list_plugins",
+    "plugin_config_env_var",
+    "resolve_enabled_plugins",
+    "validate_plugin",
+    "validate_plugins",
+]
