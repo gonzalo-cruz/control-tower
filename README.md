@@ -226,6 +226,17 @@ uv run pytest -q tests/evals/test_gate_proven_red.py
 cd web && npx playwright install chromium && npm run test:e2e
 ```
 
+### Local Plugin Kit (D25)
+
+```bash
+uv run plugins list                 # discover entry-point plugins + enabled flag (ENABLED_PLUGINS)
+uv run plugins validate             # validate metadata + Pydantic config for all plugins
+ENABLED_PLUGINS=csv_topology_import uv run plugins list
+PLUGIN_WEBHOOK_EVENTS_CONFIG='{"max_events_per_batch": 25}' uv run plugins validate
+```
+
+Bundled local plugins: `csv_topology_import` (external CSV topology), `webhook_events` (typed proof-verified event batches), `pdf_folder_watcher` (new/modified PDFs and addendums), `mock_erp_odata` (typed ERP reads + HITL write proposals, never applied). No remote code execution or sandboxing: plugins are versioned packages loaded via the `control_tower.plugins` entry-point group.
+
 > `uv run eval` logs to MLflow 3 at `MLFLOW_TRACKING_URI` (`http://localhost:5000`). Add `--no-mlflow` for offline CI runs. Live LLM/Typesafe modes require provider keys in `.env`; Replay and CI never require them.
 
 ---
@@ -242,8 +253,9 @@ src/control_tower/
   rag/             # PyMuPDF clause chunker (bbox + page PNG), embeddings, hybrid BM25 + pgvector RRF
   graph/           # LangGraph closed loop, state, PostgresSaver forking, DecisionEngine (Jev/LLM/deterministic), nodes
   api/             # FastAPI SSE, Replay engine (live OR-Tools forks), contracts PNG/bbox, lakehouse endpoints, security
+  plugins/         # Local trusted PluginProtocol, entry-point registry, CLI + 4 core plugins (D25)
   evals/           # MLflow 3 eval runner (10 metrics), Jev vs DeepSeek ablation, Chaos harness, gate
-  config.py        # Pydantic Settings (Replay/Live, feeds, DB, MLflow, CORS, rate limits)
+  config.py        # Pydantic Settings (Replay/Live, feeds, DB, MLflow, CORS, rate limits, ENABLED_PLUGINS)
   doctor.py        # `make doctor` infrastructure smoke-check
 dbt_project/       # dbt-duckdb staging → silver + quarantine → gold models and 101 data tests
 data/
