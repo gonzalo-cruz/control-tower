@@ -23,6 +23,7 @@ import {
   type ReplayLensId,
 } from "@/lib/presenter";
 import {
+  buildScenarioNetworkTelemetry,
   buildStaticBranchSnapshots,
   type ReplayContradictionItem,
   type StaticReplaysBundle,
@@ -137,13 +138,28 @@ export function ReplayPlayerClient({
   const [captionsVisible, setCaptionsVisible] = useState(initial.captions);
   const [cleanFeed, setCleanFeed] = useState(initial.cleanFeed);
   const [autoAdvance, setAutoAdvance] = useState(false);
-  const [permalinkCopied, setPermalinkCopied] = useState(false);
+  const [permalinkStatus, setPermalinkStatus] = useState<
+    "idle" | "copied" | "failed"
+  >("idle");
 
   const activeScenario = useMemo(
     () =>
       replaysBundle.scenarios.find((s) => s.scenario_code === scenarioId) ??
       replaysBundle.scenarios[0]!,
     [replaysBundle.scenarios, scenarioId],
+  );
+
+  const hasRecordedUnlock = activeScenario.unlock_moves.length > 0;
+  const effectiveBranch: CascadeCompareMode =
+    branch === "fork-2" && !hasRecordedUnlock ? "v1" : branch;
+
+  const scenarioTelemetry = useMemo(
+    () =>
+      buildScenarioNetworkTelemetry(
+        replaysBundle.network_telemetry,
+        activeScenario,
+      ),
+    [replaysBundle.network_telemetry, activeScenario],
   );
 
   const branchSnapshots = useMemo(
@@ -159,20 +175,20 @@ export function ReplayPlayerClient({
   const cascade = useMemo(
     () =>
       computeCascadeTelemetry({
-        mode: branch,
+        mode: effectiveBranch,
         bucketIndex,
         scenarioId,
         disruptedNodeId,
-        telemetry: replaysBundle.network_telemetry,
+        telemetry: scenarioTelemetry,
         branches: branchSnapshots,
       }),
     [
-      branch,
       branchSnapshots,
       bucketIndex,
       disruptedNodeId,
-      replaysBundle.network_telemetry,
+      effectiveBranch,
       scenarioId,
+      scenarioTelemetry,
     ],
   );
 
@@ -202,7 +218,10 @@ export function ReplayPlayerClient({
     [activeScenario.contradictions],
   );
 
-  const activeBranchSnap = branch === "no_action" ? null : branchSnapshots[branch] ?? null;
+  const activeBranchSnap =
+    effectiveBranch === "no_action"
+      ? null
+      : branchSnapshots[effectiveBranch] ?? null;
   const v1BaselinePlan = branchSnapshots["v1"]?.paretoPoints[0] ?? null;
   const activePlan = activeBranchSnap?.paretoPoints[0] ?? v1BaselinePlan;
 
@@ -262,7 +281,7 @@ export function ReplayPlayerClient({
       buildReplayPermalinkQuery({
         scenarioId,
         bucketIndex,
-        branch,
+        branch: effectiveBranch,
         lens,
         presenter: presenterActive,
         scriptId,
@@ -272,7 +291,7 @@ export function ReplayPlayerClient({
       }),
     [
       beatIndex,
-      branch,
+      effectiveBranch,
       bucketIndex,
       captionsVisible,
       cleanFeed,
@@ -292,13 +311,35 @@ export function ReplayPlayerClient({
   const handleCopyPermalink = useCallback(async () => {
     if (typeof window === "undefined") return;
     const fullUrl = `${window.location.origin}/replay?${permalinkQuery}`;
-    try {
-      await navigator.clipboard.writeText(fullUrl);
-    } catch {
-      // Fallback for non-HTTPS/restricted clipboard environments
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(fullUrl);
+        copied = true;
+      } catch {
+        copied = false;
+      }
     }
-    setPermalinkCopied(true);
-    window.setTimeout(() => setPermalinkCopied(false), 2000);
+    if (!copied && typeof document !== "undefined") {
+      const textarea = document.createElement("textarea");
+      textarea.value = fullUrl;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      textarea.style.pointerEvents = "none";
+      document.body.appendChild(textarea);
+      try {
+        textarea.focus();
+        textarea.select();
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
+    setPermalinkStatus(copied ? "copied" : "failed");
+    window.setTimeout(() => setPermalinkStatus("idle"), 2400);
   }, [permalinkQuery]);
 
   const prioritizedContradictions = useMemo(() => {
@@ -316,6 +357,23 @@ export function ReplayPlayerClient({
 
   const paretoPoints = activeBranchSnap?.paretoPoints ?? activeScenario.pareto_points;
 
+  const ablationSummaryLine = useMemo(() => {
+    const preFixRun =
+      evalsBundle.ablation_runs.find(
+        (run) => run.id === "dev_pre_fix_raw_schema",
+      ) ?? evalsBundle.ablation_runs[0];
+    const jev = preFixRun?.engines.find((e) => e.engine === "jev");
+    const deepseek = preFixRun?.engines.find((e) => e.engine === "deepseek");
+    if (!jev || !deepseek) {
+      return "See /evals ablation ledger";
+    }
+    const jevMs = `${Math.round(jev.gate_latency_p95_ms)}ms`;
+    const jevFb = `${jev.fallback_rate_pct.toFixed(0)}%`;
+    const dsSec = `${(deepseek.gate_latency_p95_ms / 1000).toFixed(1)}s`;
+    const dsFb = `${deepseek.fallback_rate_pct.toFixed(1)}%`;
+    return `${jevMs} / ${jevFb} vs ${dsSec} / ${dsFb}`;
+  }, [evalsBundle.ablation_runs]);
+
   return (
     <div className="min-h-dvh lg:h-dvh lg:overflow-hidden bg-paper text-ink flex flex-col">
       {!cleanFeed ? (
@@ -324,11 +382,16 @@ export function ReplayPlayerClient({
           rightSlot={
             <div className="flex items-center gap-xs">
               <CtButton
+                variant={permalinkStatus === "failed" ? "danger" : "default"}
                 data-testid="replay-copy-permalink"
                 onClick={handleCopyPermalink}
                 className="min-h-[30px] text-xs ct-measure"
               >
-                {permalinkCopied ? "Permalink Copied" : "Copy Permalink"}
+                {permalinkStatus === "copied"
+                  ? "Permalink Copied"
+                  : permalinkStatus === "failed"
+                    ? "Copy Failed"
+                    : "Copy Permalink"}
               </CtButton>
               <CtButton
                 variant={presenterActive ? "primary" : "default"}
@@ -365,7 +428,16 @@ export function ReplayPlayerClient({
                   type="button"
                   data-testid={`replay-scenario-${item.id}`}
                   onClick={() => {
+                    const targetScenario = replaysBundle.scenarios.find(
+                      (s) => s.scenario_code === item.id,
+                    );
                     setScenarioId(item.id);
+                    if (
+                      branch === "fork-2" &&
+                      (!targetScenario || targetScenario.unlock_moves.length === 0)
+                    ) {
+                      setBranch("v1");
+                    }
                     setSelectedContraIdx(0);
                     setHighlightNodeId(null);
                   }}
@@ -406,7 +478,7 @@ export function ReplayPlayerClient({
                 <span className="ct-measure text-[10px] uppercase tracking-wider text-muted">
                   72h Exposure · {cascade.modeShortLabel}
                 </span>
-                {branch === "fork-1" || branch === "fork-2" ? (
+                {effectiveBranch === "fork-1" || effectiveBranch === "fork-2" ? (
                   <span className="ct-measure text-[10px] px-xs py-[1px] border border-success bg-success-soft text-success">
                     0 SQL/RAG · {cascade.latencyMs?.toFixed(0) ?? 150} ms
                   </span>
@@ -415,9 +487,9 @@ export function ReplayPlayerClient({
               <p
                 data-testid="replay-bleed-value"
                 className={`ct-measure text-hud-hero font-medium leading-none mt-2xs ${
-                  branch === "no_action"
+                  effectiveBranch === "no_action"
                     ? "text-error"
-                    : branch === "fork-2"
+                    : effectiveBranch === "fork-2"
                       ? "text-success"
                       : "text-ink"
                 }`}
@@ -501,16 +573,16 @@ export function ReplayPlayerClient({
             {!forceMapFallback ? (
               <IberianDeckOverlay
                 map={mapInstance}
-                telemetry={replaysBundle.network_telemetry}
+                telemetry={scenarioTelemetry}
                 telemetryState="ready"
                 selectedScenarioId={scenarioId}
                 disruptedNodeId={disruptedNodeId}
-                streamState={branch === "no_action" ? "idle" : "completed"}
-                activeBranchId={branch === "no_action" ? "v1" : branch}
+                streamState={effectiveBranch === "no_action" ? "idle" : "completed"}
+                activeBranchId={effectiveBranch === "no_action" ? "v1" : effectiveBranch}
                 activePlan={activePlan}
                 contradictions={deckContradictions}
                 activeBucketIndex={bucketIndex}
-                cascadeMode={branch}
+                cascadeMode={effectiveBranch}
                 v1BaselinePlan={v1BaselinePlan}
                 bannedNodeIds={cascade.bannedNodeIds}
                 spotlightNodeId={highlightNodeId}
@@ -532,10 +604,16 @@ export function ReplayPlayerClient({
               >
                 {(
                   [
-                    { id: "no_action", label: "No Action" },
-                    { id: "v1", label: "v1 Baseline" },
-                    { id: "fork-1", label: "fork-1 Bypass" },
-                    { id: "fork-2", label: "fork-2 Unlock" },
+                    { id: "no_action", label: "No Action", disabled: false },
+                    { id: "v1", label: "v1 Baseline", disabled: false },
+                    { id: "fork-1", label: "fork-1 Bypass", disabled: false },
+                    {
+                      id: "fork-2",
+                      label: hasRecordedUnlock
+                        ? "fork-2 Unlock"
+                        : "fork-2 (No Unlock)",
+                      disabled: !hasRecordedUnlock,
+                    },
                   ] as const
                 ).map((item) => (
                   <button
@@ -543,12 +621,24 @@ export function ReplayPlayerClient({
                     type="button"
                     role="tab"
                     data-testid={`replay-branch-${item.id}`}
-                    aria-selected={branch === item.id}
-                    onClick={() => setBranch(item.id)}
-                    className={`px-sm py-[4px] text-xs ct-measure cursor-pointer ${
-                      branch === item.id
-                        ? "bg-accent text-accent-ink font-medium"
-                        : "text-muted hover:text-ink"
+                    aria-selected={effectiveBranch === item.id}
+                    disabled={item.disabled}
+                    title={
+                      item.disabled
+                        ? "No recorded contractual unlock move on this scenario"
+                        : undefined
+                    }
+                    onClick={() => {
+                      if (!item.disabled) {
+                        setBranch(item.id);
+                      }
+                    }}
+                    className={`px-sm py-[4px] text-xs ct-measure ${
+                      item.disabled
+                        ? "text-muted-2 opacity-50 cursor-not-allowed"
+                        : effectiveBranch === item.id
+                          ? "bg-accent text-accent-ink font-medium cursor-pointer"
+                          : "text-muted hover:text-ink cursor-pointer"
                     }`}
                   >
                     {item.label}
@@ -683,20 +773,20 @@ export function ReplayPlayerClient({
                       Recorded LangGraph Trace · {activeScenario.events.length} Events
                     </span>
                     <p className="text-xs font-medium text-ink">
-                      {branch === "fork-1" || branch === "fork-2"
+                      {effectiveBranch === "fork-1" || effectiveBranch === "fork-2"
                         ? `Checkpoint fork from evidence_join · 0 SQL / 0 RAG re-calls`
                         : `Baseline execution (${activeScenario.duration_ms.toFixed(0)} ms · ${activeScenario.llm_calls} LLM calls)`}
                     </p>
                   </div>
                   <span className="ct-measure text-[10px] px-xs py-[2px] border border-success bg-success-soft text-success shrink-0">
-                    {branch === "fork-1" || branch === "fork-2"
+                    {effectiveBranch === "fork-1" || effectiveBranch === "fork-2"
                       ? "CACHED 0 ms"
                       : "RECORDED"}
                   </span>
                 </div>
 
                 {/* Parallel SQL + RAG Frosted Badge when on Fork */}
-                {branch === "fork-1" || branch === "fork-2" ? (
+                {effectiveBranch === "fork-1" || effectiveBranch === "fork-2" ? (
                   <div className="grid grid-cols-2 gap-xs">
                     <div className="border border-accent-2 bg-accent-2-soft p-xs text-[11px] ct-measure">
                       <span className="text-accent-2 block">impact_sql_agent</span>
@@ -785,9 +875,12 @@ export function ReplayPlayerClient({
                   </>
                 ) : null}
 
-                {/* Selector list of all contradictions */}
-                <div className="border border-rule divide-y divide-rule bg-paper-2">
-                  {prioritizedContradictions.slice(0, 6).map((c, idx) => (
+                {/* Selector list of all recorded contradictions */}
+                <div
+                  data-testid="replay-contradictions-list"
+                  className="border border-rule divide-y divide-rule bg-paper-2 max-h-64 overflow-y-auto"
+                >
+                  {prioritizedContradictions.map((c, idx) => (
                     <button
                       key={c.contradiction_id}
                       type="button"
@@ -846,11 +939,11 @@ export function ReplayPlayerClient({
                             </p>
                           </div>
                           <CtButton
-                            variant={branch === "fork-2" ? "primary" : "default"}
+                            variant={effectiveBranch === "fork-2" ? "primary" : "default"}
                             onClick={() => setBranch("fork-2")}
                             className="min-h-[28px] text-xs ct-measure shrink-0"
                           >
-                            {branch === "fork-2" ? "fork-2 Active" : "Apply → fork-2"}
+                            {effectiveBranch === "fork-2" ? "fork-2 Active" : "Apply → fork-2"}
                           </CtButton>
                         </div>
                         <p className="text-[11px] text-ink-2">
@@ -866,7 +959,18 @@ export function ReplayPlayerClient({
                       </div>
                     ))}
                   </div>
-                ) : null}
+                ) : (
+                  <div
+                    data-testid="replay-no-unlock-notice"
+                    className="border border-rule bg-paper-2 px-sm py-xs text-xs text-muted"
+                  >
+                    <span className="ct-measure text-[10px] uppercase text-ink-2 block">
+                      Recorded Unlock Moves (0)
+                    </span>
+                    No contractual waivers or Force Majeure overrides were required
+                    on this scenario — baseline MILP is already optimal (fork-2 disabled).
+                  </div>
+                )}
 
                 {/* Pareto Frontier Table or Honest IIS Conflict */}
                 {paretoPoints.length > 0 ? (
@@ -1052,7 +1156,7 @@ export function ReplayPlayerClient({
                     <div className="py-2xs flex justify-between">
                       <dt className="text-muted">Jev vs DeepSeek (pre-fix)</dt>
                       <dd className="ct-measure text-accent-2">
-                        212ms / 0% vs 15.3s / 61.5%
+                        {ablationSummaryLine}
                       </dd>
                     </div>
                   </dl>
@@ -1124,7 +1228,7 @@ export function ReplayPlayerClient({
           setCleanFeed(false);
         }}
         onCopyPermalink={handleCopyPermalink}
-        permalinkCopied={permalinkCopied}
+        permalinkStatus={permalinkStatus}
       />
     </div>
   );

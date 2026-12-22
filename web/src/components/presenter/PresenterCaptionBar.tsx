@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   PRESENTER_SCRIPTS,
   formatMmSs,
@@ -23,7 +23,7 @@ export interface PresenterCaptionBarProps {
   onToggleAutoAdvance: () => void;
   onExit: () => void;
   onCopyPermalink?: () => void;
-  permalinkCopied?: boolean;
+  permalinkStatus?: "idle" | "copied" | "failed";
   /** "overlay" floats fixed over full-bleed map (/); "docked" sits in document flow below theatre (/replay). */
   placement?: "overlay" | "docked";
 }
@@ -42,11 +42,12 @@ export function PresenterCaptionBar({
   onToggleAutoAdvance,
   onExit,
   onCopyPermalink,
-  permalinkCopied = false,
+  permalinkStatus = "idle",
   placement = "overlay",
 }: PresenterCaptionBarProps) {
   const [notesOpen, setNotesOpen] = useState(false);
   const [beatElapsedSec, setBeatElapsedSec] = useState(0);
+  const completedBeatKeyRef = useRef<string | null>(null);
 
   const script = PRESENTER_SCRIPTS[scriptId];
   const safeBeatIndex = Math.max(0, Math.min(script.beats.length - 1, beatIndex));
@@ -62,35 +63,45 @@ export function PresenterCaptionBar({
 
   useEffect(() => {
     setBeatElapsedSec(0);
+    completedBeatKeyRef.current = null;
   }, [safeBeatIndex, scriptId]);
 
   useEffect(() => {
     if (!active || !autoAdvance) {
+      completedBeatKeyRef.current = null;
       return undefined;
     }
     const timer = window.setInterval(() => {
-      setBeatElapsedSec((prev) => {
-        const next = prev + 1;
-        if (next >= beat.durationSec) {
-          if (safeBeatIndex < script.beats.length - 1) {
-            onBeatChange(safeBeatIndex + 1);
-            return 0;
-          }
-          onToggleAutoAdvance();
-          return beat.durationSec;
-        }
-        return next;
-      });
+      setBeatElapsedSec((prev) => Math.min(beat.durationSec, prev + 1));
     }, 1000);
     return () => window.clearInterval(timer);
+  }, [active, autoAdvance, beat.durationSec]);
+
+  /* React to beat completion outside setState updaters (StrictMode & concurrent-safe) */
+  useEffect(() => {
+    if (!active || !autoAdvance || beatElapsedSec < beat.durationSec) {
+      return;
+    }
+    const completionKey = `${scriptId}:${safeBeatIndex}`;
+    if (completedBeatKeyRef.current === completionKey) {
+      return;
+    }
+    completedBeatKeyRef.current = completionKey;
+    if (safeBeatIndex < script.beats.length - 1) {
+      onBeatChange(safeBeatIndex + 1);
+    } else {
+      onToggleAutoAdvance();
+    }
   }, [
     active,
     autoAdvance,
     beat.durationSec,
+    beatElapsedSec,
     onBeatChange,
     onToggleAutoAdvance,
     safeBeatIndex,
     script.beats.length,
+    scriptId,
   ]);
 
   useEffect(() => {
@@ -366,11 +377,15 @@ export function PresenterCaptionBar({
             </CtButton>
             {onCopyPermalink ? (
               <CtButton
-                variant="default"
+                variant={permalinkStatus === "failed" ? "danger" : "default"}
                 onClick={onCopyPermalink}
                 className="min-h-[28px] px-xs text-xs ct-measure"
               >
-                {permalinkCopied ? "Link Copied" : "Permalink"}
+                {permalinkStatus === "copied"
+                  ? "Link Copied"
+                  : permalinkStatus === "failed"
+                    ? "Copy Failed"
+                    : "Permalink"}
               </CtButton>
             ) : null}
             <CtButton

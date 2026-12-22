@@ -18,6 +18,7 @@ import {
   parseReplayPermalink,
 } from "../presenter";
 import {
+  buildScenarioNetworkTelemetry,
   buildStaticBranchSnapshots,
   type StaticReplaysBundle,
 } from "../replay-bundle";
@@ -112,4 +113,30 @@ test("Replay permalink codec round-trips presenter + choreography state and buil
     (branches["fork-2"]?.exposureEur ?? 999999) <
       (branches["v1"]?.exposureEur ?? 0),
   );
+
+  // Finding 2: recorded per-scenario telemetry overlays storm observations onto marine_weather
+  const s1Telemetry = buildScenarioNetworkTelemetry(replays.network_telemetry, s1);
+  const s1Val = s1Telemetry.marine_weather.find((w) => w.node_id === "HUB-VAL");
+  assert.equal(s1Val?.wave_height_m, 3.8);
+  assert.equal(s1Val?.storm_alert, true);
+
+  const s5 = replays.scenarios.find((s) => s.scenario_code === "S5");
+  assert.ok(s5);
+  const s5Telemetry = buildScenarioNetworkTelemetry(replays.network_telemetry, s5);
+  const s5Bil = s5Telemetry.marine_weather.find((w) => w.node_id === "TERM-BIL");
+  assert.equal(s5Bil?.wave_height_m, 3.02);
+  assert.equal(s5Bil?.storm_alert, false);
+
+  // Finding 3: scenarios with 0 recorded unlock moves (S2, S3, S5) must NOT fabricate fork-2
+  for (const code of ["S2", "S3", "S5"] as const) {
+    const sc = replays.scenarios.find((s) => s.scenario_code === code);
+    assert.ok(sc);
+    assert.equal(sc.unlock_moves.length, 0);
+    const scBranches = buildStaticBranchSnapshots(sc);
+    assert.equal(scBranches["fork-2"], undefined);
+  }
+  const s4 = replays.scenarios.find((s) => s.scenario_code === "S4");
+  assert.ok(s4);
+  assert.ok(s4.unlock_moves.length > 0);
+  assert.ok(buildStaticBranchSnapshots(s4)["fork-2"]);
 });

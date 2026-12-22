@@ -111,12 +111,15 @@ test("/replay runs zero-backend from shareable permalink with Guided Presenter M
     "Mediterranean storm",
   );
 
-  // Step Presenter beat forward -> automatically choreographs lens to PDF BBox evidence
+  // Step Presenter beat forward -> automatically choreographs lens to PDF BBox evidence (all 10 S1 contradictions selectable)
   await page.getByRole("button", { name: "Next presenter beat" }).click();
   await expect(page.getByTestId("presenter-caption-text")).toContainText(
     "bounding-box coordinates",
   );
   await expect(page.getByTestId("replay-pdf-bbox-highlight")).toBeVisible();
+  await expect(
+    page.getByTestId("replay-contradictions-list").getByRole("button"),
+  ).toHaveCount(10);
 
   // Step to Beat 3 -> Pareto & Unlocks + Force Majeure 11.3
   await page.getByRole("button", { name: "Next presenter beat" }).click();
@@ -132,6 +135,12 @@ test("/replay runs zero-backend from shareable permalink with Guided Presenter M
   await expect(page.getByTestId("presenter-restore-controls")).toBeVisible();
   await page.getByTestId("presenter-restore-controls").click();
   await expect(page.getByTestId("presenter-control-deck")).toBeVisible();
+
+  // Switching to S2 (0 recorded unlock moves) disables fork-2 and falls back cleanly to v1
+  await page.getByTestId("replay-scenario-S2").click();
+  await expect(page.getByTestId("replay-branch-fork-2")).toBeDisabled();
+  await expect(page).toHaveURL(/branch=v1/);
+  await expect(page.getByTestId("replay-no-unlock-notice")).toBeVisible();
 
   expect(pageErrors).toEqual([]);
 });

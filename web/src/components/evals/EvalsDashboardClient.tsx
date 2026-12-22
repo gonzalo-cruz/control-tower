@@ -172,7 +172,8 @@ export function EvalsDashboardClient({ bundle }: EvalsDashboardClientProps) {
 
   const currentAblation =
     bundle.ablation_runs.find((r) => r.id === activeAblationId) ??
-    bundle.ablation_runs[0]!;
+    bundle.ablation_runs[0] ??
+    null;
 
   const ablationDelta = useMemo(
     () => (currentAblation ? computeAblationDelta(currentAblation) : null),

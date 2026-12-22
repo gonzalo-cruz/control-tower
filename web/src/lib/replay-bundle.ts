@@ -96,6 +96,15 @@ export interface ReplayTelemetryProof {
   fetched_at: string;
 }
 
+export interface ReplayTelemetryObservation {
+  feed: string;
+  metric: string;
+  node_id: string;
+  observed_at: string;
+  observed_value: number;
+  unit: string;
+}
+
 export interface ReplayScenarioBundle {
   scenario_code: ScenarioId;
   incident_id: string;
@@ -145,6 +154,7 @@ export interface ReplayScenarioBundle {
     net_roi_eur: number | null;
   } | null;
   telemetry_proofs: ReplayTelemetryProof[];
+  telemetry_observations?: ReplayTelemetryObservation[];
 }
 
 export interface StaticReplaysBundle {
@@ -190,6 +200,71 @@ function buildMitigatedWatchHubTrajectory(
       ending_tonnes: ending,
     };
   });
+}
+
+/**
+ * Overlay a scenario's recorded telemetry observations (from `sX.jsonl`, e.g.
+ * S1's 3.8 m Mediterranean wave at HUB-VAL or S5's 3.02 m swell at TERM-BIL)
+ * onto the baseline network telemetry so the rendered 2.5D map weather layer
+ * matches the recorded Force Majeure proof and Presenter captions.
+ */
+export function buildScenarioNetworkTelemetry(
+  baseTelemetry: NetworkTelemetryResponse,
+  scenario: ReplayScenarioBundle,
+): NetworkTelemetryResponse {
+  const observations = scenario.telemetry_observations ?? [];
+  if (observations.length === 0) {
+    return baseTelemetry;
+  }
+
+  const waveThreshold = baseTelemetry.thresholds?.wave_storm_m ?? 3.5;
+  const gustThreshold = baseTelemetry.thresholds?.wind_gust_storm_kmh ?? 90.0;
+
+  const waveOverrides = new Map<string, number>();
+  const gustOverrides = new Map<string, number>();
+  for (const obs of observations) {
+    if (!Number.isFinite(obs.observed_value)) {
+      continue;
+    }
+    if (obs.metric === "wave_height_m") {
+      const prev = waveOverrides.get(obs.node_id);
+      waveOverrides.set(
+        obs.node_id,
+        prev === undefined ? obs.observed_value : Math.max(prev, obs.observed_value),
+      );
+    } else if (obs.metric === "wind_gusts_kmh") {
+      const prev = gustOverrides.get(obs.node_id);
+      gustOverrides.set(
+        obs.node_id,
+        prev === undefined ? obs.observed_value : Math.max(prev, obs.observed_value),
+      );
+    }
+  }
+
+  if (waveOverrides.size === 0 && gustOverrides.size === 0) {
+    return baseTelemetry;
+  }
+
+  const marine_weather = baseTelemetry.marine_weather.map((entry) => {
+    const wave = waveOverrides.get(entry.node_id) ?? entry.wave_height_m;
+    const gusts = gustOverrides.get(entry.node_id) ?? entry.wind_gusts_kmh;
+    if (wave === entry.wave_height_m && gusts === entry.wind_gusts_kmh) {
+      return entry;
+    }
+    return {
+      ...entry,
+      wave_height_m: wave,
+      wind_gusts_kmh: gusts,
+      storm_alert:
+        (wave !== null && wave >= waveThreshold) ||
+        (gusts !== null && gusts >= gustThreshold),
+    };
+  });
+
+  return {
+    ...baseTelemetry,
+    marine_weather,
+  };
 }
 
 export function buildStaticBranchSnapshots(
@@ -273,20 +348,27 @@ export function buildStaticBranchSnapshots(
     unlockMoves: [],
   };
 
-  // fork-2: Unlock Move (real recorded Force Majeure 11.3 / Spot Charter 9.2 when available)
-  const unlockSavings = topUnlock ? Math.max(0, topUnlock.net_roi_eur) : 22_400;
-  const fork2Points: ParetoPointSummary[] =
-    v1Points.length > 0
-      ? v1Points.map((pt) => ({
-          ...pt,
-          plan_id: `${pt.plan_id}-f2`,
-          total_cost_eur: Math.max(
-            24_000,
-            Math.round((pt.total_cost_eur - unlockSavings) * 100) / 100,
-          ),
-        }))
-      : topUnlock
-        ? [
+  // fork-2: ONLY emitted when the scenario actually has a solver-verified recorded Unlock Move
+  // (e.g. S1 Force Majeure Cl. 11.3, S4 IIS waiver rescue). Scenarios with 0 recorded unlocks
+  // (S2, S3, S5) omit fork-2 rather than fabricating synthetic waivers or savings.
+  const branches: Record<string, BranchSnapshot> = {
+    v1,
+    "fork-1": fork1,
+  };
+
+  if (topUnlock) {
+    const unlockSavings = Math.max(0, topUnlock.net_roi_eur);
+    const fork2Points: ParetoPointSummary[] =
+      v1Points.length > 0
+        ? v1Points.map((pt) => ({
+            ...pt,
+            plan_id: `${pt.plan_id}-f2`,
+            total_cost_eur: Math.max(
+              24_000,
+              Math.round((pt.total_cost_eur - unlockSavings) * 100) / 100,
+            ),
+          }))
+        : [
             {
               plan_id: topUnlock.unlock_id,
               anchor: "MIN_COST",
@@ -297,35 +379,31 @@ export function buildStaticBranchSnapshots(
               vip_cliffs_triggered: [],
               inventory_trajectory: mitigatedTrajectory,
             },
-          ]
-        : [];
+          ];
 
-  const fork2Label = topUnlock
-    ? `fork-2 · ${topUnlock.move_type === "INVOKE_FORCE_MAJEURE" ? "FM Cl." : "Unlock Cl."} ${topUnlock.clause_id}`
-    : "fork-2 · Optimized Rail Shift";
+    const fork2Label = `fork-2 · ${topUnlock.move_type === "INVOKE_FORCE_MAJEURE" ? "FM Cl." : "Unlock Cl."} ${topUnlock.clause_id}`;
 
-  const fork2: BranchSnapshot = {
-    branchId: "fork-2",
-    label: fork2Label,
-    branchKind: "unlock_move",
-    parentBranchId: "v1",
-    status: "OPTIMAL",
-    exposureEur: fork2Points[0]?.total_cost_eur ?? Math.max(24_000, baselineCost - unlockSavings),
-    appliedWaiverSavingsEur: 0, // Already reflected in counterfactual_cost_eur of fork2Points
-    paretoPoints: fork2Points,
-    selectedPlanId: fork2Points[0]?.plan_id ?? null,
-    bannedNodeIds: [],
-    appliedConstraintIds: [],
-    appliedWaiverIds: topUnlock ? [topUnlock.unlock_id] : ["UNLOCK-SIM-RAIL"],
-    infeasibleReason: null,
-    latencyMs: topUnlock?.solve_time_ms ? Math.max(42, topUnlock.solve_time_ms + 88) : 142.0,
-    recomputedEvidenceCalls: 0,
-    unlockMoves: [],
-  };
+    branches["fork-2"] = {
+      branchId: "fork-2",
+      label: fork2Label,
+      branchKind: "unlock_move",
+      parentBranchId: "v1",
+      status: "OPTIMAL",
+      exposureEur:
+        fork2Points[0]?.total_cost_eur ??
+        Math.max(24_000, baselineCost - unlockSavings),
+      appliedWaiverSavingsEur: 0, // Already reflected in counterfactual_cost_eur of fork2Points
+      paretoPoints: fork2Points,
+      selectedPlanId: fork2Points[0]?.plan_id ?? null,
+      bannedNodeIds: [],
+      appliedConstraintIds: [],
+      appliedWaiverIds: [topUnlock.unlock_id],
+      infeasibleReason: null,
+      latencyMs: Math.max(42, topUnlock.solve_time_ms + 88),
+      recomputedEvidenceCalls: 0,
+      unlockMoves: [],
+    };
+  }
 
-  return {
-    v1,
-    "fork-1": fork1,
-    "fork-2": fork2,
-  };
+  return branches;
 }
