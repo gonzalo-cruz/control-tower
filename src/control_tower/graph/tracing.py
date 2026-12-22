@@ -16,6 +16,7 @@ server is unreachable the instrumentation degrades to a no-op.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import sys
 import threading
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from control_tower.config import Settings
+from control_tower.ops.audit import NodeAuditRecord, build_node_audit_record
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -108,6 +110,7 @@ class _UsageAccumulator:
     cache_hits: int = 0
     fallback_count: int = 0
     fallback_reasons: list[str] = field(default_factory=list)
+    prompt_hash: str | None = None
 
     def add(
         self,
@@ -120,6 +123,7 @@ class _UsageAccumulator:
         cache_hit: bool = False,
         fallback_used: bool = False,
         fallback_reason: str | None = None,
+        prompt_hash: str | None = None,
     ) -> None:
         self.prompt_tokens += max(0, int(prompt_tokens))
         self.completion_tokens += max(0, int(completion_tokens))
@@ -133,6 +137,13 @@ class _UsageAccumulator:
             self.fallback_count += 1
             if fallback_reason and fallback_reason not in self.fallback_reasons:
                 self.fallback_reasons.append(fallback_reason)
+        if prompt_hash:
+            if self.prompt_hash is None:
+                self.prompt_hash = prompt_hash
+            else:
+                self.prompt_hash = hashlib.sha256(
+                    f"{self.prompt_hash}:{prompt_hash}".encode()
+                ).hexdigest()
 
 
 @dataclass(slots=True)
@@ -191,6 +202,75 @@ _ACTIVE_SUBGRAPH: ContextVar[str | None] = ContextVar(
     "ct_mlflow_subgraph", default=None
 )
 _ACTIVE_ROLE: ContextVar[str | None] = ContextVar("ct_mlflow_role", default=None)
+_ACTIVE_NODE_AUDIT_SINK: ContextVar[Callable[[NodeAuditRecord], None] | None] = (
+    ContextVar("ct_node_audit_sink", default=None)
+)
+
+
+@contextmanager
+def node_audit_scope(
+    sink: Callable[[NodeAuditRecord], None] | None,
+) -> Iterator[None]:
+    """Bind a per-node audit sink for the active graph invocation."""
+    token = _ACTIVE_NODE_AUDIT_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _ACTIVE_NODE_AUDIT_SINK.reset(token)
+
+
+def _emit_node_audit(
+    *,
+    node_name: str,
+    state: Mapping[str, Any],
+    result: Any,
+    status: str,
+    latency_ms: float,
+    accumulator: _UsageAccumulator,
+    identity: Mapping[str, str],
+    role: str | None,
+    subgraph: str | None,
+) -> None:
+    sink = _ACTIVE_NODE_AUDIT_SINK.get()
+    if sink is None:
+        return
+    invocation = _ACTIVE_INVOCATION.get()
+    incident_id = identity.get("incident_id") or (
+        invocation.incident_id if invocation is not None else ""
+    )
+    thread_id = identity.get("thread_id") or (
+        invocation.thread_id if invocation is not None else ""
+    )
+    branch_id = identity.get("branch_id") or (
+        invocation.branch_id if invocation is not None else ""
+    )
+    resolved_status = (
+        status
+        if status in {"completed", "skipped", "interrupted", "failed"}
+        else "completed"
+    )
+    try:
+        record = build_node_audit_record(
+            incident_id=incident_id or "unknown",
+            thread_id=thread_id or "unknown",
+            branch_id=branch_id or _DEFAULT_BRANCH_ID,
+            node_name=node_name,
+            status=resolved_status,  # type: ignore[arg-type]
+            input_payload=state,
+            output_payload=result if isinstance(result, Mapping) else {},
+            prompt_hash=accumulator.prompt_hash,
+            cost_eur=accumulator.cost_eur,
+            latency_ms=latency_ms,
+            llm_calls=accumulator.llm_calls,
+            cache_hits=accumulator.cache_hits,
+            fallback_used=accumulator.fallback_count > 0,
+            role=role or "",
+            subgraph=subgraph or "",
+            source="live",
+        )
+        sink(record)
+    except Exception as exc:  # pragma: no cover - audit must never break runs
+        logger.debug("Node audit sink failed for %s: %s", node_name, exc)
 
 
 def is_mlflow_tracing_active() -> bool:
@@ -384,6 +464,7 @@ def record_llm_usage(
     fallback_used: bool = False,
     fallback_reason: str | None = None,
     budget_guard_action: str | None = None,
+    prompt_hash: str | None = None,
     span: LiveSpan | None = None,
 ) -> None:
     """Accumulate one LLM call's tokens, cost, cache and fallback telemetry."""
@@ -405,6 +486,7 @@ def record_llm_usage(
             cache_hit=cache_hit,
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
+            prompt_hash=prompt_hash,
         )
     target = span if span is not None else _current_span()
     if target is None:
@@ -726,6 +808,20 @@ def _extract_result_fallback(
     return used, reason
 
 
+def _resolve_node_status(node_name: str, result: Any) -> str:
+    """Resolve a node's reported execution status from its result log."""
+    status = "completed"
+    log = result.get("execution_log") if isinstance(result, Mapping) else None
+    if isinstance(log, Sequence) and not isinstance(log, str | bytes):
+        for event in reversed(log):
+            if isinstance(event, Mapping) and event.get("node") == node_name:
+                raw_status = event.get("status")
+                if isinstance(raw_status, str) and raw_status:
+                    status = raw_status
+                break
+    return status
+
+
 def run_traced_node(
     node_name: str,
     state: Mapping[str, Any],
@@ -740,9 +836,43 @@ def run_traced_node(
     if not _TRACING_ENABLED:
         subgraph_token = _ACTIVE_SUBGRAPH.set(resolved_subgraph)
         role_token = _ACTIVE_ROLE.set(resolved_role)
+        accumulator = _UsageAccumulator()
+        usage_token = _ACTIVE_USAGE.set(accumulator)
+        started = time.perf_counter()
+        identity = _state_identity(state)
         try:
-            return execute()
+            result = execute()
+        except BaseException:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            interrupted = "interrupt" in type(sys.exc_info()[1]).__name__.lower()
+            _emit_node_audit(
+                node_name=node_name,
+                state=state,
+                result={},
+                status="interrupted" if interrupted else "failed",
+                latency_ms=latency_ms,
+                accumulator=accumulator,
+                identity=identity,
+                role=resolved_role,
+                subgraph=resolved_subgraph,
+            )
+            raise
+        else:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+            _emit_node_audit(
+                node_name=node_name,
+                state=state,
+                result=result,
+                status=_resolve_node_status(node_name, result),
+                latency_ms=latency_ms,
+                accumulator=accumulator,
+                identity=identity,
+                role=resolved_role,
+                subgraph=resolved_subgraph,
+            )
+            return result
         finally:
+            _ACTIVE_USAGE.reset(usage_token)
             _ACTIVE_SUBGRAPH.reset(subgraph_token)
             _ACTIVE_ROLE.reset(role_token)
     span_cm: Any = None
@@ -799,6 +929,17 @@ def run_traced_node(
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
         interrupted = "interrupt" in type(sys.exc_info()[1]).__name__.lower()
         status = "interrupted" if interrupted else "failed"
+        _emit_node_audit(
+            node_name=node_name,
+            state=state,
+            result={},
+            status=status,
+            latency_ms=latency_ms,
+            accumulator=accumulator,
+            identity=identity,
+            role=resolved_role,
+            subgraph=resolved_subgraph,
+        )
         attrs: dict[str, Any] = {
             "latency_ms": latency_ms,
             "prompt_tokens": accumulator.prompt_tokens,
@@ -865,15 +1006,18 @@ def run_traced_node(
             and result_fallback_reason not in accumulator.fallback_reasons
         ):
             accumulator.fallback_reasons.append(result_fallback_reason)
-    status = "completed"
-    log = result.get("execution_log") if isinstance(result, Mapping) else None
-    if isinstance(log, Sequence) and not isinstance(log, str | bytes):
-        for event in reversed(log):
-            if isinstance(event, Mapping) and event.get("node") == node_name:
-                raw_status = event.get("status")
-                if isinstance(raw_status, str) and raw_status:
-                    status = raw_status
-                break
+    status = _resolve_node_status(node_name, result)
+    _emit_node_audit(
+        node_name=node_name,
+        state=state,
+        result=result,
+        status=status,
+        latency_ms=latency_ms,
+        accumulator=accumulator,
+        identity=identity,
+        role=resolved_role,
+        subgraph=resolved_subgraph,
+    )
     roi = compute_unlock_roi_eur(merged)
     attrs = {
         "node": node_name,

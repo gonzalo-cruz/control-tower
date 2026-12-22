@@ -121,6 +121,7 @@ from control_tower.graph.subgraphs import (
 from control_tower.graph.tracing import (
     TracedGraph,
     configure_mlflow_tracing,
+    node_audit_scope,
     run_traced_node,
 )
 from control_tower.graph.verifier_guardrail import (
@@ -128,6 +129,7 @@ from control_tower.graph.verifier_guardrail import (
     UnlockMoveCheck,
     verifier_guardrail_node,
 )
+from control_tower.ops.audit import NodeAuditRecord
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +171,7 @@ class GraphDependencies:
     confidence_threshold: float = AUTO_APPLY_CONFIDENCE
     citation_require_evidence: bool = True
     on_node_enter: NodeSpyFn | None = None
+    node_audit_sink: Callable[[NodeAuditRecord], None] | None = None
 
 
 def _notify(deps: GraphDependencies, node_name: str, state: ControlTowerState) -> None:
@@ -1075,12 +1078,18 @@ def build_control_tower_graph(
         if deps.budget_policy is not None
         else LLMBudgetPolicy.from_settings(deps.settings)
     )
+
+    @contextmanager
+    def _run_context() -> Iterator[None]:
+        with llm_budget_scope(budget_policy), node_audit_scope(deps.node_audit_sink):
+            yield
+
     compiled = workflow.compile(checkpointer=checkpointer)
     return cast(
         CompiledStateGraph[Any, Any, Any, Any],
         TracedGraph(
             compiled,
-            run_context_factory=lambda: llm_budget_scope(budget_policy),
+            run_context_factory=_run_context,
         ),
     )
 

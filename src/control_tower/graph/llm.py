@@ -550,6 +550,7 @@ class OpenAICompatibleLLM:
     ) -> LLMResponse:
         """Send one chat completion request guarded by cache and Budget Guard."""
         normalized = _normalize_messages(messages)
+        prompt_hash = compute_llm_input_hash(normalized)
         budget = _resolve_effective_budget(self._budget_policy)
         policy = budget.policy if budget is not None else self._budget_policy
 
@@ -605,6 +606,7 @@ class OpenAICompatibleLLM:
                         cache_hit=True,
                         fallback_used=False,
                         budget_guard_action="cache_hit",
+                        prompt_hash=prompt_hash,
                         span=span,
                     )
                 return cached
@@ -724,6 +726,7 @@ class OpenAICompatibleLLM:
                 cache_hit=False,
                 fallback_used=False,
                 budget_guard_action="allow",
+                prompt_hash=prompt_hash,
                 span=span,
             )
             llm_response = LLMResponse(
@@ -803,6 +806,7 @@ class FakeLLM:
         """Record the prompt and return the next deterministic completion."""
         _ = (temperature, fallback_fn)
         normalized = _normalize_messages(messages)
+        prompt_hash = compute_llm_input_hash(normalized)
         self.calls.append(normalized)
         raw: str | Mapping[str, Any]
         if self._handler is not None:
@@ -841,6 +845,7 @@ class FakeLLM:
                 cache_hit=False,
                 fallback_used=False,
                 budget_guard_action="allow",
+                prompt_hash=prompt_hash,
                 span=span,
             )
             return LLMResponse(

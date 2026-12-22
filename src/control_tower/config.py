@@ -173,9 +173,12 @@ class Settings(BaseSettings):
     postgres_db: str = _DEFAULT_POSTGRES_DB
 
     delta_root: Path = Path("data/delta")
+    addendum_watch_dir: Path = Path("data/addendum_inbox")
+    addendum_watch_state_file: Path = Path("data/cache/addendum_watcher_state.json")
     mlflow_tracking_uri: str = DEFAULT_MLFLOW_TRACKING_URI
     cors_allowed_origins: str = DEFAULT_CORS_ALLOWED_ORIGINS
     rate_limit_requests_per_minute: int = Field(default=120, ge=1, le=10000)
+    copilot_rate_limit_per_minute: int = Field(default=20, ge=1, le=10000)
 
     # Local trusted plugin kit (D25): comma-separated plugin entry-point names.
     enabled_plugins: str = ",".join(DEFAULT_ENABLED_PLUGINS)
@@ -233,14 +236,22 @@ class Settings(BaseSettings):
             return value.strip().rstrip("/")
         return value
 
-    @field_validator("delta_root", "llm_cache_dir", mode="before")
+    @field_validator(
+        "delta_root",
+        "llm_cache_dir",
+        "addendum_watch_dir",
+        "addendum_watch_state_file",
+        mode="before",
+    )
     @classmethod
     def _require_path_default(cls, value: Any, info: ValidationInfo) -> Any:
-        default = (
-            Path("data/cache/llm")
-            if info.field_name == "llm_cache_dir"
-            else Path("data/delta")
-        )
+        defaults = {
+            "addendum_watch_dir": Path("data/addendum_inbox"),
+            "addendum_watch_state_file": Path("data/cache/addendum_watcher_state.json"),
+            "llm_cache_dir": Path("data/cache/llm"),
+            "delta_root": Path("data/delta"),
+        }
+        default = defaults.get(info.field_name or "", Path("data/delta"))
         if value is None or (isinstance(value, str) and not value.strip()):
             return default
         if isinstance(value, str):
@@ -249,7 +260,13 @@ class Settings(BaseSettings):
             return value.expanduser()
         return value
 
-    @field_validator("delta_root", "llm_cache_dir", mode="after")
+    @field_validator(
+        "delta_root",
+        "llm_cache_dir",
+        "addendum_watch_dir",
+        "addendum_watch_state_file",
+        mode="after",
+    )
     @classmethod
     def _expand_path_fields(cls, value: Path) -> Path:
         return value.expanduser()
@@ -383,11 +400,15 @@ class Settings(BaseSettings):
             )
         return self
 
-    @field_validator("rate_limit_requests_per_minute", mode="before")
+    @field_validator(
+        "rate_limit_requests_per_minute",
+        "copilot_rate_limit_per_minute",
+        mode="before",
+    )
     @classmethod
-    def _blank_rate_limit_uses_default(cls, value: Any) -> Any:
+    def _blank_rate_limit_uses_default(cls, value: Any, info: ValidationInfo) -> Any:
         if value is None or (isinstance(value, str) and not value.strip()):
-            return 120
+            return 120 if info.field_name == "rate_limit_requests_per_minute" else 20
         return value
 
     @field_validator("enabled_plugins", mode="before")
