@@ -7,6 +7,8 @@ import type {
   OsrmRouteView,
   ParetoPointSummary,
   ScenarioId,
+  SeaLaneView,
+  StochasticEvent,
   StreamConnectionState,
 } from "@/types/control-tower";
 import {
@@ -17,7 +19,10 @@ import {
   SEA_CABOTAGE_ARCS,
   type RgbaTuple,
 } from "@/lib/map-theme";
+import { FALLBACK_SEA_LANES } from "@/lib/sea-lanes-fallback";
 import {
+  CASCADE_STEP_HOURS,
+  SCENARIO_CASCADE_PROFILES,
   clampBucketIndex,
   computeNoActionNodeTonnes,
 } from "@/lib/cascade-model";
@@ -31,6 +36,10 @@ export interface DeckLayerVisibility {
   columns: boolean;
   dgt: boolean;
   ghostDiff?: boolean;
+  seaLanes?: boolean;
+  portQueues?: boolean;
+  stormOverlay?: boolean;
+  hubLabels?: boolean;
 }
 
 export interface DeckOverlaySceneInput {
@@ -50,10 +59,22 @@ export interface DeckOverlaySceneInput {
   bannedNodeIds?: readonly string[];
   /** Node highlighted by hovering a proactive Recommendation Card for live impact preview. */
   previewImpactNodeId?: string | null;
+  /** Active stochastic events at or near the current scrubber bucket (from POST /sim/events). */
+  activeSimEvents?: readonly StochasticEvent[];
+  /** Node currently spotlighted by a crossed Crisis Mode event. */
+  spotlightNodeId?: string | null;
 }
 
 export interface DeckHoverInfo {
-  kind: "convoy" | "sea_arc" | "inventory" | "dgt_pin" | "ghost_trail";
+  kind:
+    | "convoy"
+    | "sea_arc"
+    | "sea_convoy"
+    | "port_queue"
+    | "storm_cell"
+    | "inventory"
+    | "dgt_pin"
+    | "ghost_trail";
   title: string;
   subtitle: string;
   metrics: readonly {
@@ -116,10 +137,74 @@ export interface CliffBeaconDatum {
   nodeId: string;
   city: string;
   position: [number, number];
-  kind: "depleted" | "banned" | "impact_preview";
+  kind: "depleted" | "banned" | "impact_preview" | "sim_event";
   label: string;
   radiusMeters: number;
   color: RgbaTuple;
+}
+
+export interface SeaLaneTrackDatum {
+  edgeId: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  corridor: string;
+  basin: string;
+  path: [number, number][];
+  stormFractured: boolean;
+  elevatedSwell: boolean;
+  waveHeightM: number | null;
+  windGustsKmh: number | null;
+}
+
+export interface SeaConvoyTripDatum {
+  id: string;
+  edgeId: string;
+  corridor: string;
+  basin: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  stormFractured: boolean;
+  elevatedSwell: boolean;
+  waveHeightM: number | null;
+  path: [number, number][];
+  timestamps: number[];
+}
+
+export interface PortQueueDatum {
+  nodeId: string;
+  city: string;
+  country: "ES" | "PT";
+  position: [number, number];
+  vesselsWaiting: number;
+  avgWaitHours: number;
+  severity: "nominal" | "congested" | "critical";
+  radiusMeters: number;
+  color: RgbaTuple;
+  cause: string;
+}
+
+export interface StormOverlayDatum {
+  id: string;
+  nodeId: string;
+  city: string;
+  basin: string;
+  position: [number, number];
+  waveHeightM: number;
+  windGustsKmh: number;
+  isStorm: boolean;
+  radiusMeters: number;
+  fillColor: RgbaTuple;
+  strokeColor: RgbaTuple;
+}
+
+export interface HubLabelDatum {
+  nodeId: string;
+  city: string;
+  position: [number, number];
+  text: string;
+  color: RgbaTuple;
+  priority: number;
+  timeToBreachHours: number | null;
 }
 
 export interface SeaArcDatum {
@@ -173,6 +258,11 @@ export interface PreparedDeckScene {
   spatialDiffSummary: SpatialDiffSummary | null;
   trips: ConvoyTripDatum[];
   seaArcs: SeaArcDatum[];
+  seaLaneTracks: SeaLaneTrackDatum[];
+  seaLaneTrips: SeaConvoyTripDatum[];
+  portQueues: PortQueueDatum[];
+  stormCells: StormOverlayDatum[];
+  hubLabels: HubLabelDatum[];
   columns: InventoryColumnDatum[];
   cliffBeacons: CliffBeaconDatum[];
   dgtPins: DgtPinDatum[];
@@ -943,6 +1033,326 @@ function buildDgtPins(
   return { dgtPins, dgtPulsePins };
 }
 
+function buildSeaLaneConvoys(params: {
+  seaLanes: readonly SeaLaneView[];
+  marineWeather: readonly NodeWeatherView[];
+  waveSwellWarnM: number | null;
+  selectedScenarioId: ScenarioId;
+  activeSimEvents: readonly StochasticEvent[];
+}): {
+  seaLaneTracks: SeaLaneTrackDatum[];
+  seaLaneTrips: SeaConvoyTripDatum[];
+} {
+  const {
+    seaLanes,
+    marineWeather,
+    waveSwellWarnM,
+    selectedScenarioId,
+    activeSimEvents,
+  } = params;
+
+  const weatherByNode = new Map(marineWeather.map((obs) => [obs.node_id, obs]));
+  const scenarioSeaStorm = SCENARIO_DISRUPTED_SEA.has(selectedScenarioId);
+  const simStormNodes = new Set<string>();
+  for (const ev of activeSimEvents) {
+    if (ev.event_type === "MARINE_STORM" || ev.event_type === "PORT_STRIKE") {
+      for (const nid of ev.affected_node_ids) {
+        simStormNodes.add(nid);
+      }
+    }
+  }
+
+  const seaLaneTracks: SeaLaneTrackDatum[] = [];
+  const seaLaneTrips: SeaConvoyTripDatum[] = [];
+
+  for (const lane of seaLanes) {
+    if (lane.coordinates.length < 2) {
+      continue;
+    }
+    const srcW = weatherByNode.get(lane.source_node_id);
+    const dstW = weatherByNode.get(lane.target_node_id);
+    const maxWave = Math.max(srcW?.wave_height_m ?? -1, dstW?.wave_height_m ?? -1);
+    const resolvedWave = maxWave >= 0 ? maxWave : null;
+    const maxGust = Math.max(srcW?.wind_gusts_kmh ?? -1, dstW?.wind_gusts_kmh ?? -1);
+    const resolvedGust = maxGust >= 0 ? maxGust : null;
+
+    const stormFractured =
+      Boolean(srcW?.storm_alert || dstW?.storm_alert) ||
+      simStormNodes.has(lane.source_node_id) ||
+      simStormNodes.has(lane.target_node_id) ||
+      (scenarioSeaStorm &&
+        lane.basin === "MEDITERRANEAN" &&
+        (lane.source_node_id === "TERM-CAR" ||
+          lane.target_node_id === "TERM-CAR" ||
+          lane.source_node_id === "TERM-TAR"));
+
+    const elevatedSwell =
+      !stormFractured &&
+      resolvedWave !== null &&
+      waveSwellWarnM !== null &&
+      resolvedWave >= waveSwellWarnM;
+
+    seaLaneTracks.push({
+      edgeId: lane.edge_id,
+      sourceNodeId: lane.source_node_id,
+      targetNodeId: lane.target_node_id,
+      corridor: lane.corridor,
+      basin: lane.basin,
+      path: lane.coordinates,
+      stormFractured,
+      elevatedSwell,
+      waveHeightM: resolvedWave,
+      windGustsKmh: resolvedGust,
+    });
+
+    // Keep maritime convoy count lean (1-2 vessels per lane) for guaranteed 60 fps on 19 sea lanes
+    const convoyCount = stormFractured ? 1 : 2;
+    const travelSpan = stormFractured ? 128 : 92;
+    const baseSeed = stableHash(lane.edge_id) % TRIP_LOOP_LENGTH;
+    const baseTimestamps = buildArcLengthTimestamps(lane.coordinates, 0, travelSpan);
+
+    for (let slot = 0; slot < convoyCount; slot += 1) {
+      const phaseOffset =
+        (baseSeed + Math.round((slot * TRIP_LOOP_LENGTH) / convoyCount)) %
+        TRIP_LOOP_LENGTH;
+      for (const wrapShift of [-TRIP_LOOP_LENGTH, 0, TRIP_LOOP_LENGTH]) {
+        const shiftedStart = phaseOffset + wrapShift;
+        const shiftedEnd = shiftedStart + travelSpan;
+        if (
+          shiftedEnd < -TRIP_TRAIL_LENGTH ||
+          shiftedStart > TRIP_LOOP_LENGTH + TRIP_TRAIL_LENGTH
+        ) {
+          continue;
+        }
+        seaLaneTrips.push({
+          id: `sea-${lane.edge_id}-${slot}-${wrapShift}`,
+          edgeId: lane.edge_id,
+          corridor: lane.corridor,
+          basin: lane.basin,
+          sourceNodeId: lane.source_node_id,
+          targetNodeId: lane.target_node_id,
+          stormFractured,
+          elevatedSwell,
+          waveHeightM: resolvedWave,
+          path: lane.coordinates,
+          timestamps: baseTimestamps.map((t) => t + shiftedStart),
+        });
+      }
+    }
+  }
+
+  return { seaLaneTracks, seaLaneTrips };
+}
+
+function buildPortQueuesAndStormOverlay(params: {
+  marineWeather: readonly NodeWeatherView[];
+  waveSwellWarnM: number;
+  disruptedNodeId: string;
+  selectedScenarioId: ScenarioId;
+  activeBucketIndex: number;
+  activeSimEvents: readonly StochasticEvent[];
+}): {
+  portQueues: PortQueueDatum[];
+  stormCells: StormOverlayDatum[];
+} {
+  const {
+    marineWeather,
+    waveSwellWarnM,
+    disruptedNodeId,
+    selectedScenarioId,
+    activeBucketIndex,
+    activeSimEvents,
+  } = params;
+  const weatherByNode = new Map(marineWeather.map((w) => [w.node_id, w]));
+  const simByNode = new Map<string, StochasticEvent>();
+  for (const ev of activeSimEvents) {
+    for (const nid of ev.affected_node_ids) {
+      simByNode.set(nid, ev);
+    }
+  }
+
+  const portQueues: PortQueueDatum[] = [];
+  const stormCells: StormOverlayDatum[] = [];
+  const scenarioSeaStorm = SCENARIO_DISRUPTED_SEA.has(selectedScenarioId);
+
+  for (const node of IBERIAN_NODES) {
+    if (!node.coastal) {
+      continue;
+    }
+    const obs = weatherByNode.get(node.id);
+    const simEv = simByNode.get(node.id);
+    const isDisrupted = node.id === disruptedNodeId;
+    const isMedStormNode =
+      scenarioSeaStorm &&
+      (node.id === "TERM-CAR" || node.id === "HUB-VAL" || node.id === "TERM-TAR");
+    const wave = obs?.wave_height_m ?? (isMedStormNode ? 3.8 : 1.4);
+    const gust = obs?.wind_gusts_kmh ?? (isMedStormNode ? 82 : 28);
+    const hasStorm =
+      Boolean(obs?.storm_alert) ||
+      simEv?.event_type === "MARINE_STORM" ||
+      (isMedStormNode && activeBucketIndex >= 1);
+
+    const hasStrikeOrCustoms =
+      simEv?.event_type === "PORT_STRIKE" ||
+      simEv?.event_type === "CUSTOMS_INSPECTION";
+
+    const bucketPressure = Math.min(3, Math.floor(activeBucketIndex / 4));
+    let vesselsWaiting = 1 + (stableHash(node.id) % 2);
+    let cause = "Nominal berth rotation";
+    if (hasStrikeOrCustoms) {
+      vesselsWaiting = 6 + bucketPressure;
+      cause = `${simEv!.event_type} backlog`;
+    } else if (isDisrupted || hasStorm) {
+      vesselsWaiting = 4 + bucketPressure;
+      cause = hasStorm ? `Storm hold (${wave.toFixed(1)} m wave)` : "Terminal outage queue";
+    } else if (wave >= waveSwellWarnM) {
+      vesselsWaiting = 3;
+      cause = `Elevated swell (${wave.toFixed(1)} m)`;
+    }
+
+    const severity: PortQueueDatum["severity"] =
+      vesselsWaiting >= 5 ? "critical" : vesselsWaiting >= 3 ? "congested" : "nominal";
+
+    // Offset slightly seaward so queue badge sits beside the 3D inventory column
+    const offshoreLonOffset = node.lon < -4 ? -0.18 : 0.18;
+    const offshoreLatOffset = node.lat > 42.5 ? 0.14 : -0.1;
+
+    portQueues.push({
+      nodeId: node.id,
+      city: node.city,
+      country: node.country,
+      position: [node.lon + offshoreLonOffset, node.lat + offshoreLatOffset],
+      vesselsWaiting,
+      avgWaitHours: Math.round(vesselsWaiting * 3.4 * 10) / 10,
+      severity,
+      radiusMeters: 6800 + vesselsWaiting * 1900,
+      color:
+        severity === "critical"
+          ? DECK_COLOR_TOKENS.portQueueCritical!
+          : severity === "congested"
+            ? DECK_COLOR_TOKENS.portQueueCongested!
+            : DECK_COLOR_TOKENS.portQueueNominal!,
+      cause,
+    });
+
+    if (hasStorm || wave >= waveSwellWarnM) {
+      const basin =
+        node.lon < -6
+          ? "ATLANTIC"
+          : node.lat > 42.5
+            ? "CANTABRIC"
+            : "MEDITERRANEAN";
+      stormCells.push({
+        id: `storm-${node.id}`,
+        nodeId: node.id,
+        city: node.city,
+        basin,
+        position: [node.lon + offshoreLonOffset * 1.4, node.lat + offshoreLatOffset * 1.2],
+        waveHeightM: Math.round(wave * 10) / 10,
+        windGustsKmh: Math.round(gust),
+        isStorm: hasStorm,
+        radiusMeters: hasStorm ? 64000 : 42000,
+        fillColor: hasStorm
+          ? DECK_COLOR_TOKENS.stormCellFill!
+          : DECK_COLOR_TOKENS.stormSwellFill!,
+        strokeColor: hasStorm
+          ? DECK_COLOR_TOKENS.stormCellStroke!
+          : DECK_COLOR_TOKENS.stormSwellStroke!,
+      });
+    }
+  }
+
+  return { portQueues, stormCells };
+}
+
+function buildHubInventoryTtbLabels(params: {
+  columns: readonly InventoryColumnDatum[];
+  selectedScenarioId: ScenarioId;
+  activeBucketIndex: number;
+  cascadeMode: CascadeCompareMode;
+  disruptedNodeId: string;
+  spotlightNodeId: string | null;
+}): HubLabelDatum[] {
+  const {
+    columns,
+    selectedScenarioId,
+    activeBucketIndex,
+    cascadeMode,
+    disruptedNodeId,
+    spotlightNodeId,
+  } = params;
+  const profile = SCENARIO_CASCADE_PROFILES[selectedScenarioId];
+  const currentHours = activeBucketIndex * CASCADE_STEP_HOURS;
+  const labels: HubLabelDatum[] = [];
+
+  for (const col of columns) {
+    const isWatchHub = col.nodeId === profile.watchHubId;
+    const isSpotlight = col.nodeId === spotlightNodeId;
+    const isImportant =
+      col.disrupted ||
+      col.depleted ||
+      col.banned ||
+      isWatchHub ||
+      isSpotlight ||
+      col.fillRatio < 0.45;
+
+    // Keep labels surgical: show full stock + TTB on at-risk/watch/disrupted/PT anchor hubs
+    const isRegionalAnchor =
+      col.nodeId === "HUB-MAD" ||
+      col.nodeId === "HUB-LIS" ||
+      col.nodeId === "TERM-SIN" ||
+      col.nodeId === "HUB-BAR" ||
+      col.nodeId === "TERM-BIL";
+
+    if (!isImportant && !isRegionalAnchor) {
+      continue;
+    }
+
+    let ttbHours: number | null = null;
+    if (col.banned) {
+      ttbHours = null;
+    } else if (col.depleted) {
+      ttbHours = 0;
+    } else if (isWatchHub && cascadeMode === "no_action") {
+      ttbHours = Math.max(0, profile.depletionBucketIndex * CASCADE_STEP_HOURS - currentHours);
+    } else if (col.fillRatio < 0.5) {
+      ttbHours = Math.max(6, Math.round(col.fillRatio * 48));
+    }
+
+    const suffix = col.banned
+      ? "BYPASS"
+      : col.depleted
+        ? "CLIFF 0t"
+        : ttbHours !== null
+          ? `${Math.round(col.tonnes)}t · TTB ${ttbHours}h`
+          : `${Math.round(col.tonnes)}t`;
+
+    const color =
+      col.disrupted || col.depleted || (ttbHours !== null && ttbHours <= 12)
+        ? DECK_COLOR_TOKENS.labelCritical!
+        : col.banned || col.fillRatio < 0.44 || isSpotlight
+          ? DECK_COLOR_TOKENS.labelWarn!
+          : DECK_COLOR_TOKENS.labelInk!;
+
+    labels.push({
+      nodeId: col.nodeId,
+      city: col.city,
+      position: [col.position[0], col.position[1] + 0.22],
+      text: `${col.nodeId} · ${suffix}`,
+      color,
+      priority:
+        col.nodeId === disruptedNodeId || col.depleted || isSpotlight
+          ? 3
+          : isWatchHub || col.banned
+            ? 2
+            : 1,
+      timeToBreachHours: ttbHours,
+    });
+  }
+
+  return labels;
+}
+
 /**
  * Pure TypeScript scene preparation (zero WebGL imports) so React components
  * compute geometries cleanly while Deck.gl modules stay strictly client-only.
@@ -953,6 +1363,15 @@ export function prepareDeckScene(
   const osrmRoutes = input.telemetry?.osrm_routes ?? [];
   const marineWeather = input.telemetry?.marine_weather ?? [];
   const bannedNodeIds = input.bannedNodeIds ?? [];
+  const activeSimEvents = input.activeSimEvents ?? [];
+  const effectiveBucket = clampBucketIndex(input.activeBucketIndex ?? 0);
+  const effectiveMode: CascadeCompareMode = input.cascadeMode ?? "no_action";
+  const waveSwellWarnM = input.telemetry?.thresholds?.wave_swell_warn_m ?? 2.52;
+
+  const seaLanesSource: readonly SeaLaneView[] =
+    input.telemetry?.sea_lanes && input.telemetry.sea_lanes.length > 0
+      ? input.telemetry.sea_lanes
+      : FALLBACK_SEA_LANES;
 
   const { tracks, trips, ghostTrails, spatialDiffSummary } =
     buildOsrmTripsAndTracks({
@@ -972,6 +1391,21 @@ export function prepareDeckScene(
     input.contradictions,
     input.streamState,
   );
+  const { seaLaneTracks, seaLaneTrips } = buildSeaLaneConvoys({
+    seaLanes: seaLanesSource,
+    marineWeather,
+    waveSwellWarnM: input.telemetry?.thresholds?.wave_swell_warn_m ?? null,
+    selectedScenarioId: input.selectedScenarioId,
+    activeSimEvents,
+  });
+  const { portQueues, stormCells } = buildPortQueuesAndStormOverlay({
+    marineWeather,
+    waveSwellWarnM,
+    disruptedNodeId: input.disruptedNodeId,
+    selectedScenarioId: input.selectedScenarioId,
+    activeBucketIndex: effectiveBucket,
+    activeSimEvents,
+  });
   const { columns, cliffBeacons } = buildInventoryColumnsAndBeacons({
     telemetry: input.telemetry,
     selectedScenarioId: input.selectedScenarioId,
@@ -982,6 +1416,14 @@ export function prepareDeckScene(
     activeBucketIndex: input.activeBucketIndex,
     cascadeMode: input.cascadeMode,
     bannedNodeIds,
+  });
+  const hubLabels = buildHubInventoryTtbLabels({
+    columns,
+    selectedScenarioId: input.selectedScenarioId,
+    activeBucketIndex: effectiveBucket,
+    cascadeMode: effectiveMode,
+    disruptedNodeId: input.disruptedNodeId,
+    spotlightNodeId: input.spotlightNodeId ?? null,
   });
 
   if (input.previewImpactNodeId) {
@@ -998,6 +1440,20 @@ export function prepareDeckScene(
       });
     }
   }
+  if (input.spotlightNodeId) {
+    const spotNode = NODE_LOOKUP.get(input.spotlightNodeId);
+    if (spotNode) {
+      cliffBeacons.push({
+        nodeId: spotNode.id,
+        city: spotNode.city,
+        position: [spotNode.lon, spotNode.lat],
+        kind: "sim_event",
+        label: `LIVE EVENT · ${spotNode.id}`,
+        radiusMeters: 36000,
+        color: DECK_COLOR_TOKENS.simEventSpotlight!,
+      });
+    }
+  }
   const { dgtPins, dgtPulsePins } = buildDgtPins(
     input.telemetry,
     input.selectedScenarioId,
@@ -1011,6 +1467,11 @@ export function prepareDeckScene(
     spatialDiffSummary,
     trips,
     seaArcs,
+    seaLaneTracks,
+    seaLaneTrips,
+    portQueues,
+    stormCells,
+    hubLabels,
     columns,
     cliffBeacons,
     dgtPins,
