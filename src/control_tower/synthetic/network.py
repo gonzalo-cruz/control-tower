@@ -261,12 +261,19 @@ class IberianNetwork(BaseModel):
 
     @model_validator(mode="after")
     def _validate_topology(self) -> Self:
-        if len(self.terminals) != 5:
-            raise ValueError("Network requires exactly 5 terminals")
-        if len(self.hubs) != 3:
-            raise ValueError("Network requires exactly 3 hubs")
-        if len(self.customers) != 18:
-            raise ValueError("Network requires exactly 18 customers")
+        hub_count = len(self.terminals) + len(self.hubs)
+        if not 18 <= hub_count <= 20:
+            raise ValueError(
+                f"Iberian network requires 18-20 hubs (D22 cap), got {hub_count}"
+            )
+        if len(self.terminals) < 6 or len(self.hubs) < 6:
+            raise ValueError(
+                "Network requires at least 6 terminals and 6 logistics hubs"
+            )
+        if not 35 <= len(self.customers) <= 40:
+            raise ValueError(
+                f"Network requires 35-40 customers, got {len(self.customers)}"
+            )
         if len(self.skus) != 4:
             raise ValueError("Network requires exactly 4 SKUs")
 
@@ -279,8 +286,9 @@ class IberianNetwork(BaseModel):
             tier: sum(1 for c in self.customers if c.tier == tier)
             for tier in ("VIP", "STANDARD", "SPOT")
         }
-        expected_tiers = {"VIP": 5, "STANDARD": 8, "SPOT": 5}
-        if tier_counts != expected_tiers:
+        if tier_counts["VIP"] < 5 or tier_counts["STANDARD"] < 8:
+            raise ValueError(f"Unexpected customer tier mix: {tier_counts}")
+        if tier_counts["SPOT"] < 5:
             raise ValueError(f"Unexpected customer tier mix: {tier_counts}")
 
         sku_ids = [sku.sku_id for sku in self.skus]
@@ -478,6 +486,38 @@ def _build_terminals() -> tuple[Terminal, ...]:
             latitude=43.263,
             longitude=-2.935,
         ),
+        Terminal(
+            node_id="TERM-SIN",
+            name="Refinería de Sines",
+            city="Sines",
+            province="Setúbal",
+            latitude=37.956,
+            longitude=-8.868,
+        ),
+        Terminal(
+            node_id="TERM-POR",
+            name="Terminal de Leixões-Porto",
+            city="Matosinhos",
+            province="Porto",
+            latitude=41.185,
+            longitude=-8.690,
+        ),
+        Terminal(
+            node_id="TERM-ALG",
+            name="Refinería de Algeciras",
+            city="Algeciras",
+            province="Cádiz",
+            latitude=36.140,
+            longitude=-5.453,
+        ),
+        Terminal(
+            node_id="TERM-GIJ",
+            name="Terminal de Gijón",
+            city="Gijón",
+            province="Asturias",
+            latitude=43.535,
+            longitude=-5.661,
+        ),
     )
 
 
@@ -506,6 +546,54 @@ def _build_hubs() -> tuple[Hub, ...]:
             province="Zaragoza",
             latitude=41.648,
             longitude=-0.889,
+        ),
+        Hub(
+            node_id="HUB-BAR",
+            name="Hub Barcelona-Port",
+            city="Barcelona",
+            province="Barcelona",
+            latitude=41.387,
+            longitude=2.170,
+        ),
+        Hub(
+            node_id="HUB-SEV",
+            name="Hub Sevilla-Guadalquivir",
+            city="Sevilla",
+            province="Sevilla",
+            latitude=37.389,
+            longitude=-5.984,
+        ),
+        Hub(
+            node_id="HUB-LIS",
+            name="Hub Lisboa-Odivelas",
+            city="Lisboa",
+            province="Lisboa",
+            latitude=38.722,
+            longitude=-9.139,
+        ),
+        Hub(
+            node_id="HUB-POR",
+            name="Hub Porto-Maia",
+            city="Porto",
+            province="Porto",
+            latitude=41.157,
+            longitude=-8.629,
+        ),
+        Hub(
+            node_id="HUB-VLL",
+            name="Hub Valladolid-Inland",
+            city="Valladolid",
+            province="Valladolid",
+            latitude=41.652,
+            longitude=-4.724,
+        ),
+        Hub(
+            node_id="HUB-BAD",
+            name="Hub Badajoz-Extremadura",
+            city="Badajoz",
+            province="Badajoz",
+            latitude=38.879,
+            longitude=-6.970,
         ),
     )
 
@@ -768,6 +856,273 @@ def _build_customers() -> tuple[Customer, ...]:
             served_sku_ids=("ADD-LUB-40", "SOLV-IND-90"),
             nominal_daily_demand_t=10.0,
         ),
+        # --- v2.1 Iberian expansion: 4 VIP, 9 STANDARD, 6 SPOT (37 customers) ---
+        Customer(
+            node_id="CUST-LUSOPLAST",
+            name="Lusoplast Compounding Lda.",
+            city="Lisboa",
+            province="Lisboa",
+            latitude=38.736,
+            longitude=-9.142,
+            tier="VIP",
+            sla_penalty_eur_per_hour=2800.0,
+            stoppage_cliff_eur=78_000.0,
+            stoppage_threshold_hours=30,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=52.0,
+        ),
+        Customer(
+            node_id="CUST-ATLANTIPOL",
+            name="AtlantiPolímeros S.A.",
+            city="Porto",
+            province="Porto",
+            latitude=41.158,
+            longitude=-8.629,
+            tier="VIP",
+            sla_penalty_eur_per_hour=2200.0,
+            stoppage_cliff_eur=66_000.0,
+            stoppage_threshold_hours=32,
+            served_sku_ids=("HDPE-BLOW-10", "ADD-LUB-40"),
+            nominal_daily_demand_t=46.0,
+        ),
+        Customer(
+            node_id="CUST-BETIPLAST",
+            name="BetiPlast Sur S.L.",
+            city="Sevilla",
+            province="Sevilla",
+            latitude=37.389,
+            longitude=-5.984,
+            tier="VIP",
+            sla_penalty_eur_per_hour=2000.0,
+            stoppage_cliff_eur=60_000.0,
+            stoppage_threshold_hours=28,
+            served_sku_ids=("PP-HOMO-25", "ADD-LUB-40"),
+            nominal_daily_demand_t=44.0,
+        ),
+        Customer(
+            node_id="CUST-MEDIPOL",
+            name="MediPol Ebro S.A.",
+            city="Barcelona",
+            province="Barcelona",
+            latitude=41.403,
+            longitude=2.174,
+            tier="VIP",
+            sla_penalty_eur_per_hour=3000.0,
+            stoppage_cliff_eur=80_000.0,
+            stoppage_threshold_hours=34,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=60.0,
+        ),
+        Customer(
+            node_id="CUST-GALICIA",
+            name="Galicia Polímeros S.L.",
+            city="Vigo",
+            province="Pontevedra",
+            latitude=42.240,
+            longitude=-8.720,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=480.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("PP-HOMO-25", "ADD-LUB-40"),
+            nominal_daily_demand_t=24.0,
+        ),
+        Customer(
+            node_id="CUST-ALENTEJO",
+            name="Alentejo Plastics Lda.",
+            city="Évora",
+            province="Évora",
+            latitude=38.571,
+            longitude=-7.913,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=390.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("HDPE-BLOW-10", "ADD-LUB-40"),
+            nominal_daily_demand_t=22.0,
+        ),
+        Customer(
+            node_id="CUST-VALE",
+            name="Vale do Ave Polímeros Lda.",
+            city="Guimarães",
+            province="Braga",
+            latitude=41.445,
+            longitude=-8.291,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=410.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=26.0,
+        ),
+        Customer(
+            node_id="CUST-ARAGON",
+            name="Aragón Extrusiones S.L.",
+            city="Calatayud",
+            province="Zaragoza",
+            latitude=41.353,
+            longitude=-1.643,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=370.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("PP-HOMO-25", "ADD-LUB-40"),
+            nominal_daily_demand_t=20.0,
+        ),
+        Customer(
+            node_id="CUST-LEVANTE-SUR",
+            name="Levante Sur Envases S.L.",
+            city="Elche",
+            province="Alicante",
+            latitude=38.266,
+            longitude=-0.698,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=430.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=28.0,
+        ),
+        Customer(
+            node_id="CUST-CANTABRIA",
+            name="Cantabria Química S.L.",
+            city="Torrelavega",
+            province="Cantabria",
+            latitude=43.349,
+            longitude=-4.048,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=440.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("ADD-LUB-40", "SOLV-IND-90"),
+            nominal_daily_demand_t=21.0,
+        ),
+        Customer(
+            node_id="CUST-ALGECIRAS",
+            name="Campo de Gibraltar Plásticos S.L.",
+            city="Los Barrios",
+            province="Cádiz",
+            latitude=36.183,
+            longitude=-5.492,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=360.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=25.0,
+        ),
+        Customer(
+            node_id="CUST-DOURENSE",
+            name="Polímeros Miño S.L.",
+            city="Ourense",
+            province="Ourense",
+            latitude=42.335,
+            longitude=-7.864,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=350.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("HDPE-BLOW-10", "ADD-LUB-40"),
+            nominal_daily_demand_t=18.0,
+        ),
+        Customer(
+            node_id="CUST-CASTILLA",
+            name="Castilla Compounding S.L.",
+            city="Burgos",
+            province="Burgos",
+            latitude=42.343,
+            longitude=-3.696,
+            tier="STANDARD",
+            sla_penalty_eur_per_hour=400.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=48,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=27.0,
+        ),
+        Customer(
+            node_id="CUST-ALGARVE",
+            name="Algarve Indústria Lda.",
+            city="Faro",
+            province="Faro",
+            latitude=37.019,
+            longitude=-7.930,
+            tier="SPOT",
+            sla_penalty_eur_per_hour=0.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=72,
+            served_sku_ids=("PP-HOMO-25", "ADD-LUB-40"),
+            nominal_daily_demand_t=11.0,
+        ),
+        Customer(
+            node_id="CUST-MINHO",
+            name="Minho Distribuição Lda.",
+            city="Braga",
+            province="Braga",
+            latitude=41.551,
+            longitude=-8.422,
+            tier="SPOT",
+            sla_penalty_eur_per_hour=0.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=72,
+            served_sku_ids=("ADD-LUB-40", "SOLV-IND-90"),
+            nominal_daily_demand_t=13.0,
+        ),
+        Customer(
+            node_id="CUST-NAVARRA-SUR",
+            name="Tudela Embalajes S.L.",
+            city="Tudela",
+            province="Navarra",
+            latitude=42.064,
+            longitude=-1.606,
+            tier="SPOT",
+            sla_penalty_eur_per_hour=0.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=72,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=15.0,
+        ),
+        Customer(
+            node_id="CUST-SORIA",
+            name="Soria Polímeros S.L.",
+            city="Soria",
+            province="Soria",
+            latitude=41.766,
+            longitude=-2.468,
+            tier="SPOT",
+            sla_penalty_eur_per_hour=0.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=72,
+            served_sku_ids=("ADD-LUB-40", "SOLV-IND-90"),
+            nominal_daily_demand_t=9.0,
+        ),
+        Customer(
+            node_id="CUST-ALMERIA",
+            name="Almería Plásticos S.L.",
+            city="Almería",
+            province="Almería",
+            latitude=36.838,
+            longitude=-2.468,
+            tier="SPOT",
+            sla_penalty_eur_per_hour=0.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=72,
+            served_sku_ids=("SOLV-IND-90", "ADD-LUB-40"),
+            nominal_daily_demand_t=12.0,
+        ),
+        Customer(
+            node_id="CUST-SALAMANCA",
+            name="Salamanca Reciclajes S.L.",
+            city="Salamanca",
+            province="Salamanca",
+            latitude=40.970,
+            longitude=-5.664,
+            tier="SPOT",
+            sla_penalty_eur_per_hour=0.0,
+            stoppage_cliff_eur=0.0,
+            stoppage_threshold_hours=72,
+            served_sku_ids=("PP-HOMO-25", "HDPE-BLOW-10"),
+            nominal_daily_demand_t=14.0,
+        ),
     )
 
 
@@ -998,6 +1353,100 @@ def _build_edges() -> tuple[NetworkEdge, ...]:
     add("HUB-VAL", "CUST-RECICLADOS", "TRUCK", 185.0, 2.1, 60.0, "A-7/A-31")
     add("HUB-MAD", "CUST-RECICLADOS", "TRUCK", 255.0, 2.8, 50.0, "A-3/A-31")
     add("HUB-MAD", "CUST-EXTREMENA", "TRUCK", 300.0, 3.3, 50.0, "A-5")
+
+    # --- v2.1 Iberian expansion: PT + key Spanish ports/refineries ---------
+    # Sines / Porto Atlantic terminals feed Portuguese and Spanish hubs.
+    add("TERM-SIN", "HUB-LIS", "TRUCK", 160.0, 2.0, 780.0, "A-2/IC1")
+    add("TERM-SIN", "HUB-LIS", "RAIL", 175.0, 3.8, 1000.0, "FF.CC. Sines-Lisboa")
+    add("TERM-SIN", "HUB-LIS", "SEA", 180.0, 10.0, 1400.0, "Cabotaje Atlántico Sur")
+    add("TERM-SIN", "HUB-SEV", "TRUCK", 300.0, 3.4, 650.0, "A-2/A-49")
+    add("TERM-SIN", "HUB-SEV", "SEA", 340.0, 20.0, 1200.0, "Cabotaje Golfo de Cádiz")
+    add("TERM-SIN", "HUB-BAD", "TRUCK", 230.0, 2.6, 620.0, "A-6")
+    add("TERM-SIN", "HUB-BAD", "RAIL", 245.0, 4.8, 800.0, "FF.CC. Sines-Badajoz")
+    add("TERM-POR", "HUB-LIS", "TRUCK", 315.0, 3.4, 700.0, "A-1")
+    add("TERM-POR", "HUB-POR", "TRUCK", 12.0, 0.3, 750.0, "A-28/IC1")
+    add("TERM-POR", "HUB-POR", "SEA", 30.0, 2.0, 1200.0, "Puerto de Leixões")
+    add("TERM-ALG", "HUB-SEV", "TRUCK", 190.0, 2.1, 760.0, "A-381/AP-4")
+    add("TERM-ALG", "HUB-SEV", "SEA", 230.0, 12.0, 1300.0, "Estrecho de Gibraltar")
+    add("TERM-ALG", "HUB-BAD", "TRUCK", 330.0, 3.7, 600.0, "A-381/A-66")
+    add("TERM-ALG", "HUB-MAD", "TRUCK", 560.0, 6.2, 580.0, "A-4")
+    add("TERM-ALG", "HUB-VAL", "SEA", 640.0, 30.0, 1200.0, "Cabotaje Mediterráneo Sur")
+    add("TERM-GIJ", "HUB-VLL", "TRUCK", 280.0, 3.1, 700.0, "A-66/AP-66")
+    add(
+        "TERM-GIJ",
+        "HUB-POR",
+        "SEA",
+        430.0,
+        24.0,
+        1100.0,
+        "Cabotaje Cantábrico-Atlántico",
+    )
+    add("TERM-TAR", "HUB-BAR", "TRUCK", 110.0, 1.2, 820.0, "AP-7")
+    add("TERM-TAR", "HUB-BAR", "RAIL", 120.0, 2.6, 1050.0, "FF.CC. Mediterráneo")
+    add("TERM-TAR", "HUB-BAR", "SEA", 200.0, 10.0, 1500.0, "Cabotaje Mediterráneo")
+    add("TERM-CAR", "HUB-BAR", "SEA", 520.0, 26.0, 1300.0, "Cabotaje Mediterráneo")
+    add("TERM-HUE", "HUB-SEV", "TRUCK", 95.0, 1.1, 780.0, "A-49")
+    add("TERM-HUE", "HUB-SEV", "RAIL", 100.0, 2.4, 1000.0, "FF.CC. Huelva-Sevilla")
+    add("TERM-PUE", "HUB-VLL", "TRUCK", 380.0, 4.1, 680.0, "A-41/A-62")
+    add("TERM-PUE", "HUB-VLL", "RAIL", 400.0, 6.8, 900.0, "FF.CC. La Mancha-Castilla")
+    add("TERM-PUE", "HUB-BAD", "TRUCK", 260.0, 2.9, 620.0, "A-43/A-5")
+    add("TERM-BIL", "HUB-VLL", "TRUCK", 280.0, 3.0, 740.0, "AP-68/A-62")
+
+    # New hub <-> hub balancing lanes (bidirectional, compact spanning backbone).
+    add_both("HUB-ZAR", "HUB-BAR", "TRUCK", 300.0, 3.2, 840.0, "AP-2/AP-7")
+    add_both(
+        "HUB-ZAR", "HUB-BAR", "RAIL", 310.0, 5.6, 1080.0, "FF.CC. Zaragoza-Barcelona"
+    )
+    add_both("HUB-MAD", "HUB-VLL", "TRUCK", 210.0, 2.3, 900.0, "A-6/A-62")
+    add_both(
+        "HUB-MAD", "HUB-VLL", "RAIL", 220.0, 4.2, 1150.0, "FF.CC. Madrid-Valladolid"
+    )
+    add_both("HUB-VLL", "HUB-POR", "TRUCK", 420.0, 4.5, 620.0, "A-62/A-1")
+    add_both("HUB-MAD", "HUB-BAD", "TRUCK", 400.0, 4.3, 760.0, "A-5/A-6")
+    add_both("HUB-BAD", "HUB-SEV", "TRUCK", 220.0, 2.4, 800.0, "A-66/SE-30")
+    add_both("HUB-SEV", "HUB-LIS", "TRUCK", 460.0, 4.9, 680.0, "A-49/A-2")
+    add_both("HUB-LIS", "HUB-POR", "TRUCK", 315.0, 3.4, 780.0, "A-1")
+
+    # Coastal SEA cabotage lanes (cached offshore GeoJSON).
+    add("TERM-SIN", "TERM-HUE", "SEA", 270.0, 14.0, 1400.0, "Cabotaje Golfo de Cádiz")
+    add("TERM-POR", "TERM-BIL", "SEA", 550.0, 28.0, 1200.0, "Cabotaje Cantábrico")
+    add("TERM-SIN", "TERM-ALG", "SEA", 220.0, 12.0, 1300.0, "Cabotaje Golfo de Cádiz")
+    add("TERM-GIJ", "TERM-BIL", "SEA", 240.0, 14.0, 1400.0, "Cabotaje Cantábrico")
+
+    # --- Hub -> new v2.1 customers ----------------------------------------
+    add("HUB-LIS", "CUST-LUSOPLAST", "TRUCK", 28.0, 0.4, 160.0, "A-2/IC19")
+    add("HUB-POR", "CUST-LUSOPLAST", "TRUCK", 315.0, 3.4, 110.0, "A-1")
+    add("HUB-POR", "CUST-ATLANTIPOL", "TRUCK", 22.0, 0.35, 150.0, "A-28/IC1")
+    add("HUB-VLL", "CUST-ATLANTIPOL", "TRUCK", 420.0, 4.5, 100.0, "A-62/A-1")
+    add("HUB-SEV", "CUST-BETIPLAST", "TRUCK", 18.0, 0.3, 170.0, "A-4/SE-30")
+    add("HUB-BAD", "CUST-BETIPLAST", "TRUCK", 220.0, 2.4, 110.0, "A-66/SE-30")
+    add("HUB-BAR", "CUST-MEDIPOL", "TRUCK", 12.0, 0.25, 180.0, "C-31/B-10")
+    add(
+        "HUB-ZAR",
+        "CUST-MEDIPOL",
+        "RAIL",
+        310.0,
+        5.6,
+        110.0,
+        "FF.CC. Zaragoza-Barcelona",
+    )
+
+    add("HUB-POR", "CUST-GALICIA", "TRUCK", 170.0, 1.9, 90.0, "AP-9/A-55")
+    add("HUB-LIS", "CUST-ALENTEJO", "TRUCK", 140.0, 1.6, 85.0, "A-2/IP2")
+    add("HUB-POR", "CUST-VALE", "TRUCK", 55.0, 0.7, 95.0, "A-3/A-11")
+    add("HUB-ZAR", "CUST-ARAGON", "TRUCK", 85.0, 1.0, 90.0, "A-2")
+    add("HUB-VAL", "CUST-LEVANTE-SUR", "TRUCK", 175.0, 1.9, 100.0, "AP-7/A-7")
+    add("HUB-VLL", "CUST-CANTABRIA", "TRUCK", 230.0, 2.5, 90.0, "A-67/A-8")
+    add("HUB-SEV", "CUST-ALGECIRAS", "TRUCK", 160.0, 1.8, 90.0, "AP-4/A-381")
+    add("HUB-POR", "CUST-DOURENSE", "TRUCK", 185.0, 2.0, 85.0, "A-3/A-52")
+    add("HUB-VLL", "CUST-CASTILLA", "TRUCK", 130.0, 1.5, 95.0, "A-62/A-1")
+
+    add("HUB-LIS", "CUST-ALGARVE", "TRUCK", 280.0, 3.0, 70.0, "A-2/A-22")
+    add("HUB-POR", "CUST-MINHO", "TRUCK", 55.0, 0.7, 70.0, "A-3")
+    add("HUB-ZAR", "CUST-NAVARRA-SUR", "TRUCK", 85.0, 1.0, 75.0, "AP-68/AP-15")
+    add("HUB-ZAR", "CUST-SORIA", "TRUCK", 160.0, 1.8, 70.0, "A-2/N-122")
+    add("HUB-VAL", "CUST-ALMERIA", "TRUCK", 430.0, 4.7, 70.0, "AP-7/A-7")
+    add("HUB-VLL", "CUST-SALAMANCA", "TRUCK", 115.0, 1.3, 75.0, "A-62/A-50")
 
     return tuple(edges)
 

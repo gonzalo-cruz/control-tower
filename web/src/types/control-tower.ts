@@ -319,6 +319,16 @@ export interface OsrmRouteView {
   coordinates: [number, number][];
 }
 
+export interface SeaLaneView {
+  edge_id: string;
+  source_node_id: string;
+  target_node_id: string;
+  corridor: string;
+  basin: string;
+  version: string;
+  coordinates: [number, number][];
+}
+
 export interface NodeWeatherView {
   node_id: string;
   wave_height_m: number | null;
@@ -359,6 +369,7 @@ export interface GeospatialTelemetryProvenance {
   osrm_sha256: string;
   open_meteo_sha256: string;
   dgt_sha256: string;
+  sea_lanes_sha256: string;
 }
 
 export interface GeospatialThresholds {
@@ -369,6 +380,7 @@ export interface GeospatialThresholds {
 
 export interface NetworkTelemetryResponse {
   osrm_routes: OsrmRouteView[];
+  sea_lanes: SeaLaneView[];
   marine_weather: NodeWeatherView[];
   dgt_incidents: DgtIncidentPinView[];
   dgt_total_count: number;

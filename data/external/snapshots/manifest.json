@@ -1,29 +1,29 @@
 {
   "snapshots": {
     "miteco_fuel_prices.json": {
-      "bytes": 3205940,
+      "bytes": 5589982,
       "feed": "miteco_fuel_prices",
       "fetched_at": "2026-12-19T10:20:16.220655Z",
       "filename": "miteco_fuel_prices.json",
-      "sha256": "fdef00f985fbb6e4e56fb212b193f20a8ab208dff7382e91b880afbb65c31f78",
+      "sha256": "daca4eacd544ed3ab48878b901423f60f84bb7577446f7c7c925e0cd9c933bb8",
       "source_date": "2026-12-15",
       "source_url": "https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/PreciosCarburantes/EstacionesTerrestresHist/15-12-2026"
     },
     "open_meteo_weather.json": {
-      "bytes": 39492,
+      "bytes": 88259,
       "feed": "open_meteo_weather",
       "fetched_at": "2026-12-19T10:08:59.870528Z",
       "filename": "open_meteo_weather.json",
-      "sha256": "0ee125d0536bb1b7db033c3bdb872c0a22498c82022ddec1b7aea2051a79793c",
+      "sha256": "97c3aec40bf2042d6ee43459e028690728f2b6833319e4e9768f5bdf3c021158",
       "source_date": null,
       "source_url": "https://api.open-meteo.com/v1/forecast + https://marine-api.open-meteo.com/v1/marine"
     },
     "osrm_routes.json": {
-      "bytes": 24171,
+      "bytes": 62757,
       "feed": "osrm_routes",
       "fetched_at": "2026-12-19T10:09:03.579569Z",
       "filename": "osrm_routes.json",
-      "sha256": "49eb52f89db4e2e7564a711e035847d3c32fd14d9637cf11e3992f01af655ff0",
+      "sha256": "6c0846ee49cc6c5a86f0d94ae6d0f0c1c87e68bde19b3ff4f689f8dc6f10222b",
       "source_date": null,
       "source_url": "https://router.project-osrm.org/route/v1/driving"
     },
@@ -35,6 +35,15 @@
       "sha256": "dcc0a5687318a6bc1f216e50b590433db051a8356d5049c59645fde0ea12e69e",
       "source_date": "2026-12-17",
       "source_url": "https://apidatos.ree.es/es/datos/generacion/no-renovables-detalle-emisiones-CO2 + https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-real"
+    },
+    "sea_lanes.geojson": {
+      "bytes": 15758,
+      "feed": "sea_lanes",
+      "fetched_at": "2026-12-22T00:00:00Z",
+      "filename": "sea_lanes.geojson",
+      "sha256": "9db6e7a364513026bd3ac5f469f2e33d5b9d8a5492458bd154e348ae4cdf9500",
+      "source_date": "2026-12-22",
+      "source_url": "https://marine-api.open-meteo.com/v1/marine (cached offshore sea-lane GeoJSON)"
     }
   },
   "version": 1

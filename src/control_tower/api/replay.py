@@ -189,6 +189,9 @@ class ReplayBranch:
     parent_checkpoint_id: str | None
     state: dict[str, Any]
     pending_payload: dict[str, Any] | None = None
+    warm_start: SolutionPlan | None = None
+    warm_starts: tuple[SolutionPlan, ...] = ()
+    warm_cache_ready: bool = False
 
 
 @dataclass(slots=True)
@@ -599,7 +602,11 @@ def _warm_start_from_state(state: Mapping[str, Any]) -> SolutionPlan | None:
     return None
 
 
-def _warm_starts_from_state(state: Mapping[str, Any]) -> tuple[SolutionPlan, ...]:
+def _warm_starts_from_state(
+    state: Mapping[str, Any],
+    *,
+    fallback: SolutionPlan | None = None,
+) -> tuple[SolutionPlan, ...]:
     """Extract recorded parent frontier plans keyed by their objective weights."""
     plans: list[SolutionPlan] = []
     seen_ids: set[str] = set()
@@ -618,10 +625,25 @@ def _warm_starts_from_state(state: Mapping[str, Any]) -> tuple[SolutionPlan, ...
                 if plan.plan_id not in seen_ids:
                     plans.append(plan)
                     seen_ids.add(plan.plan_id)
-    fallback = _warm_start_from_state(state)
-    if fallback is not None and fallback.plan_id not in seen_ids:
-        plans.append(fallback)
+    resolved_fallback = (
+        fallback if fallback is not None else _warm_start_from_state(state)
+    )
+    if resolved_fallback is not None and resolved_fallback.plan_id not in seen_ids:
+        plans.append(resolved_fallback)
     return tuple(plans)
+
+
+def _branch_warm_plans(
+    branch: ReplayBranch,
+) -> tuple[SolutionPlan | None, tuple[SolutionPlan, ...]]:
+    """Return cached validated warm-start plans for a branch (parse once)."""
+    if not branch.warm_cache_ready:
+        warm_start = _warm_start_from_state(branch.state)
+        warm_starts = _warm_starts_from_state(branch.state, fallback=warm_start)
+        branch.warm_start = warm_start
+        branch.warm_starts = warm_starts
+        branch.warm_cache_ready = True
+    return branch.warm_start, branch.warm_starts
 
 
 def _select_primary_plan(frontier: ParetoFrontierResult) -> SolutionPlan | None:
@@ -875,7 +897,9 @@ def _upstream_anchor_from_state(
     runtime: ApiRuntime,
     incident_id: str,
 ) -> dict[str, Any]:
-    anchor = copy.deepcopy(dict(state))
+    # Upstream slices are treated as immutable after rehydration, so a
+    # shallow dict copy avoids recursively duplicating ~100 KB of JSON per run.
+    anchor = dict(state)
     for key in DOWNSTREAM_FORK_RESET_KEYS:
         anchor.pop(key, None)
     anchor.pop("available_unlocks", None)
@@ -900,12 +924,17 @@ def _upstream_anchor_from_state(
     return anchor
 
 
+def _clone_record_payload(value: Any) -> Any:
+    """Clone JSON-serializable trace payloads faster than recursive deepcopy."""
+    return json.loads(json.dumps(value, ensure_ascii=False))
+
+
 def _apply_recorded_events_to_state(
     state: dict[str, Any],
     trace: ReplayTrace,
 ) -> None:
     """Reconstruct downstream state slices from recorded SSE event payloads."""
-    plan_by_id: dict[str, dict[str, Any]] = {}
+    plan_by_id: dict[str, Any] = {}
 
     def _remember_plans(frontier: Any) -> None:
         if not isinstance(frontier, Mapping):
@@ -915,35 +944,42 @@ def _apply_recorded_events_to_state(
             return
         for plan in plans:
             if isinstance(plan, Mapping) and plan.get("plan_id"):
-                plan_by_id[str(plan["plan_id"])] = dict(plan)
+                plan_by_id[str(plan["plan_id"])] = plan
 
     for record in trace.events:
         data = record.data
         if record.event == "pareto_ready":
             frontier = data.get("pareto_frontier")
             if isinstance(frontier, Mapping):
-                state["pareto_frontier"] = copy.deepcopy(dict(frontier))
-                _remember_plans(frontier)
+                frontier_copy = _clone_record_payload(dict(frontier))
+                state["pareto_frontier"] = frontier_copy
+                _remember_plans(frontier_copy)
             if data.get("sensitivity_report") is not None:
-                state["sensitivity_report"] = copy.deepcopy(
+                state["sensitivity_report"] = _clone_record_payload(
                     data.get("sensitivity_report")
                 )
             selected_id = data.get("selected_plan_id")
             selected = plan_by_id.get(str(selected_id)) if selected_id else None
-            state["selected_plan"] = copy.deepcopy(selected)
-            state["baseline_plan"] = copy.deepcopy(selected)
-            state["plan"] = copy.deepcopy(selected)
+            selected_copy = (
+                _clone_record_payload(dict(selected))
+                if isinstance(selected, Mapping)
+                else None
+            )
+            state["selected_plan"] = selected_copy
+            state["baseline_plan"] = selected_copy
+            state["plan"] = selected_copy
         elif record.event == "unlock_moves_ready":
-            moves = data.get("unlock_moves") or []
-            state["unlock_moves"] = copy.deepcopy(moves)
+            moves = _clone_record_payload(data.get("unlock_moves") or [])
+            state["unlock_moves"] = moves
             if "available_unlocks" not in state:
-                state["available_unlocks"] = copy.deepcopy(moves)
+                state["available_unlocks"] = moves
         elif record.event == "interrupt_waiting":
             payload = data.get("payload")
             if not isinstance(payload, Mapping):
                 continue
             payload_map = cast(Mapping[str, Any], payload)
-            state["hitl_payload"] = copy.deepcopy(dict(payload_map))
+            payload_copy = _clone_record_payload(dict(payload_map))
+            state["hitl_payload"] = payload_copy
             for key in (
                 "pareto_frontier",
                 "selected_plan",
@@ -954,26 +990,24 @@ def _apply_recorded_events_to_state(
                 "dry_run_diff",
                 "telemetry_proofs",
             ):
-                value = payload_map.get(key)
+                value = payload_copy.get(key)
                 if value is not None:
-                    state[key] = copy.deepcopy(value)
-            frontier = payload_map.get("pareto_frontier")
+                    state[key] = value
+            frontier = payload_copy.get("pareto_frontier")
             _remember_plans(frontier)
-            selected = payload_map.get("selected_plan")
+            selected = payload_copy.get("selected_plan")
             if isinstance(selected, Mapping):
-                state["selected_plan"] = copy.deepcopy(dict(selected))
-                state["baseline_plan"] = copy.deepcopy(dict(selected))
-                state["plan"] = copy.deepcopy(dict(selected))
+                state["selected_plan"] = selected
+                state["baseline_plan"] = selected
+                state["plan"] = selected
             if state.get("unlock_moves") is not None:
-                state.setdefault(
-                    "available_unlocks", copy.deepcopy(state["unlock_moves"])
-                )
+                state.setdefault("available_unlocks", state["unlock_moves"])
         elif record.event == "erp_committed":
             receipt = data.get("receipt")
             if isinstance(receipt, Mapping):
-                state["erp_execution"] = copy.deepcopy(dict(receipt))
+                state["erp_execution"] = _clone_record_payload(dict(receipt))
     if state.get("unlock_moves") is not None and "available_unlocks" not in state:
-        state["available_unlocks"] = copy.deepcopy(state["unlock_moves"])
+        state["available_unlocks"] = state["unlock_moves"]
 
 
 def _rehydrate_baseline_state(
@@ -1146,12 +1180,9 @@ class ReplayEngine:
 
     @staticmethod
     def _solver_key(problem: SolverProblem) -> str:
-        canonical = json.dumps(
-            problem.model_dump(mode="json"),
-            ensure_ascii=True,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+        # Pydantic's Rust serializer keeps field order deterministic and is an
+        # order of magnitude faster than json.dumps(sort_keys=True) on fork keys.
+        canonical = problem.model_dump_json()
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def _acquire_compute(self, *, interactive: bool) -> None:
@@ -1414,6 +1445,7 @@ class ReplayEngine:
             state=state,
             pending_payload=pending_payload,
         )
+        _branch_warm_plans(branch)
         session = ReplaySession(
             incident_id=incident_id,
             scenario_code=trace.meta.scenario_code,
@@ -1636,7 +1668,10 @@ class ReplayEngine:
         branch_id: str,
         request: TimeTravelRequest,
     ) -> dict[str, Any]:
-        state = copy.deepcopy(session.anchor_state)
+        # Anchor slices are copy-on-write: every fork mutation below replaces
+        # top-level keys, so a shallow copy keeps isolation without paying a
+        # multi-millisecond recursive deepcopy inside the 300 ms SLA.
+        state = dict(session.anchor_state)
         for key in DOWNSTREAM_FORK_RESET_KEYS:
             state[key] = [] if key in _LIST_RESET_KEYS else None
         merged_unlocks: list[dict[str, Any]] = []
@@ -1808,8 +1843,7 @@ class ReplayEngine:
         effective_problem = _merge_problem_with_branch_inputs(
             base_problem, parsed_constraints, selected_waivers
         )
-        warm_start = _warm_start_from_state(parent_branch.state)
-        warm_starts = _warm_starts_from_state(parent_branch.state)
+        warm_start, warm_starts = _branch_warm_plans(parent_branch)
         frontier, sensitivity, selected = runtime.replay.solve_problem(
             effective_problem,
             warm_start=warm_start,

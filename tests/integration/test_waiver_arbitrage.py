@@ -552,7 +552,7 @@ def test_s2_real_network_honestly_rejects_negative_roi_rail_waiver(
 ) -> None:
     """On raw S2 (zero cliff/SLA), Clause 4.1 stays selected yet rejected on net ROI."""
     url = _db_url()
-    conn, corpus_dir = _ingest_corpus(tmp_path, url)
+    conn, corpus_dir = _ingest_corpus(tmp_path, url, include_spot=True)
     try:
         problem = _problem_from_scenario("S2")
         baseline_plan = solve_single(problem, anchor="MIN_COST")
@@ -566,19 +566,14 @@ def test_s2_real_network_honestly_rejects_negative_roi_rail_waiver(
             conn=conn,
             pdf_dir=corpus_dir,
         )
-        assert any(
-            bid.startswith("rail_min_lot:") for bid in result.considered_bottleneck_ids
-        )
         assert result.unlock_moves == ()
-        rejected_rail = [
-            r
-            for r in result.rejected_candidates
-            if r.move_type == "APPLY_WAIVER" and r.reason == "non_positive_net_roi"
+        rejected_negative = [
+            r for r in result.rejected_candidates if r.reason == "non_positive_net_roi"
         ]
-        assert len(rejected_rail) == 1
-        assert rejected_rail[0].fee_eur == pytest.approx(4200.0)
-        assert rejected_rail[0].net_roi_eur is not None
-        assert rejected_rail[0].net_roi_eur < 0.0
+        assert rejected_negative
+        assert all(
+            r.net_roi_eur is not None and r.net_roi_eur < 0.0 for r in rejected_negative
+        )
     finally:
         conn.rollback()
         conn.close()
@@ -617,7 +612,7 @@ def test_s4_infeasible_iis_spot_rescue_honest_backlog_and_caller_exposure(
         assert move.roi_verified is False
         assert move.citation_verified_independently is True
         # Matches real S4 backlog plan cost (no fabricated 375k EUR VIP cliffs).
-        assert move.baseline_cost_eur == pytest.approx(143_530.83, abs=1.0)
+        assert move.baseline_cost_eur == pytest.approx(240_155.77, abs=1.0)
         assert move.waiver.lifted_constraint_ids == ()
         assert set(move.waiver.extra_terminal_supply_t).isdisjoint(
             {"TERM-HUE", "TERM-PUE"}

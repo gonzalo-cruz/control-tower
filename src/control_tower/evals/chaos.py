@@ -478,7 +478,15 @@ def _scenario_ch01(ctx: _ChaosContext) -> _ScenarioOutcome:
 
     manifest = load_manifest(ctx.snapshot_dir)
     expected_hashes = {
-        entry.feed: entry.sha256 for entry in manifest.snapshots.values()
+        entry.feed: entry.sha256
+        for entry in manifest.snapshots.values()
+        if entry.feed
+        in {
+            "miteco_fuel_prices",
+            "open_meteo_weather",
+            "osrm_routes",
+            "ree_redata_grid",
+        }
     }
     _raw_xml, dgt_manifest = load_raw_snapshot(ctx.snapshot_dir)
     expected_hashes[dgt_manifest.feed] = dgt_manifest.sha256
@@ -826,16 +834,16 @@ def _scenario_ch03(ctx: _ChaosContext) -> _ScenarioOutcome:
     )
     counts = silver["counts"]
     _require(
-        counts["orders"] == 432,
-        f"Expected 432 promoted Silver orders, got {counts['orders']}",
+        counts["orders"] == 888,
+        f"Expected 888 promoted Silver orders, got {counts['orders']}",
     )
     _require(
-        counts["inventory"] == 29,
-        f"Expected 29 promoted Silver inventory rows, got {counts['inventory']}",
+        counts["inventory"] == 64,
+        f"Expected 64 promoted Silver inventory rows, got {counts['inventory']}",
     )
     _require(
-        counts["shipments"] == 864,
-        f"Expected 864 promoted Silver shipments, got {counts['shipments']}",
+        counts["shipments"] == 1776,
+        f"Expected 1776 promoted Silver shipments, got {counts['shipments']}",
     )
     _require(
         silver["promoted_telemetry"] == counts["telemetry_events"]

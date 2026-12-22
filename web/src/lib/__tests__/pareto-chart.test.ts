@@ -304,6 +304,7 @@ test("selecting distinct Pareto points from S1 updates Deck.gl 2.5D map flows li
 
   const telemetry = {
     osrm_routes: syntheticRoutes,
+    sea_lanes: [],
     marine_weather: [],
     dgt_incidents: [],
     dgt_total_count: 0,
@@ -314,6 +315,7 @@ test("selecting distinct Pareto points from S1 updates Deck.gl 2.5D map flows li
       osrm_sha256: "a".repeat(64),
       open_meteo_sha256: "b".repeat(64),
       dgt_sha256: "c".repeat(64),
+      sea_lanes_sha256: "d".repeat(64),
     },
   };
 

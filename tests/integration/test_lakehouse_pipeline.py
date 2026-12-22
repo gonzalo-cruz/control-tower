@@ -46,11 +46,11 @@ def test_seed_erp_postgres_is_idempotent_and_matches_generator() -> None:
         first = seed_erp_postgres(dataset=dataset, connection=conn)
         second = seed_erp_postgres(dataset=dataset, connection=conn)
         assert first.applied_migrations == second.applied_migrations == ()
-        assert first.customers == len(dataset.erp_baseline.customers) == 18
-        assert first.orders == len(dataset.erp_baseline.orders) == 432
-        assert first.shipments == len(dataset.erp_baseline.shipments) == 864
-        assert first.allocations == len(dataset.erp_baseline.allocations) == 864
-        assert first.inventory == len(dataset.erp_baseline.inventory) == 31
+        assert first.customers == len(dataset.erp_baseline.customers) == 37
+        assert first.orders == len(dataset.erp_baseline.orders) == 888
+        assert first.shipments == len(dataset.erp_baseline.shipments) == 1776
+        assert first.allocations == len(dataset.erp_baseline.allocations) == 1776
+        assert first.inventory == len(dataset.erp_baseline.inventory) == 66
 
         counts: dict[str, int] = {}
         for table in ("customers", "orders", "shipments", "allocations", "inventory"):
@@ -63,11 +63,11 @@ def test_seed_erp_postgres_is_idempotent_and_matches_generator() -> None:
             "FROM erp.customers WHERE customer_id = 'CUST-IBERPLAST'"
         ).fetchone()
         assert counts == {
-            "customers": 18,
-            "orders": 432,
-            "shipments": 864,
-            "allocations": 864,
-            "inventory": 31,
+            "customers": 37,
+            "orders": 888,
+            "shipments": 1776,
+            "allocations": 1776,
+            "inventory": 66,
         }
         assert vip == ("VIP", Decimal("1200.00"), Decimal("0.00"), 36)
     finally:
@@ -105,20 +105,20 @@ def test_snapshot_pipeline_e2e_under_15s(tmp_path: Path) -> None:
     v1 = read_bronze_version(bronze_dir, 1)
     v2 = read_bronze_version(bronze_dir, 2)
     assert v0["external_dgt_incidents_raw"].num_rows == 0
-    assert v1["external_fuel_prices_raw"].num_rows == 8
-    assert v1["external_weather_raw"].num_rows == 8
-    assert v1["external_osrm_routes_raw"].num_rows == 17
+    assert v1["external_fuel_prices_raw"].num_rows == 14
+    assert v1["external_weather_raw"].num_rows == 18
+    assert v1["external_osrm_routes_raw"].num_rows == 45
     assert v1["external_dgt_incidents_raw"].num_rows == 793
     assert v1["external_grid_carbon_raw"].num_rows == 72
     assert v2["external_dgt_incidents_raw"].num_rows == 795
-    assert read_table_version(bronze_dir / "erp_orders_raw", version=2).num_rows == 434
+    assert read_table_version(bronze_dir / "erp_orders_raw", version=2).num_rows == 890
 
     transitions = {
         (item.from_version, item.to_version): item
         for item in report.health.delta.transitions
     }
     v0_v1 = transitions[(0, 1)]
-    assert v0_v1.added_rows_total == 8 + 8 + 17 + 793 + 72
+    assert v0_v1.added_rows_total == 14 + 18 + 45 + 793 + 72
     assert set(v0_v1.changed_tables) == {
         "external_fuel_prices_raw",
         "external_weather_raw",
@@ -177,7 +177,12 @@ def test_snapshot_pipeline_e2e_under_15s(tmp_path: Path) -> None:
     assert quarantine.coverage_pct == 100.0
     assert quarantine.phantom_shortfall_tonnes == 450.0
     assert quarantine.corrupt_negative_stock_value_t == -450.0
-    assert quarantine.clean_inventory_quantity_t == pytest.approx(114.247)
+    clean_pue_add = next(
+        float(row["quantity_t"])
+        for row in v1["erp_inventory_raw"].to_pylist()
+        if row["node_id"] == "TERM-PUE" and row["sku_id"] == "PP-HOMO-25"
+    )
+    assert quarantine.clean_inventory_quantity_t == pytest.approx(clean_pue_add)
     assert quarantine.prevented_misallocation_eur == 184_200.0
     assert quarantine.would_trigger_phantom_infeasible
     assert quarantine.extra_quarantine_records >= 365
@@ -188,9 +193,11 @@ def test_snapshot_pipeline_e2e_under_15s(tmp_path: Path) -> None:
     warehouse_path = tmp_path / "control_tower.duckdb"
     con = duckdb.connect(str(warehouse_path), read_only=True)
     try:
-        assert con.execute("select count(*) from silver.orders").fetchone() == (432,)
-        assert con.execute("select count(*) from silver.inventory").fetchone() == (29,)
-        assert con.execute("select count(*) from silver.shipments").fetchone() == (864,)
+        assert con.execute("select count(*) from silver.orders").fetchone() == (888,)
+        assert con.execute("select count(*) from silver.inventory").fetchone() == (64,)
+        assert con.execute("select count(*) from silver.shipments").fetchone() == (
+            1776,
+        )
         assert con.execute("select count(*) from silver.grid_carbon").fetchone() == (
             72,
         )
@@ -198,7 +205,7 @@ def test_snapshot_pipeline_e2e_under_15s(tmp_path: Path) -> None:
             423,
         )
         assert con.execute("select count(*) from gold.network_edges").fetchone() == (
-            67,
+            139,
         )
         rules = {
             (row[0], row[1])

@@ -50,6 +50,7 @@ function makeTelemetry(): NetworkTelemetryResponse {
         coordinates: [[-3.561, 40.423]],
       },
     ],
+    sea_lanes: [],
     marine_weather: [
       {
         node_id: "TERM-CAR",
@@ -152,6 +153,7 @@ function makeTelemetry(): NetworkTelemetryResponse {
       osrm_sha256: SHA,
       open_meteo_sha256: SHA,
       dgt_sha256: SHA,
+      sea_lanes_sha256: SHA,
     },
   };
 }

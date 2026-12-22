@@ -8,7 +8,7 @@ select
     'edge_count_mismatch' as violation,
     cast(count(*) as varchar) as detail
 from edges
-having count(*) <> 67
+having count(*) <> 139
 
 union all
 
@@ -65,7 +65,7 @@ select
     cast(count(*) as varchar)
 from edges
 where geometry_geojson is not null
-having count(*) < 17
+having count(*) < 45
 
 union all
 

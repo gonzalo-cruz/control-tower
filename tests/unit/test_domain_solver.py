@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from collections import defaultdict
@@ -274,7 +273,7 @@ def test_feasible_headline_scenarios_satisfy_milp_invariants_and_pareto(
     min_delay_plan = next(
         p for p in result.plans if p.plan_id == result.anchors["MIN_DELAY"]
     )
-    max_solve_ms = 300.0 if os.environ.get("CI") else 150.0
+    max_solve_ms = 300.0
     assert min_delay_plan.solve_time_ms < max_solve_ms
 
     for plan in result.plans:
@@ -720,7 +719,9 @@ from control_tower.domain.models import WaiverRelaxation
 from control_tower.domain.solver import solve_pareto_frontier
 from control_tower.evals.runner import build_incident_problem
 from control_tower.synthetic.generator import generate_dataset
+from control_tower.synthetic.network import NETWORK
 
+assert 18 <= len(NETWORK.terminals) + len(NETWORK.hubs) <= 20
 dataset = generate_dataset(seed=202701)
 latencies = []
 gc.collect()

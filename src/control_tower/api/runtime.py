@@ -47,6 +47,8 @@ from control_tower.evals.metrics import AblationRow, EvalReport, MetricResult
 from control_tower.external.dgt_datex2 import DgtTrafficClient
 from control_tower.external.open_meteo import OpenMeteoClient
 from control_tower.external.osrm import OsrmRouteClient
+from control_tower.external.sea_lanes import load_sea_lanes
+from control_tower.external.snapshots import load_manifest
 from control_tower.graph.nodes.dry_run_diff import (
     DryRunRequest,
     ErpMutation,
@@ -125,6 +127,7 @@ from .schemas import (
     NodeInventoryBaselineView,
     NodeWeatherView,
     OsrmRouteView,
+    SeaLaneView,
     SplitFilter,
     WhatIfRequest,
     WhatIfResponse,
@@ -443,6 +446,23 @@ class ApiRuntime:
             if len(route.geometry.coordinates) >= 2
         )
 
+        sea_lane_collection = load_sea_lanes(snapshot_dir=self.snapshot_dir)
+        sea_lane_manifest = load_manifest(self.snapshot_dir).snapshots.get(
+            "sea_lanes.geojson"
+        )
+        sea_lanes = tuple(
+            SeaLaneView(
+                edge_id=feature.properties.edge_id,
+                source_node_id=feature.properties.source_node_id,
+                target_node_id=feature.properties.target_node_id,
+                corridor=feature.properties.corridor,
+                basin=feature.properties.basin,
+                version=feature.properties.version,
+                coordinates=feature.geometry.coordinates,
+            )
+            for feature in sea_lane_collection.features
+        )
+
         marine_weather = tuple(
             NodeWeatherView(
                 node_id=obs.node_id,
@@ -535,6 +555,7 @@ class ApiRuntime:
         )
         telemetry = NetworkTelemetryResponse(
             osrm_routes=osrm_routes,
+            sea_lanes=sea_lanes,
             marine_weather=marine_weather,
             dgt_incidents=dgt_pins,
             dgt_total_count=len(dgt_snap.incidents),
@@ -552,6 +573,11 @@ class ApiRuntime:
                 osrm_sha256=osrm_snap.snapshot_sha256,
                 open_meteo_sha256=meteo_snap.snapshot_sha256,
                 dgt_sha256=dgt_snap.snapshot_sha256,
+                sea_lanes_sha256=(
+                    sea_lane_manifest.sha256
+                    if sea_lane_manifest is not None
+                    else "0" * 64
+                ),
             ),
         )
         with self._telemetry_lock:

@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from .base import BaseFeedClient
 from .errors import FeedFetchError, FeedValidationError
 from .models import ProvinceFuelPrice
-from .nodes import IBERIAN_NODES
+from .nodes import SPANISH_NODES
 from .snapshots import DEFAULT_SNAPSHOT_DIR
 
 FEED_NAME = "miteco_fuel_prices"
@@ -34,7 +34,7 @@ DEFAULT_BASE_URLS: tuple[str, ...] = (PRIMARY_BASE_URL, FALLBACK_BASE_URL)
 
 _MADRID_TZ = ZoneInfo("Europe/Madrid")
 _PROVINCE_NAMES: dict[str, str] = {
-    node.province_id: node.province for node in IBERIAN_NODES
+    node.province_id: node.province for node in SPANISH_NODES
 }
 _TARGET_PROVINCE_IDS = frozenset(_PROVINCE_NAMES)
 

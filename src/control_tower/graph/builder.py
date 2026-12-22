@@ -799,6 +799,38 @@ def build_control_tower_graph(
 
     def _waiver_arbitrage(state: ControlTowerState) -> dict[str, Any]:
         _notify(deps, "waiver_arbitrage", state)
+        is_nl_fork = (
+            str(state.get("branch_id") or DEFAULT_BRANCH_ID) != DEFAULT_BRANCH_ID
+            and bool(state.get("pending_nl_constraints"))
+            and state.get("structured_unlock_action") is None
+        )
+        if is_nl_fork:
+            # NL-constraint forks reuse the evidence_join unlock catalogue
+            # without a new RAG round-trip (keeps interactive forks <300 ms).
+            existing_unlocks = [
+                dict(item)
+                for item in (state.get("available_unlocks") or ())
+                if isinstance(item, Mapping)
+            ]
+            current_moves = [
+                dict(item)
+                for item in (state.get("unlock_moves") or ())
+                if isinstance(item, Mapping)
+            ]
+            result: dict[str, Any] = {
+                "waiver_arbitrage": dict(state.get("waiver_arbitrage") or {}),
+                "unlock_moves": current_moves or existing_unlocks,
+                "available_unlocks": existing_unlocks or current_moves,
+                "unlock_checks": list(state.get("unlock_checks") or []),
+            }
+            result.update(
+                increment_node_count(
+                    state,
+                    "waiver_arbitrage",
+                    detail=f"{len(result['unlock_moves'])} carried unlock move(s)",
+                )
+            )
+            return result
         result = waiver_arbitrage_node(
             state,
             conn=deps.rag_conn,

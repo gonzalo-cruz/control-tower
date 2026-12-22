@@ -103,7 +103,7 @@ select
     cast(metric_value as varchar)
 from metrics
 where metric_name = 'edges_with_osrm_geometry'
-    and metric_value < 17
+    and metric_value < 45
 
 union all
 
